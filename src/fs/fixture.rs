@@ -1,0 +1,272 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use super::RootFs;
+
+pub struct FixtureFs {
+    root: PathBuf,
+    log: Mutex<Vec<String>>,
+}
+
+fn not_found(path: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("fixture has no entry for {path}"))
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+fn decode(name: &str) -> String {
+    name.replace("%3A", ":")
+}
+
+fn parse_rdev(text: &str) -> io::Result<Option<(u32, u32)>> {
+    let (major, minor) = text.trim().split_once(':').ok_or_else(|| invalid("bad rdev"))?;
+    let major: u32 = major.parse().map_err(|_| invalid("bad major"))?;
+    let minor: u32 = minor.parse().map_err(|_| invalid("bad minor"))?;
+    if major == 0 && minor == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((major, minor)))
+    }
+}
+
+struct FdEntry {
+    number: String,
+    rdev: String,
+    target: String,
+}
+
+impl FixtureFs {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, log: Mutex::new(Vec::new()) }
+    }
+
+    pub fn access_mark(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+
+    pub fn accesses_since(&self, mark: usize) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        log.get(mark..).map(<[String]>::to_vec).unwrap_or_default()
+    }
+
+    fn record(&self, entry: String) {
+        self.log.lock().unwrap().push(entry);
+    }
+
+    fn encoded(&self, path: &str) -> PathBuf {
+        let mut p = self.root.clone();
+        for part in path.split('/').filter(|s| !s.is_empty()) {
+            p.push(part.replace(':', "%3A"));
+        }
+        p
+    }
+
+    fn suffixed(&self, path: &str, suffix: &str) -> PathBuf {
+        let mut os = self.encoded(path).into_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
+    fn split_parent(path: &str) -> Option<(&str, &str)> {
+        let trimmed = path.trim_end_matches('/');
+        trimmed.rsplit_once('/')
+    }
+
+    fn fd_entries(&self, fd_dir: &str) -> Option<io::Result<Vec<FdEntry>>> {
+        let (parent, name) = Self::split_parent(fd_dir)?;
+        if name != "fd" {
+            return None;
+        }
+        let file = self.suffixed(&format!("{parent}/fd"), ".links");
+        if !file.is_file() {
+            return None;
+        }
+        Some(fs::read_to_string(file).and_then(|text| {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    let mut it = l.splitn(3, ' ');
+                    match (it.next(), it.next(), it.next()) {
+                        (Some(n), Some(r), Some(t)) => Ok(FdEntry {
+                            number: n.to_string(),
+                            rdev: r.to_string(),
+                            target: t.to_string(),
+                        }),
+                        _ => Err(invalid("bad fd.links line")),
+                    }
+                })
+                .collect()
+        }))
+    }
+
+    fn fd_entry(&self, path: &str) -> Option<io::Result<FdEntry>> {
+        let (dir, number) = Self::split_parent(path)?;
+        let entries = self.fd_entries(dir)?;
+        Some(entries.and_then(|list| {
+            list.into_iter().find(|e| e.number == number).ok_or_else(|| not_found(path))
+        }))
+    }
+
+    fn read_capped(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        File::open(self.encoded(path))?.take(cap as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+impl RootFs for FixtureFs {
+    fn read_to_string(&self, path: &str, cap: usize) -> io::Result<String> {
+        self.record(path.to_string());
+        let bytes = self.read_capped(path, cap)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
+        self.record(path.to_string());
+        self.read_capped(path, cap)
+    }
+
+    fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
+        self.record(path.to_string());
+        if let Some(entries) = self.fd_entries(path) {
+            let mut names: Vec<String> = entries?.into_iter().map(|e| e.number).collect();
+            names.sort();
+            return Ok(names);
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.encoded(path))? {
+            let raw = entry?.file_name().to_string_lossy().into_owned();
+            let name = if let Some(base) = raw.strip_suffix(".links") {
+                base.to_string()
+            } else if let Some(base) = raw.strip_suffix(".link") {
+                base.to_string()
+            } else if raw.ends_with(".rdev") {
+                continue;
+            } else {
+                raw
+            };
+            names.push(decode(&name));
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    fn read_link(&self, path: &str) -> io::Result<String> {
+        self.record(path.to_string());
+        if let Some(entry) = self.fd_entry(path) {
+            return Ok(entry?.target);
+        }
+        let text = fs::read_to_string(self.suffixed(path, ".link"))?;
+        Ok(text.trim_end_matches('\n').to_string())
+    }
+
+    fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>> {
+        self.record(format!("stat:{path}"));
+        if let Some(entry) = self.fd_entry(path) {
+            return parse_rdev(&entry?.rdev);
+        }
+        match fs::read_to_string(self.suffixed(path, ".rdev")) {
+            Ok(text) => parse_rdev(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.record(path.to_string());
+        self.encoded(path).exists()
+            || self.suffixed(path, ".link").exists()
+            || self.suffixed(path, ".links").exists()
+            || self.suffixed(path, ".rdev").exists()
+            || matches!(self.fd_entry(path), Some(Ok(_)))
+    }
+
+    fn is_char_device(&self, path: &str) -> bool {
+        matches!(self.stat_rdev(path), Ok(Some(_)))
+    }
+
+    fn open_rw(&self, path: &str) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(self.encoded(path))
+    }
+
+    fn open_append(&self, path: &str) -> io::Result<File> {
+        OpenOptions::new().append(true).create(true).open(self.encoded(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FixtureFs, RootFs};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn put(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn colon_paths_are_percent_encoded() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "sys/bus/pci/devices/0000%3A3b%3A00.0/vendor", "0x10de\n");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(
+            fx.read_to_string("/sys/bus/pci/devices/0000:3b:00.0/vendor", 4096).unwrap(),
+            "0x10de\n"
+        );
+    }
+
+    #[test]
+    fn fd_links_answer_read_dir_read_link_and_rdev() {
+        let dir = TempDir::new().unwrap();
+        put(
+            dir.path(),
+            "proc/42/fd.links",
+            "3 226:128 /dev/dri/renderD128\n7 0:0 socket:[991]\n",
+        );
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(fx.read_dir("/proc/42/fd").unwrap(), vec!["3", "7"]);
+        assert_eq!(fx.read_link("/proc/42/fd/3").unwrap(), "/dev/dri/renderD128");
+        assert_eq!(fx.stat_rdev("/proc/42/fd/3").unwrap(), Some((226, 128)));
+        assert_eq!(fx.stat_rdev("/proc/42/fd/7").unwrap(), None);
+    }
+
+    #[test]
+    fn link_files_answer_read_link_and_read_dir() {
+        let dir = TempDir::new().unwrap();
+        let target = "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0";
+        put(dir.path(), "sys/dev/char/226%3A128/device.link", target);
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(fx.read_link("/sys/dev/char/226:128/device").unwrap(), target);
+        assert_eq!(fx.read_dir("/sys/dev/char/226:128").unwrap(), vec!["device"]);
+    }
+
+    #[test]
+    fn accesses_are_logged_in_order() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        put(dir.path(), "b", "2");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fx.access_mark();
+        fx.read_to_string("/a", 10).unwrap();
+        fx.read_to_string("/b", 10).unwrap();
+        assert_eq!(fx.accesses_since(mark), vec!["/a", "/b"]);
+        assert_eq!(fx.accesses_since(mark + 1), vec!["/b"]);
+    }
+
+    #[test]
+    fn read_caps_are_applied() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "big", &"x".repeat(100));
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(fx.read_to_string("/big", 10).unwrap().len(), 10);
+        assert_eq!(fx.read_bytes("/big", 10).unwrap().len(), 10);
+    }
+}
