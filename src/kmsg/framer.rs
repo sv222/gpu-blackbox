@@ -49,11 +49,11 @@ impl<R: BufRead> Iterator for LineFramer<R> {
                 return self.pending.take().map(Ok);
             }
             let line = self.take_line();
-            if line.starts_with(' ') {
-                if let Some(pending) = self.pending.as_mut() {
-                    pending.push_str(&line);
-                    continue;
-                }
+            if line.starts_with(' ')
+                && let Some(pending) = self.pending.as_mut()
+            {
+                pending.push_str(&line);
+                continue;
             }
             if let Some(done) = self.pending.replace(line) {
                 return Some(Ok(done));

@@ -76,12 +76,14 @@ pub fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 2]), hex(bytes[i + 3])) {
-                out.push(h << 4 | l);
-                i += 4;
-                continue;
-            }
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && let (Some(h), Some(l)) = (hex(bytes[i + 2]), hex(bytes[i + 3]))
+        {
+            out.push(h << 4 | l);
+            i += 4;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
