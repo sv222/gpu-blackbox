@@ -1,0 +1,400 @@
+#![allow(clippy::missing_safety_doc)]
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::panic::catch_unwind;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const SUCCESS: c_int = 0;
+const UNINITIALIZED: c_int = 1;
+const INVALID_ARGUMENT: c_int = 2;
+const INSUFFICIENT_SIZE: c_int = 7;
+const TIMEOUT: c_int = 10;
+const LIBRARY_NOT_FOUND: c_int = 12;
+const UNKNOWN: c_int = 999;
+
+const EVENT_SINGLE_BIT_ECC: u64 = 1;
+const EVENT_DOUBLE_BIT_ECC: u64 = 2;
+const EVENT_XID: u64 = 8;
+
+#[derive(Deserialize)]
+struct DeviceSpec {
+    bdf: String,
+    uuid: String,
+}
+
+#[derive(Deserialize)]
+struct EventSpec {
+    after_ms: u64,
+    device: usize,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    data: u64,
+}
+
+#[derive(Deserialize)]
+struct Scenario {
+    devices: Vec<DeviceSpec>,
+    #[serde(default)]
+    events: Vec<EventSpec>,
+}
+
+struct PendingEvent {
+    after: Duration,
+    device: usize,
+    bits: u64,
+    data: u64,
+    delivered: bool,
+}
+
+struct State {
+    refs: u32,
+    started: Instant,
+    devices: Vec<DeviceSpec>,
+    events: Vec<PendingEvent>,
+    sets: HashMap<usize, HashMap<usize, u64>>,
+    next_set: usize,
+}
+
+static STATE: LazyLock<Mutex<Option<State>>> = LazyLock::new(|| Mutex::new(None));
+
+fn lock() -> MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn guarded(f: impl FnOnce() -> c_int) -> c_int {
+    catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(UNKNOWN)
+}
+
+fn event_bits(kind: &str) -> Option<u64> {
+    match kind {
+        "xid" => Some(EVENT_XID),
+        "ecc_dbe" => Some(EVENT_DOUBLE_BIT_ECC),
+        "ecc_sbe" => Some(EVENT_SINGLE_BIT_ECC),
+        _ => None,
+    }
+}
+
+fn load_scenario() -> Result<State, c_int> {
+    let path = std::env::var_os("MOCK_NVML_SCENARIO").ok_or(LIBRARY_NOT_FOUND)?;
+    let text = std::fs::read_to_string(path).map_err(|_| LIBRARY_NOT_FOUND)?;
+    let scenario: Scenario = serde_json::from_str(&text).map_err(|_| UNKNOWN)?;
+    let mut events = Vec::new();
+    for e in scenario.events {
+        let bits = event_bits(&e.kind).ok_or(UNKNOWN)?;
+        events.push(PendingEvent {
+            after: Duration::from_millis(e.after_ms),
+            device: e.device,
+            bits,
+            data: e.data,
+            delivered: false,
+        });
+    }
+    Ok(State {
+        refs: 1,
+        started: Instant::now(),
+        devices: scenario.devices,
+        events,
+        sets: HashMap::new(),
+        next_set: 1,
+    })
+}
+
+fn init_impl() -> c_int {
+    let mut guard = lock();
+    if let Some(state) = guard.as_mut() {
+        state.refs += 1;
+        return SUCCESS;
+    }
+    match load_scenario() {
+        Ok(state) => {
+            *guard = Some(state);
+            SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvmlInit_v2() -> c_int {
+    guarded(init_impl)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvmlShutdown() -> c_int {
+    guarded(|| {
+        let mut guard = lock();
+        match guard.as_mut() {
+            None => UNINITIALIZED,
+            Some(state) => {
+                state.refs -= 1;
+                if state.refs == 0 {
+                    *guard = None;
+                }
+                SUCCESS
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlSystemGetDriverVersion(version: *mut c_char, length: c_uint) -> c_int {
+    guarded(|| {
+        if version.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        write_cstr(version, length, "550.00.mock")
+    })
+}
+
+fn write_cstr(dst: *mut c_char, capacity: c_uint, text: &str) -> c_int {
+    let bytes = text.as_bytes();
+    if bytes.len() + 1 > capacity as usize {
+        return INSUFFICIENT_SIZE;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), dst, bytes.len());
+        *dst.add(bytes.len()) = 0;
+    }
+    SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetCount_v2(count: *mut c_uint) -> c_int {
+    guarded(|| {
+        if count.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        match lock().as_ref() {
+            None => UNINITIALIZED,
+            Some(state) => {
+                unsafe { *count = state.devices.len() as c_uint };
+                SUCCESS
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(index: c_uint, device: *mut *mut c_void) -> c_int {
+    guarded(|| {
+        if device.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        match lock().as_ref() {
+            None => UNINITIALIZED,
+            Some(state) => {
+                if (index as usize) >= state.devices.len() {
+                    return INVALID_ARGUMENT;
+                }
+                unsafe { *device = (index as usize + 1) as *mut c_void };
+                SUCCESS
+            }
+        }
+    })
+}
+
+fn device_index(state: &State, handle: *mut c_void) -> Option<usize> {
+    let h = handle as usize;
+    if h >= 1 && h <= state.devices.len() {
+        Some(h - 1)
+    } else {
+        None
+    }
+}
+
+#[repr(C)]
+pub struct PciInfo {
+    bus_id_legacy: [c_char; 16],
+    domain: c_uint,
+    bus: c_uint,
+    device: c_uint,
+    pci_device_id: c_uint,
+    pci_sub_system_id: c_uint,
+    bus_id: [c_char; 32],
+}
+
+fn parse_bdf(bdf: &str) -> (u32, u32, u32) {
+    let mut parts = bdf.split(':');
+    let domain = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let bus = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let device = parts
+        .next()
+        .and_then(|s| s.split('.').next())
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or(0);
+    (domain, bus, device)
+}
+
+fn fill_fixed(dst: &mut [c_char], text: &str) {
+    for (i, b) in text.bytes().take(dst.len() - 1).enumerate() {
+        dst[i] = b as c_char;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetPciInfo_v3(device: *mut c_void, pci: *mut PciInfo) -> c_int {
+    guarded(|| {
+        if pci.is_null() || device.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let guard = lock();
+        let Some(state) = guard.as_ref() else {
+            return UNINITIALIZED;
+        };
+        let Some(idx) = device_index(state, device) else {
+            return INVALID_ARGUMENT;
+        };
+        let bdf = &state.devices[idx].bdf;
+        let (domain, bus, dev) = parse_bdf(bdf);
+        let mut info = PciInfo {
+            bus_id_legacy: [0; 16],
+            domain,
+            bus,
+            device: dev,
+            pci_device_id: 0,
+            pci_sub_system_id: 0,
+            bus_id: [0; 32],
+        };
+        fill_fixed(&mut info.bus_id_legacy, bdf);
+        fill_fixed(&mut info.bus_id, bdf);
+        unsafe { pci.write(info) };
+        SUCCESS
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetUUID(device: *mut c_void, uuid: *mut c_char, length: c_uint) -> c_int {
+    guarded(|| {
+        if uuid.is_null() || device.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let guard = lock();
+        let Some(state) = guard.as_ref() else {
+            return UNINITIALIZED;
+        };
+        let Some(idx) = device_index(state, device) else {
+            return INVALID_ARGUMENT;
+        };
+        write_cstr(uuid, length, &state.devices[idx].uuid)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlEventSetCreate(set: *mut *mut c_void) -> c_int {
+    guarded(|| {
+        if set.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let mut guard = lock();
+        let Some(state) = guard.as_mut() else {
+            return UNINITIALIZED;
+        };
+        let id = state.next_set;
+        state.next_set += 1;
+        state.sets.insert(id, HashMap::new());
+        unsafe { *set = id as *mut c_void };
+        SUCCESS
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvmlDeviceRegisterEvents(device: *mut c_void, event_types: c_ulonglong, set: *mut c_void) -> c_int {
+    guarded(|| {
+        let mut guard = lock();
+        let Some(state) = guard.as_mut() else {
+            return UNINITIALIZED;
+        };
+        let Some(idx) = device_index(state, device) else {
+            return INVALID_ARGUMENT;
+        };
+        match state.sets.get_mut(&(set as usize)) {
+            None => INVALID_ARGUMENT,
+            Some(masks) => {
+                *masks.entry(idx).or_insert(0) |= event_types;
+                SUCCESS
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvmlEventSetFree(set: *mut c_void) -> c_int {
+    guarded(|| {
+        let mut guard = lock();
+        match guard.as_mut() {
+            None => SUCCESS,
+            Some(state) => {
+                state.sets.remove(&(set as usize));
+                SUCCESS
+            }
+        }
+    })
+}
+
+#[repr(C)]
+pub struct EventData {
+    device: *mut c_void,
+    event_type: c_ulonglong,
+    event_data: c_ulonglong,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+fn try_take(state: &mut State, set: usize) -> Result<Option<EventData>, c_int> {
+    let Some(masks) = state.sets.get(&set) else {
+        return Err(INVALID_ARGUMENT);
+    };
+    let elapsed = state.started.elapsed();
+    for ev in state.events.iter_mut() {
+        if ev.delivered || ev.after > elapsed {
+            continue;
+        }
+        let mask = masks.get(&ev.device).copied().unwrap_or(0);
+        if mask & ev.bits == 0 {
+            continue;
+        }
+        ev.delivered = true;
+        return Ok(Some(EventData {
+            device: (ev.device + 1) as *mut c_void,
+            event_type: ev.bits,
+            event_data: ev.data,
+            gpu_instance_id: 0xFFFF_FFFF,
+            compute_instance_id: 0xFFFF_FFFF,
+        }));
+    }
+    Ok(None)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlEventSetWait_v2(set: *mut c_void, data: *mut EventData, timeout_ms: c_uint) -> c_int {
+    guarded(|| {
+        if data.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        loop {
+            {
+                let mut guard = lock();
+                let Some(state) = guard.as_mut() else {
+                    return UNINITIALIZED;
+                };
+                match try_take(state, set as usize) {
+                    Err(code) => return code,
+                    Ok(Some(ev)) => {
+                        unsafe { data.write(ev) };
+                        return SUCCESS;
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                return TIMEOUT;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
