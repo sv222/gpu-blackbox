@@ -1,0 +1,30 @@
+[workspace]
+members = [".", "crates/mock-nvml"]
+
+[package]
+name = "gpu-blackbox"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+toml = "0.9"
+nix = { version = "0.30", features = ["fs", "signal", "process", "poll"] }
+libc = "0.2"
+regex = "1"
+nvml-wrapper = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
