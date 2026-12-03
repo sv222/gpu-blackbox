@@ -1,3 +1,5 @@
+pub mod cursor;
+pub mod device;
 pub mod framer;
 pub mod record;
 
