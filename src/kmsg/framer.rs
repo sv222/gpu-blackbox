@@ -4,6 +4,7 @@ pub struct LineFramer<R: BufRead> {
     reader: R,
     partial: Vec<u8>,
     pending: Option<String>,
+    block_next: bool,
 }
 
 impl<R: BufRead> LineFramer<R> {
@@ -12,6 +13,7 @@ impl<R: BufRead> LineFramer<R> {
             reader,
             partial: Vec::new(),
             pending: None,
+            block_next: false,
         }
     }
 
@@ -25,10 +27,23 @@ impl<R: BufRead> Iterator for LineFramer<R> {
     type Item = io::Result<String>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.block_next {
+            self.block_next = false;
+            return Some(Err(io::ErrorKind::WouldBlock.into()));
+        }
         loop {
             let read = match self.reader.read_until(b'\n', &mut self.partial) {
                 Ok(n) => n,
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && self.partial.is_empty()
+                        && self.pending.is_some()
+                    {
+                        self.block_next = true;
+                        return self.pending.take().map(Ok);
+                    }
+                    return Some(Err(e));
+                }
             };
             if read == 0 && self.partial.is_empty() {
                 return self.pending.take().map(Ok);
@@ -114,6 +129,28 @@ mod tests {
         let first = framer.next().unwrap();
         assert_eq!(first.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(framer.next().unwrap().unwrap(), "6,1,2,-;hello\n");
+        assert!(framer.next().is_none());
+    }
+
+    #[test]
+    fn framer_flushes_pending_record_on_wouldblock() {
+        let reader = BufReader::new(Scripted {
+            steps: vec![
+                Step::Data(b"6,1,2,-;a\n SUBSYSTEM=pci\n"),
+                Step::Block,
+                Step::Data(b"6,2,3,-;b\n"),
+            ],
+        });
+        let mut framer = LineFramer::new(reader);
+        assert_eq!(
+            framer.next().unwrap().unwrap(),
+            "6,1,2,-;a\n SUBSYSTEM=pci\n"
+        );
+        assert_eq!(
+            framer.next().unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(framer.next().unwrap().unwrap(), "6,2,3,-;b\n");
         assert!(framer.next().is_none());
     }
 }
