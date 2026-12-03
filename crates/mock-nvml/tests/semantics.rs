@@ -4,6 +4,13 @@ use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::Nvml;
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const ENV: &str = "MOCK_NVML_SCENARIO";
 
@@ -29,6 +36,7 @@ const TWO_DEVICES: &str = r#"{"devices":[
 
 #[test]
 fn init_and_enumerate() {
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let sc = write_scenario(&dir, TWO_DEVICES);
     unsafe { std::env::set_var(ENV, &sc) };
@@ -42,6 +50,7 @@ fn init_and_enumerate() {
 
 #[test]
 fn xid_delivered_once() {
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let sc = write_scenario(&dir, TWO_DEVICES);
     unsafe { std::env::set_var(ENV, &sc) };
@@ -63,6 +72,7 @@ fn xid_delivered_once() {
 
 #[test]
 fn missing_env_fails_init() {
+    let _guard = serial();
     unsafe { std::env::remove_var(ENV) };
     let lib = lib_path();
     assert!(Nvml::builder().lib_path(OsStr::new(&lib)).init().is_err());
@@ -70,6 +80,7 @@ fn missing_env_fails_init() {
 
 #[test]
 fn drop_does_not_panic() {
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let sc = write_scenario(&dir, TWO_DEVICES);
     unsafe { std::env::set_var(ENV, &sc) };

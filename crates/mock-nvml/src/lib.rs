@@ -14,7 +14,6 @@ const TIMEOUT: c_int = 10;
 const LIBRARY_NOT_FOUND: c_int = 12;
 const UNKNOWN: c_int = 999;
 
-const EVENT_SINGLE_BIT_ECC: u64 = 1;
 const EVENT_DOUBLE_BIT_ECC: u64 = 2;
 const EVENT_XID: u64 = 8;
 
@@ -72,7 +71,6 @@ fn event_bits(kind: &str) -> Option<u64> {
     match kind {
         "xid" => Some(EVENT_XID),
         "ecc_dbe" => Some(EVENT_DOUBLE_BIT_ECC),
-        "ecc_sbe" => Some(EVENT_SINGLE_BIT_ECC),
         _ => None,
     }
 }
@@ -323,9 +321,12 @@ pub extern "C" fn nvmlDeviceRegisterEvents(device: *mut c_void, event_types: c_u
 #[unsafe(no_mangle)]
 pub extern "C" fn nvmlEventSetFree(set: *mut c_void) -> c_int {
     guarded(|| {
+        if set.is_null() {
+            return INVALID_ARGUMENT;
+        }
         let mut guard = lock();
         match guard.as_mut() {
-            None => SUCCESS,
+            None => UNINITIALIZED,
             Some(state) => {
                 state.sets.remove(&(set as usize));
                 SUCCESS
