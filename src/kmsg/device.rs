@@ -1,4 +1,3 @@
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use crate::fs::RootFs;
 use crate::kmsg::LineFramer;
 use std::fs::{File, OpenOptions};
@@ -135,8 +134,6 @@ impl RecordSource for FileReader {
 
 pub fn open_source(fs: &dyn RootFs, path: &str) -> io::Result<Box<dyn RecordSource>> {
     let file = fs.open_read(path)?;
-    let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL).map_err(io::Error::from)?);
-    fcntl(&file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).map_err(io::Error::from)?;
     if fs.is_char_device(path) {
         Ok(Box::new(DeviceReader::from_file(file)))
     } else {
@@ -217,6 +214,16 @@ mod tests {
             source.next_record().unwrap(),
             ReadOutcome::Record("6,1,1,-;a\n".into())
         );
+        assert_eq!(source.next_record().unwrap(), ReadOutcome::Eof);
+    }
+
+    #[test]
+    fn fifo_without_writer_is_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kmsg.fifo");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let fs = crate::fs::RealFs::new(dir.path().to_path_buf());
+        let mut source = open_source(&fs, "/kmsg.fifo").unwrap();
         assert_eq!(source.next_record().unwrap(), ReadOutcome::Eof);
     }
 

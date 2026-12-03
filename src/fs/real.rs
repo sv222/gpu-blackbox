@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use super::RootFs;
@@ -62,7 +62,7 @@ impl RootFs for RealFs {
     }
 
     fn open_read(&self, path: &str) -> io::Result<File> {
-        File::open(self.resolve(path))
+        OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(self.resolve(path))
     }
 
     fn open_rw(&self, path: &str) -> io::Result<File> {
