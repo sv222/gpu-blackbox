@@ -1,3 +1,4 @@
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use crate::fs::RootFs;
 use crate::kmsg::LineFramer;
 use std::fs::{File, OpenOptions};
@@ -132,17 +133,10 @@ impl RecordSource for FileReader {
     }
 }
 
-fn reopen_read_nonblocking(rw: &File) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", rw.as_raw_fd()))
-}
-
 pub fn open_source(fs: &dyn RootFs, path: &str) -> io::Result<Box<dyn RecordSource>> {
-    let rw = fs.open_rw(path)?;
-    let file = reopen_read_nonblocking(&rw)?;
-    drop(rw);
+    let file = fs.open_read(path)?;
+    let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL).map_err(io::Error::from)?);
+    fcntl(&file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).map_err(io::Error::from)?;
     if fs.is_char_device(path) {
         Ok(Box::new(DeviceReader::from_file(file)))
     } else {

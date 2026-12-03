@@ -61,6 +61,10 @@ impl RootFs for RealFs {
         matches!(self.stat_rdev(path), Ok(Some(_)))
     }
 
+    fn open_read(&self, path: &str) -> io::Result<File> {
+        File::open(self.resolve(path))
+    }
+
     fn open_rw(&self, path: &str) -> io::Result<File> {
         OpenOptions::new().read(true).write(true).open(self.resolve(path))
     }

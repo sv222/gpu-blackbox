@@ -190,6 +190,11 @@ impl RootFs for FixtureFs {
         matches!(self.stat_rdev(path), Ok(Some(_)))
     }
 
+    fn open_read(&self, path: &str) -> io::Result<File> {
+        self.record(path.to_string());
+        File::open(self.encoded(path))
+    }
+
     fn open_rw(&self, path: &str) -> io::Result<File> {
         OpenOptions::new().read(true).write(true).open(self.encoded(path))
     }
@@ -246,6 +251,19 @@ mod tests {
         let fx = FixtureFs::new(dir.path().to_path_buf());
         assert_eq!(fx.read_link("/sys/dev/char/226:128/device").unwrap(), target);
         assert_eq!(fx.read_dir("/sys/dev/char/226:128").unwrap(), vec!["device"]);
+    }
+
+    #[test]
+    fn open_read_logs_access() {
+        use std::io::Read;
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "dev/k%3Ax", "hello");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fx.access_mark();
+        let mut body = String::new();
+        fx.open_read("/dev/k:x").unwrap().read_to_string(&mut body).unwrap();
+        assert_eq!(body, "hello");
+        assert_eq!(fx.accesses_since(mark), vec!["/dev/k:x"]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub trait RootFs: Send + Sync {
     fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>>;
     fn exists(&self, path: &str) -> bool;
     fn is_char_device(&self, path: &str) -> bool;
+    fn open_read(&self, path: &str) -> io::Result<std::fs::File>;
     fn open_rw(&self, path: &str) -> io::Result<std::fs::File>;
     fn open_append(&self, path: &str) -> io::Result<std::fs::File>;
 }
