@@ -12,7 +12,10 @@ pub struct FixtureFs {
 }
 
 fn not_found(path: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, format!("fixture has no entry for {path}"))
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("fixture has no entry for {path}"),
+    )
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -24,7 +27,10 @@ fn decode(name: &str) -> String {
 }
 
 fn parse_rdev(text: &str) -> io::Result<Option<(u32, u32)>> {
-    let (major, minor) = text.trim().split_once(':').ok_or_else(|| invalid("bad rdev"))?;
+    let (major, minor) = text
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| invalid("bad rdev"))?;
     let major: u32 = major.parse().map_err(|_| invalid("bad major"))?;
     let minor: u32 = minor.parse().map_err(|_| invalid("bad minor"))?;
     if major == 0 && minor == 0 {
@@ -42,7 +48,10 @@ struct FdEntry {
 
 impl FixtureFs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, log: Mutex::new(Vec::new()) }
+        Self {
+            root,
+            log: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn access_mark(&self) -> usize {
@@ -108,13 +117,17 @@ impl FixtureFs {
         let (dir, number) = Self::split_parent(path)?;
         let entries = self.fd_entries(dir)?;
         Some(entries.and_then(|list| {
-            list.into_iter().find(|e| e.number == number).ok_or_else(|| not_found(path))
+            list.into_iter()
+                .find(|e| e.number == number)
+                .ok_or_else(|| not_found(path))
         }))
     }
 
     fn read_capped(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        File::open(self.encoded(path))?.take(cap as u64).read_to_end(&mut buf)?;
+        File::open(self.encoded(path))?
+            .take(cap as u64)
+            .read_to_end(&mut buf)?;
         Ok(buf)
     }
 }
@@ -193,15 +206,24 @@ impl RootFs for FixtureFs {
 
     fn open_read(&self, path: &str) -> io::Result<File> {
         self.record(path.to_string());
-        OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(self.encoded(path))
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.encoded(path))
     }
 
     fn open_rw(&self, path: &str) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(self.encoded(path))
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.encoded(path))
     }
 
     fn open_append(&self, path: &str) -> io::Result<File> {
-        OpenOptions::new().append(true).create(true).open(self.encoded(path))
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.encoded(path))
     }
 }
 
@@ -221,10 +243,15 @@ mod tests {
     #[test]
     fn colon_paths_are_percent_encoded() {
         let dir = TempDir::new().unwrap();
-        put(dir.path(), "sys/bus/pci/devices/0000%3A3b%3A00.0/vendor", "0x10de\n");
+        put(
+            dir.path(),
+            "sys/bus/pci/devices/0000%3A3b%3A00.0/vendor",
+            "0x10de\n",
+        );
         let fx = FixtureFs::new(dir.path().to_path_buf());
         assert_eq!(
-            fx.read_to_string("/sys/bus/pci/devices/0000:3b:00.0/vendor", 4096).unwrap(),
+            fx.read_to_string("/sys/bus/pci/devices/0000:3b:00.0/vendor", 4096)
+                .unwrap(),
             "0x10de\n"
         );
     }
@@ -239,7 +266,10 @@ mod tests {
         );
         let fx = FixtureFs::new(dir.path().to_path_buf());
         assert_eq!(fx.read_dir("/proc/42/fd").unwrap(), vec!["3", "7"]);
-        assert_eq!(fx.read_link("/proc/42/fd/3").unwrap(), "/dev/dri/renderD128");
+        assert_eq!(
+            fx.read_link("/proc/42/fd/3").unwrap(),
+            "/dev/dri/renderD128"
+        );
         assert_eq!(fx.stat_rdev("/proc/42/fd/3").unwrap(), Some((226, 128)));
         assert_eq!(fx.stat_rdev("/proc/42/fd/7").unwrap(), None);
     }
@@ -250,8 +280,14 @@ mod tests {
         let target = "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0";
         put(dir.path(), "sys/dev/char/226%3A128/device.link", target);
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        assert_eq!(fx.read_link("/sys/dev/char/226:128/device").unwrap(), target);
-        assert_eq!(fx.read_dir("/sys/dev/char/226:128").unwrap(), vec!["device"]);
+        assert_eq!(
+            fx.read_link("/sys/dev/char/226:128/device").unwrap(),
+            target
+        );
+        assert_eq!(
+            fx.read_dir("/sys/dev/char/226:128").unwrap(),
+            vec!["device"]
+        );
     }
 
     #[test]
@@ -262,7 +298,10 @@ mod tests {
         let fx = FixtureFs::new(dir.path().to_path_buf());
         let mark = fx.access_mark();
         let mut body = String::new();
-        fx.open_read("/dev/k:x").unwrap().read_to_string(&mut body).unwrap();
+        fx.open_read("/dev/k:x")
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
         assert_eq!(body, "hello");
         assert_eq!(fx.accesses_since(mark), vec!["/dev/k:x"]);
     }

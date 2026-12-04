@@ -176,7 +176,10 @@ pub unsafe extern "C" fn nvmlDeviceGetCount_v2(count: *mut c_uint) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(index: c_uint, device: *mut *mut c_void) -> c_int {
+pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(
+    index: c_uint,
+    device: *mut *mut c_void,
+) -> c_int {
     guarded(|| {
         if device.is_null() {
             return INVALID_ARGUMENT;
@@ -216,8 +219,14 @@ pub struct PciInfo {
 
 fn parse_bdf(bdf: &str) -> (u32, u32, u32) {
     let mut parts = bdf.split(':');
-    let domain = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
-    let bus = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let domain = parts
+        .next()
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or(0);
+    let bus = parts
+        .next()
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or(0);
     let device = parts
         .next()
         .and_then(|s| s.split('.').next())
@@ -264,7 +273,11 @@ pub unsafe extern "C" fn nvmlDeviceGetPciInfo_v3(device: *mut c_void, pci: *mut 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nvmlDeviceGetUUID(device: *mut c_void, uuid: *mut c_char, length: c_uint) -> c_int {
+pub unsafe extern "C" fn nvmlDeviceGetUUID(
+    device: *mut c_void,
+    uuid: *mut c_char,
+    length: c_uint,
+) -> c_int {
     guarded(|| {
         if uuid.is_null() || device.is_null() {
             return INVALID_ARGUMENT;
@@ -299,7 +312,11 @@ pub unsafe extern "C" fn nvmlEventSetCreate(set: *mut *mut c_void) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nvmlDeviceRegisterEvents(device: *mut c_void, event_types: c_ulonglong, set: *mut c_void) -> c_int {
+pub extern "C" fn nvmlDeviceRegisterEvents(
+    device: *mut c_void,
+    event_types: c_ulonglong,
+    set: *mut c_void,
+) -> c_int {
     guarded(|| {
         let mut guard = lock();
         let Some(state) = guard.as_mut() else {
@@ -370,7 +387,11 @@ fn try_take(state: &mut State, set: usize) -> Result<Option<EventData>, c_int> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nvmlEventSetWait_v2(set: *mut c_void, data: *mut EventData, timeout_ms: c_uint) -> c_int {
+pub unsafe extern "C" fn nvmlEventSetWait_v2(
+    set: *mut c_void,
+    data: *mut EventData,
+    timeout_ms: c_uint,
+) -> c_int {
     guarded(|| {
         if data.is_null() {
             return INVALID_ARGUMENT;
@@ -398,4 +419,3 @@ pub unsafe extern "C" fn nvmlEventSetWait_v2(set: *mut c_void, data: *mut EventD
         }
     })
 }
-
