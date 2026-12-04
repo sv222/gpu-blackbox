@@ -1,5 +1,6 @@
 pub mod classify;
 pub mod clock;
+pub mod core;
 pub mod fs;
 pub mod kmsg;
 pub mod scan;
