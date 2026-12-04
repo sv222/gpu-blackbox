@@ -1,0 +1,4 @@
+# synthetic: zero-count variant of the amdgpu_umc.c format; must not classify
+6,15001,300000000,-;amdgpu 0000:44:00.0: 0 uncorrectable hardware errors detected in UMC block
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0

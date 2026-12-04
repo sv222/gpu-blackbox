@@ -1,0 +1,4 @@
+# synthetic: same amdgpu_umc.c format with the inner "amdgpu:" prefix some kernels add
+6,14001,300000000,-;amdgpu 0000:44:00.0: amdgpu: 2 uncorrectable hardware errors detected in UMC block
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0
