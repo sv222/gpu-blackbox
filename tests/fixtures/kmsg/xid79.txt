@@ -1,0 +1,2 @@
+# source: https://github.com/NVIDIA/k8s-device-plugin/issues/2038
+4,2001,812345678,-;NVRM: Xid (PCI:0000:99:00): 79, GPU has fallen off the bus.

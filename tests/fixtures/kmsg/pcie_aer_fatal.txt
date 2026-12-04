@@ -1,0 +1,4 @@
+# synthetic: format from drivers/pci/pcie/aer.c aer_print_port_info ("%s%s error message received from %s")
+3,10001,117000000,-;pcieport 0000:00:01.1: AER: Uncorrectable (Fatal) error message received from 0000:01:00.0
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:00:01.1

@@ -1,0 +1,9 @@
+# source: https://github.com/vllm-project/vllm/issues/40652
+# wrapped in kmsg headers; NVRM lines use plain printk and carry no DEVICE= continuation
+4,4001,1000505406,-;NVRM: Xid (PCI:0000:48:00): 62, 00002740 00002b08 00001126 0000117a 0000279f 0002a91a 00000011 00000000
+4,4002,1000560106,-;NVRM: Xid (PCI:0000:48:00): 45, pid=22884, name=VLLM::Worker, channel 0x0000000a
+4,4003,1000560271,-;NVRM: Xid (PCI:0000:48:00): 45, pid=22884, name=VLLM::Worker, channel 0x0000000b
+4,4004,1000560426,-;NVRM: Xid (PCI:0000:48:00): 45, pid=22884, name=VLLM::Worker, channel 0x0000000c
+4,4005,1060562739,-;NVRM: Xid (PCI:0000:48:00): 45, pid=22884, name=VLLM::Worker, channel 0x0000000a caused by previous Xid 45
+4,4006,1060599716,-;NVRM: Xid (PCI:0000:48:00): 74, pid=22884, name=VLLM::Worker_TP, NVLink: fatal error detected on link 8(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)
+4,4007,1060695845,-;NVRM: Xid (PCI:0000:48:00): 154, GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)

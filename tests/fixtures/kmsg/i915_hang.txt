@@ -1,0 +1,5 @@
+# source: https://bugzilla.redhat.com/show_bug.cgi?id=1900639
+# wrapped in kmsg header; DEVICE= continuation added as dev_printk does
+3,9001,9057801259,-;i915 0000:00:02.0: [drm] GPU HANG: ecode 7:1:85ddfffd, in Xorg
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:00:02.0

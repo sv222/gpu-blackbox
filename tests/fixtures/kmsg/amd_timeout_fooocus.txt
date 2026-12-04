@@ -1,0 +1,6 @@
+# source: https://github.com/lllyasviel/Fooocus/issues/2656
+# wrapped in kmsg headers; ring line gets the DEVICE= continuation dev_printk adds
+3,7001,500000000,-;amdgpu 0000:03:00.0: [drm:amdgpu_job_timedout [amdgpu]] *ERROR* ring gfx_0.0.0 timeout, signaled seq=6436600, emitted seq=6436602
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:03:00.0
+3,7002,500000160,-;[drm:amdgpu_job_timedout [amdgpu]] *ERROR* Process information: process Xorg pid 321623 thread Xorg:cs0 pid 321627

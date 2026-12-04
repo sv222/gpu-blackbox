@@ -21,7 +21,12 @@ impl Bdf {
             None => (devfn, "0"),
         };
         let hex = |x: &str, len: usize| x.len() == len && x.bytes().all(|b| b.is_ascii_hexdigit());
-        if !(hex(domain, 4) && hex(bus, 2) && hex(dev, 2) && func.len() == 1 && matches!(func.as_bytes()[0], b'0'..=b'7')) {
+        if !(hex(domain, 4)
+            && hex(bus, 2)
+            && hex(dev, 2)
+            && func.len() == 1
+            && matches!(func.as_bytes()[0], b'0'..=b'7'))
+        {
             return None;
         }
         Some(Bdf(format!("{domain}:{bus}:{dev}.{func}")))
@@ -39,7 +44,10 @@ mod tests {
     #[test]
     fn bdf_forms() {
         assert_eq!(Bdf::parse("0000:3B:00"), Some(Bdf("0000:3b:00.0".into())));
-        assert_eq!(Bdf::parse("+pci:0000:03:00.0"), Some(Bdf("0000:03:00.0".into())));
+        assert_eq!(
+            Bdf::parse("+pci:0000:03:00.0"),
+            Some(Bdf("0000:03:00.0".into()))
+        );
         assert_eq!(Bdf::parse("3b:00.0"), Some(Bdf("0000:3b:00.0".into())));
         assert_eq!(Bdf::parse("zz"), None);
     }
