@@ -1,0 +1,6 @@
+# source: https://bugs.kde.org/show_bug.cgi?id=453147
+# wrapped in kmsg headers; ring line gets the DEVICE= continuation dev_printk adds
+3,6001,25899719000,-;amdgpu 0000:44:00.0: [drm:amdgpu_job_timedout [amdgpu]] *ERROR* ring gfx_0.0.0 timeout, signaled seq=2308869, emitted seq=2308871
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0
+3,6002,25899719267,-;[drm:amdgpu_job_timedout [amdgpu]] *ERROR* Process information: process Tests pid 33837 thread Tests:cs0 pid 33839

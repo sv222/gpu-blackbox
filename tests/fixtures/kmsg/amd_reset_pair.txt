@@ -1,0 +1,8 @@
+# source: https://bugs.kde.org/show_bug.cgi?id=453147
+# wrapped in kmsg headers; DEVICE= continuation added as dev_printk does
+6,8001,26275178900,-;amdgpu 0000:44:00.0: amdgpu: GPU reset begin!
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0
+6,8002,26278641319,-;amdgpu 0000:44:00.0: amdgpu: GPU reset(23) succeeded!
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0

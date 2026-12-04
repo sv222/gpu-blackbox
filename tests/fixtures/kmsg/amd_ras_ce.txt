@@ -1,0 +1,4 @@
+# synthetic: correctable counterpart built from the same driver format; must not classify
+6,12001,300000000,-;amdgpu 0000:44:00.0: 3 correctable hardware errors detected in UMC block
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0
