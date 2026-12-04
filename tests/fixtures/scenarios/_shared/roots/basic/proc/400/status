@@ -1,0 +1,9 @@
+Name:	cuda-app
+Umask:	0022
+State:	D (disk sleep)
+Tgid:	400
+Ngid:	0
+Pid:	400
+PPid:	1
+TracerPid:	0
+NSpid:	400	12

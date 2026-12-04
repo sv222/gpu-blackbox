@@ -158,8 +158,8 @@ impl RootFs for FixtureFs {
                 base.to_string()
             } else if let Some(base) = raw.strip_suffix(".link") {
                 base.to_string()
-            } else if raw.ends_with(".rdev") {
-                continue;
+            } else if let Some(base) = raw.strip_suffix(".rdev") {
+                base.to_string()
             } else {
                 raw
             };
@@ -206,6 +206,10 @@ impl RootFs for FixtureFs {
 
     fn open_read(&self, path: &str) -> io::Result<File> {
         self.record(path.to_string());
+        let plain = self.encoded(path);
+        if !plain.exists() && self.suffixed(path, ".rdev").is_file() {
+            return File::open("/dev/null");
+        }
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -304,6 +308,34 @@ mod tests {
             .unwrap();
         assert_eq!(body, "hello");
         assert_eq!(fx.accesses_since(mark), vec!["/dev/k:x"]);
+    }
+
+    #[test]
+    fn rdev_only_entry_is_listed_by_read_dir() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "dev/nvidia0.rdev", "195:0\n");
+        put(dir.path(), "dev/null", "");
+        put(dir.path(), "dev/k%3Ax.rdev", "1:3\n");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(fx.read_dir("/dev").unwrap(), vec!["k:x", "null", "nvidia0"]);
+        assert_eq!(fx.stat_rdev("/dev/nvidia0").unwrap(), Some((195, 0)));
+    }
+
+    #[test]
+    fn rdev_only_entry_opens_as_empty_char_device() {
+        use std::io::Read;
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "dev/nvidia0.rdev", "195:0\n");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fx.access_mark();
+        let mut body = Vec::new();
+        fx.open_read("/dev/nvidia0")
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert!(body.is_empty());
+        assert_eq!(fx.accesses_since(mark), vec!["/dev/nvidia0"]);
+        assert!(fx.open_read("/dev/missing").is_err());
     }
 
     #[test]

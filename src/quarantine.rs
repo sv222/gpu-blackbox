@@ -1,0 +1,345 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::classify::bdf::Bdf;
+use crate::classify::policy::QuarantineScope;
+use crate::clock::Stamp;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Target {
+    Gpu(Bdf),
+    Pid { pid: u32, start: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid quarantine target: {0}")]
+pub struct TargetParseError(pub String);
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::Gpu(bdf) => write!(f, "gpu:{}", bdf.as_str()),
+            Target::Pid { pid, start } => write!(f, "pid:{pid}:{start}"),
+        }
+    }
+}
+
+impl FromStr for Target {
+    type Err = TargetParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || TargetParseError(s.to_string());
+        if let Some(rest) = s.strip_prefix("gpu:") {
+            return Bdf::parse(rest).map(Target::Gpu).ok_or_else(bad);
+        }
+        if let Some(rest) = s.strip_prefix("pid:") {
+            let (pid, start) = rest.split_once(':').ok_or_else(bad)?;
+            return Ok(Target::Pid {
+                pid: pid.parse().map_err(|_| bad())?,
+                start: start.parse().map_err(|_| bad())?,
+            });
+        }
+        Err(bad())
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QEntry {
+    pub reason: String,
+    pub scope: QuarantineScope,
+    pub since: Stamp,
+    pub incident: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Quarantine(Arc<RwLock<BTreeMap<Target, QEntry>>>);
+
+impl Quarantine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, BTreeMap<Target, QEntry>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<Target, QEntry>> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn add(&self, t: Target, e: QEntry) {
+        if e.scope == QuarantineScope::None {
+            return;
+        }
+        let mut map = self.write();
+        match map.get(&t) {
+            Some(existing) if existing.scope >= e.scope => {}
+            _ => {
+                map.insert(t, e);
+            }
+        }
+    }
+
+    pub fn contains(&self, t: &Target) -> bool {
+        self.read().contains_key(t)
+    }
+
+    pub fn lift_recovery(&self, gpu: &Bdf) {
+        let target = Target::Gpu(gpu.clone());
+        let mut map = self.write();
+        if map
+            .get(&target)
+            .is_some_and(|e| e.scope == QuarantineScope::UntilRecovery)
+        {
+            map.remove(&target);
+        }
+    }
+
+    pub fn lift_incident(&self, id: &str) {
+        self.write().retain(|_, e| {
+            !(e.scope == QuarantineScope::Incident && e.incident.as_deref() == Some(id))
+        });
+    }
+
+    pub fn snapshot(&self) -> Vec<(Target, QEntry)> {
+        self.read()
+            .iter()
+            .map(|(t, e)| (t.clone(), e.clone()))
+            .collect()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<Mutex<Option<Target>>>);
+
+impl InFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<Target>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, t: Target) {
+        *self.slot() = Some(t);
+    }
+
+    pub fn clear(&self) {
+        *self.slot() = None;
+    }
+
+    pub fn get(&self) -> Option<Target> {
+        self.slot().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bdf(s: &str) -> Bdf {
+        Bdf::parse(s).unwrap()
+    }
+
+    fn stamp(n: u64) -> Stamp {
+        Stamp {
+            mono_us: n,
+            wall_ms: n as i64,
+        }
+    }
+
+    fn entry(scope: QuarantineScope, incident: Option<&str>) -> QEntry {
+        QEntry {
+            reason: "test".into(),
+            scope,
+            since: stamp(1),
+            incident: incident.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn target_display_forms() {
+        assert_eq!(
+            Target::Gpu(bdf("0000:03:00.0")).to_string(),
+            "gpu:0000:03:00.0"
+        );
+        assert_eq!(
+            Target::Pid {
+                pid: 100,
+                start: 123456
+            }
+            .to_string(),
+            "pid:100:123456"
+        );
+    }
+
+    #[test]
+    fn target_round_trips_through_text_and_json() {
+        for t in [
+            Target::Gpu(bdf("0000:3b:00.0")),
+            Target::Pid {
+                pid: 7,
+                start: 18446744073709551615,
+            },
+        ] {
+            assert_eq!(t.to_string().parse::<Target>().unwrap(), t);
+            let json = serde_json::to_string(&t).unwrap();
+            assert_eq!(json, format!("\"{t}\""));
+            assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), t);
+        }
+    }
+
+    #[test]
+    fn target_rejects_garbage() {
+        for bad in [
+            "",
+            "gpu:",
+            "gpu:zz",
+            "pid:1",
+            "pid:x:2",
+            "pid:1:y",
+            "pid:1:2:3",
+            "dri:renderD128",
+        ] {
+            assert!(bad.parse::<Target>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn quarantine_add_contains_snapshot() {
+        let q = Quarantine::new();
+        let gpu = Target::Gpu(bdf("0000:03:00.0"));
+        assert!(!q.contains(&gpu));
+        q.add(gpu.clone(), entry(QuarantineScope::Boot, None));
+        assert!(q.contains(&gpu));
+        let shared = q.clone();
+        assert!(shared.contains(&gpu));
+        let snap = q.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, gpu);
+        assert_eq!(snap[0].1.scope, QuarantineScope::Boot);
+    }
+
+    #[test]
+    fn quarantine_lift_rules() {
+        let q = Quarantine::new();
+        let a = bdf("0000:03:00.0");
+        let b = bdf("0000:04:00.0");
+        let c = bdf("0000:05:00.0");
+        q.add(
+            Target::Gpu(a.clone()),
+            entry(QuarantineScope::UntilRecovery, None),
+        );
+        q.add(Target::Gpu(b.clone()), entry(QuarantineScope::Boot, None));
+        q.add(
+            Target::Gpu(c.clone()),
+            entry(QuarantineScope::Incident, Some("inc-1")),
+        );
+        q.lift_recovery(&a);
+        q.lift_recovery(&b);
+        q.lift_recovery(&c);
+        assert!(!q.contains(&Target::Gpu(a)));
+        assert!(q.contains(&Target::Gpu(b)));
+        assert!(q.contains(&Target::Gpu(c)));
+    }
+
+    #[test]
+    fn lift_recovery_leaves_other_gpus() {
+        let q = Quarantine::new();
+        let a = bdf("0000:03:00.0");
+        let b = bdf("0000:04:00.0");
+        q.add(
+            Target::Gpu(a.clone()),
+            entry(QuarantineScope::UntilRecovery, None),
+        );
+        q.add(
+            Target::Gpu(b.clone()),
+            entry(QuarantineScope::UntilRecovery, None),
+        );
+        q.lift_recovery(&a);
+        assert!(!q.contains(&Target::Gpu(a)));
+        assert!(q.contains(&Target::Gpu(b)));
+    }
+
+    #[test]
+    fn lift_incident_removes_only_that_incident() {
+        let q = Quarantine::new();
+        let a = bdf("0000:03:00.0");
+        let b = bdf("0000:04:00.0");
+        let c = bdf("0000:05:00.0");
+        let d = bdf("0000:06:00.0");
+        q.add(
+            Target::Gpu(a.clone()),
+            entry(QuarantineScope::Incident, Some("inc-1")),
+        );
+        q.add(
+            Target::Gpu(b.clone()),
+            entry(QuarantineScope::Incident, Some("inc-2")),
+        );
+        q.add(
+            Target::Gpu(c.clone()),
+            entry(QuarantineScope::Boot, Some("inc-1")),
+        );
+        q.add(
+            Target::Pid { pid: 9, start: 9 },
+            entry(QuarantineScope::Incident, None),
+        );
+        q.lift_incident("inc-1");
+        assert!(!q.contains(&Target::Gpu(a)));
+        assert!(q.contains(&Target::Gpu(b)));
+        assert!(q.contains(&Target::Gpu(c)));
+        assert!(q.contains(&Target::Pid { pid: 9, start: 9 }));
+        assert!(!q.contains(&Target::Gpu(d)));
+    }
+
+    #[test]
+    fn stronger_scope_is_never_downgraded() {
+        let q = Quarantine::new();
+        let a = bdf("0000:03:00.0");
+        let t = Target::Gpu(a.clone());
+        q.add(t.clone(), entry(QuarantineScope::UntilRecovery, None));
+        q.add(t.clone(), entry(QuarantineScope::Boot, None));
+        q.add(t.clone(), entry(QuarantineScope::Incident, Some("inc-1")));
+        q.lift_recovery(&a);
+        q.lift_incident("inc-1");
+        assert_eq!(q.snapshot()[0].1.scope, QuarantineScope::Boot);
+    }
+
+    #[test]
+    fn none_scope_is_not_stored() {
+        let q = Quarantine::new();
+        let t = Target::Gpu(bdf("0000:03:00.0"));
+        q.add(t.clone(), entry(QuarantineScope::None, None));
+        assert!(!q.contains(&t));
+        assert!(q.snapshot().is_empty());
+    }
+
+    #[test]
+    fn inflight_set_get_clear() {
+        let f = InFlight::new();
+        assert_eq!(f.get(), None);
+        let t = Target::Pid { pid: 1, start: 2 };
+        f.set(t.clone());
+        assert_eq!(f.clone().get(), Some(t));
+        f.clear();
+        assert_eq!(f.get(), None);
+    }
+}

@@ -1,0 +1,774 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use crate::classify::bdf::Bdf;
+use crate::fs::RootFs;
+use crate::quarantine::{InFlight, Quarantine, Target};
+use crate::scan::cgroup::{ContainerRef, parse_cgroup};
+use crate::scan::devices::{DevClass, Majors};
+use crate::scan::fdinfo::{DrmUsage, parse_fdinfo};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuRef {
+    Bdf(Bdf),
+    AnyNvidia,
+    AnyAmd,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GpuHandle {
+    pub fd: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub class: DevClass,
+    pub link: String,
+    pub gpu: GpuRef,
+    pub drm: Option<DrmUsage>,
+    pub skipped: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub start_time: u64,
+    pub comm: String,
+    pub cmdline: Option<Vec<String>>,
+    pub ppid: Option<u32>,
+    pub nspid: Vec<u32>,
+    pub container: ContainerRef,
+    pub handles: Vec<GpuHandle>,
+    pub mps_server: bool,
+    pub state: char,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct ProcSnapshot {
+    pub processes: Vec<GpuProcess>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+pub struct ScanCtx<'a> {
+    pub fs: &'a dyn RootFs,
+    pub majors: &'a Majors,
+    pub nvidia_minors: &'a BTreeMap<u32, Bdf>,
+    pub quarantine: &'a Quarantine,
+    pub inflight: &'a InFlight,
+    pub cmdline_cache: &'a mut BTreeMap<(u32, u64), Option<Vec<String>>>,
+    pub read_cap: usize,
+}
+
+const MPS_SERVER: &str = "nvidia-cuda-mps-server";
+const COMM_LEN: usize = 15;
+
+fn parse_stat(text: &str) -> Option<(char, u64)> {
+    let rest = &text[text.rfind(')')? + 1..];
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let start_time = fields.nth(18)?.parse().ok()?;
+    Some((state, start_time))
+}
+
+fn parse_status(text: &str) -> (Option<u32>, Vec<u32>) {
+    let mut ppid = None;
+    let mut nspid = Vec::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("PPid:") {
+            ppid = value.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix("NSpid:") {
+            nspid = value
+                .split_ascii_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+        }
+    }
+    (ppid, nspid)
+}
+
+fn is_mps_server(comm: &str, cmdline: Option<&[String]>) -> bool {
+    if comm == MPS_SERVER {
+        return true;
+    }
+    if comm != &MPS_SERVER[..COMM_LEN] {
+        return false;
+    }
+    cmdline
+        .and_then(|argv| argv.first())
+        .is_some_and(|argv0| argv0.rsplit('/').next() == Some(MPS_SERVER))
+}
+
+fn note_error(errors: &mut Vec<String>, path: &str, e: &io::Error) {
+    if e.kind() != io::ErrorKind::NotFound {
+        errors.push(format!("{path}: {e}"));
+    }
+}
+
+fn read_text(fs: &dyn RootFs, path: &str, cap: usize, errors: &mut Vec<String>) -> Option<String> {
+    match fs.read_to_string(path, cap) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            note_error(errors, path, &e);
+            None
+        }
+    }
+}
+
+fn read_cmdline(
+    fs: &dyn RootFs,
+    pid: u32,
+    cap: usize,
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let path = format!("/proc/{pid}/cmdline");
+    match fs.read_bytes(&path, cap) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.trim_end_matches('\0');
+            if text.is_empty() {
+                Some(Vec::new())
+            } else {
+                Some(text.split('\0').map(str::to_string).collect())
+            }
+        }
+        Err(e) => {
+            note_error(errors, &path, &e);
+            None
+        }
+    }
+}
+
+fn list_pids(fs: &dyn RootFs, errors: &mut Vec<String>) -> Vec<u32> {
+    let names = match fs.read_dir("/proc") {
+        Ok(names) => names,
+        Err(e) => {
+            note_error(errors, "/proc", &e);
+            return Vec::new();
+        }
+    };
+    let mut pids: Vec<u32> = names
+        .iter()
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn collect_handles(ctx: &ScanCtx<'_>, pid: u32, errors: &mut Vec<String>) -> Vec<GpuHandle> {
+    let dir = format!("/proc/{pid}/fd");
+    let names = match ctx.fs.read_dir(&dir) {
+        Ok(names) => names,
+        Err(e) => {
+            note_error(errors, &dir, &e);
+            return Vec::new();
+        }
+    };
+    let mut fds: Vec<u32> = names.iter().filter_map(|n| n.parse().ok()).collect();
+    fds.sort_unstable();
+    let mut handles = Vec::new();
+    for fd in fds {
+        let path = format!("{dir}/{fd}");
+        let Ok(link) = ctx.fs.read_link(&path) else {
+            continue;
+        };
+        if !link.starts_with("/dev/") {
+            continue;
+        }
+        let (major, minor) = match ctx.fs.stat_rdev(&path) {
+            Ok(Some(rdev)) => rdev,
+            Ok(None) => continue,
+            Err(e) => {
+                note_error(errors, &path, &e);
+                continue;
+            }
+        };
+        let Some(class) = ctx.majors.class_of(major) else {
+            continue;
+        };
+        handles.push(GpuHandle {
+            fd,
+            major,
+            minor,
+            class,
+            link,
+            gpu: GpuRef::Unknown,
+            drm: None,
+            skipped: None,
+        });
+    }
+    handles
+}
+
+fn drm_gpu(ctx: &ScanCtx<'_>, minor: u32) -> GpuRef {
+    let path = format!("/sys/dev/char/{}:{minor}/device", ctx.majors.drm);
+    ctx.fs
+        .read_link(&path)
+        .ok()
+        .and_then(|target| {
+            let name = target.trim_end_matches('/').rsplit('/').next()?.to_string();
+            Bdf::parse(&name)
+        })
+        .map_or(GpuRef::Unknown, GpuRef::Bdf)
+}
+
+fn resolve_gpu(ctx: &ScanCtx<'_>, h: &GpuHandle, drm_cache: &mut BTreeMap<u32, GpuRef>) -> GpuRef {
+    match h.class {
+        DevClass::Nvidia => ctx
+            .nvidia_minors
+            .get(&h.minor)
+            .map_or(GpuRef::AnyNvidia, |bdf| GpuRef::Bdf(bdf.clone())),
+        DevClass::NvidiaUvm | DevClass::NvidiaCaps => GpuRef::AnyNvidia,
+        DevClass::Kfd => GpuRef::AnyAmd,
+        DevClass::Drm => drm_cache
+            .entry(h.minor)
+            .or_insert_with(|| drm_gpu(ctx, h.minor))
+            .clone(),
+    }
+}
+
+fn fill_handles(
+    ctx: &ScanCtx<'_>,
+    pid_target: &Target,
+    handles: Vec<GpuHandle>,
+    drm_cache: &mut BTreeMap<u32, GpuRef>,
+    errors: &mut Vec<String>,
+) -> Vec<GpuHandle> {
+    let Target::Pid { pid, .. } = *pid_target else {
+        return handles;
+    };
+    let mut seen_clients: BTreeSet<(Option<String>, u64)> = BTreeSet::new();
+    let mut kept = Vec::with_capacity(handles.len());
+    for mut handle in handles {
+        handle.gpu = resolve_gpu(ctx, &handle, drm_cache);
+        if handle.class != DevClass::Drm {
+            kept.push(handle);
+            continue;
+        }
+        let gpu_target = match &handle.gpu {
+            GpuRef::Bdf(bdf) => Some(Target::Gpu(bdf.clone())),
+            _ => None,
+        };
+        if let Some(target) = &gpu_target {
+            if ctx.quarantine.contains(target) {
+                handle.skipped = Some("quarantined".to_string());
+                kept.push(handle);
+                continue;
+            }
+            ctx.inflight.set(target.clone());
+        }
+        let path = format!("/proc/{pid}/fdinfo/{}", handle.fd);
+        let read = ctx.fs.read_to_string(&path, ctx.read_cap);
+        if gpu_target.is_some() {
+            ctx.inflight.set(pid_target.clone());
+        }
+        match read {
+            Ok(text) => {
+                let usage = parse_fdinfo(&text);
+                if let Some(id) = usage.client_id
+                    && !seen_clients.insert((usage.driver.clone(), id))
+                {
+                    continue;
+                }
+                handle.drm = Some(usage);
+            }
+            Err(e) => note_error(errors, &path, &e),
+        }
+        kept.push(handle);
+    }
+    kept
+}
+
+pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
+    let fs = ctx.fs;
+    let cap = ctx.read_cap;
+    let mut snap = ProcSnapshot::default();
+    let mut live: BTreeSet<(u32, u64)> = BTreeSet::new();
+    let mut drm_cache: BTreeMap<u32, GpuRef> = BTreeMap::new();
+    for pid in list_pids(fs, &mut snap.errors) {
+        let stat_path = format!("/proc/{pid}/stat");
+        let Some(stat) = read_text(fs, &stat_path, cap, &mut snap.errors) else {
+            continue;
+        };
+        let Some((state, start_time)) = parse_stat(&stat) else {
+            snap.errors.push(format!("{stat_path}: unparsable"));
+            continue;
+        };
+        live.insert((pid, start_time));
+        let target = Target::Pid {
+            pid,
+            start: start_time,
+        };
+        if ctx.quarantine.contains(&target) {
+            snap.skipped.push(format!("{target} quarantined"));
+            continue;
+        }
+        ctx.inflight.set(target.clone());
+        let handles = collect_handles(ctx, pid, &mut snap.errors);
+        if handles.is_empty() {
+            continue;
+        }
+        let handles = fill_handles(ctx, &target, handles, &mut drm_cache, &mut snap.errors);
+        let comm = read_text(fs, &format!("/proc/{pid}/comm"), cap, &mut snap.errors)
+            .map(|s| s.trim_end().to_string())
+            .unwrap_or_default();
+        let (ppid, nspid) = read_text(fs, &format!("/proc/{pid}/status"), cap, &mut snap.errors)
+            .map(|t| parse_status(&t))
+            .unwrap_or_default();
+        let container = read_text(fs, &format!("/proc/{pid}/cgroup"), cap, &mut snap.errors)
+            .map(|t| parse_cgroup(&t))
+            .unwrap_or_default();
+        let key = (pid, start_time);
+        let cmdline = match ctx.cmdline_cache.get(&key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let read = read_cmdline(fs, pid, cap, &mut snap.errors);
+                ctx.cmdline_cache.insert(key, read.clone());
+                read
+            }
+        };
+        let mps_server = is_mps_server(&comm, cmdline.as_deref());
+        snap.processes.push(GpuProcess {
+            pid,
+            start_time,
+            comm,
+            cmdline,
+            ppid,
+            nspid,
+            container,
+            handles,
+            mps_server,
+            state,
+        });
+    }
+    ctx.inflight.clear();
+    ctx.cmdline_cache.retain(|key, _| live.contains(key));
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::policy::QuarantineScope;
+    use crate::clock::Stamp;
+    use crate::fs::{FixtureFs, RealFs};
+    use crate::quarantine::{QEntry, Target};
+    use crate::scan::devices::parse_proc_devices;
+    use nix::time::{ClockId, clock_gettime};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    const READ_CAP: usize = 65536;
+
+    fn basic_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/scenarios/_shared/roots/basic")
+    }
+
+    fn bdf(s: &str) -> Bdf {
+        Bdf::parse(s).unwrap()
+    }
+
+    fn nvidia_minors() -> BTreeMap<u32, Bdf> {
+        BTreeMap::from([(0, bdf("0000:0a:00.0")), (3, bdf("0000:0b:00.0"))])
+    }
+
+    struct Env {
+        fs: FixtureFs,
+        majors: Majors,
+        minors: BTreeMap<u32, Bdf>,
+        quarantine: Quarantine,
+        inflight: InFlight,
+        cache: BTreeMap<(u32, u64), Option<Vec<String>>>,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let fs = FixtureFs::new(basic_root());
+            let majors = parse_proc_devices(&fs.read_to_string("/proc/devices", 4096).unwrap());
+            Env {
+                fs,
+                majors,
+                minors: nvidia_minors(),
+                quarantine: Quarantine::new(),
+                inflight: InFlight::new(),
+                cache: BTreeMap::new(),
+            }
+        }
+
+        fn scan(&mut self) -> ProcSnapshot {
+            let mut ctx = ScanCtx {
+                fs: &self.fs,
+                majors: &self.majors,
+                nvidia_minors: &self.minors,
+                quarantine: &self.quarantine,
+                inflight: &self.inflight,
+                cmdline_cache: &mut self.cache,
+                read_cap: READ_CAP,
+            };
+            scan_processes(&mut ctx)
+        }
+    }
+
+    fn proc_of(snap: &ProcSnapshot, pid: u32) -> &GpuProcess {
+        snap.processes.iter().find(|p| p.pid == pid).unwrap()
+    }
+
+    fn quarantine_entry(scope: QuarantineScope) -> QEntry {
+        QEntry {
+            reason: "test".into(),
+            scope,
+            since: Stamp {
+                mono_us: 1,
+                wall_ms: 1,
+            },
+            incident: None,
+        }
+    }
+
+    #[test]
+    fn finds_gpu_processes_only() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        let pids: Vec<u32> = snap.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![100, 200, 400]);
+        assert!(snap.skipped.is_empty());
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+    }
+
+    #[test]
+    fn process_fields_come_from_proc_files() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        let p = proc_of(&snap, 100);
+        assert_eq!(p.start_time, 123456);
+        assert_eq!(p.state, 'S');
+        assert_eq!(p.comm, "python3");
+        assert_eq!(
+            p.cmdline,
+            Some(vec![
+                "python3".to_string(),
+                "train.py".to_string(),
+                "--epochs".to_string(),
+                "10".to_string()
+            ])
+        );
+        assert_eq!(p.ppid, Some(1));
+        assert_eq!(p.nspid, vec![100, 7]);
+        assert_eq!(
+            p.container.pod_uid.as_deref(),
+            Some("1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d")
+        );
+        assert!(p.container.container_id.is_some());
+        assert!(!p.mps_server);
+        assert_eq!(proc_of(&snap, 400).state, 'D');
+    }
+
+    #[test]
+    fn drm_handle_maps_to_bdf_and_parses_fdinfo() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        let h = &proc_of(&snap, 100).handles[0];
+        assert_eq!(h.fd, 3);
+        assert_eq!((h.major, h.minor), (226, 128));
+        assert_eq!(h.class, DevClass::Drm);
+        assert_eq!(h.link, "/dev/dri/renderD128");
+        assert_eq!(h.gpu, GpuRef::Bdf(bdf("0000:03:00.0")));
+        assert_eq!(h.skipped, None);
+        let drm = h.drm.as_ref().unwrap();
+        assert_eq!(drm.client_id, Some(17));
+        assert_eq!(drm.memory["vram"], 1048576);
+    }
+
+    #[test]
+    fn dedups_same_client_id() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        let handles = &proc_of(&snap, 100).handles;
+        assert_eq!(handles.len(), 1);
+        assert!(handles[0].drm.is_some());
+    }
+
+    #[test]
+    fn mps_server_marked() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        assert!(proc_of(&snap, 200).mps_server);
+        assert!(!proc_of(&snap, 400).mps_server);
+        let h = &proc_of(&snap, 200).handles[0];
+        assert_eq!(h.class, DevClass::Nvidia);
+        assert_eq!(h.gpu, GpuRef::Bdf(bdf("0000:0a:00.0")));
+    }
+
+    #[test]
+    fn mps_server_with_truncated_comm_needs_cmdline() {
+        use super::is_mps_server;
+        let full = Some(vec!["/usr/bin/nvidia-cuda-mps-server".to_string()]);
+        let control = Some(vec![
+            "nvidia-cuda-mps-control".to_string(),
+            "-d".to_string(),
+        ]);
+        assert!(is_mps_server("nvidia-cuda-mps-server", None));
+        assert!(is_mps_server("nvidia-cuda-mps", full.as_deref()));
+        assert!(!is_mps_server("nvidia-cuda-mps", control.as_deref()));
+        assert!(!is_mps_server("nvidia-cuda-mps", None));
+        assert!(!is_mps_server("python3", full.as_deref()));
+    }
+
+    #[test]
+    fn renamed_device_uses_rdev() {
+        let mut env = Env::new();
+        let snap = env.scan();
+        let h = &proc_of(&snap, 400).handles[0];
+        assert_eq!(h.minor, 3);
+        assert_eq!(h.class, DevClass::Nvidia);
+        assert_eq!(h.link, "/dev/nvidia0");
+        assert_eq!(h.gpu, GpuRef::Bdf(env.minors[&3].clone()));
+    }
+
+    #[test]
+    fn unmapped_nvidia_minor_is_any_nvidia() {
+        let mut env = Env::new();
+        env.minors.clear();
+        let snap = env.scan();
+        assert_eq!(proc_of(&snap, 400).handles[0].gpu, GpuRef::AnyNvidia);
+    }
+
+    #[test]
+    fn non_dev_fds_never_stat() {
+        let mut env = Env::new();
+        let mark = env.fs.access_mark();
+        env.scan();
+        let log = env.fs.accesses_since(mark);
+        assert!(
+            !log.iter()
+                .any(|e| e.starts_with("stat:/proc/300/") || e.starts_with("/proc/300/fdinfo")),
+            "{log:?}"
+        );
+        assert!(!log.contains(&"stat:/proc/100/fd/5".to_string()), "{log:?}");
+        assert!(log.contains(&"stat:/proc/100/fd/6".to_string()), "{log:?}");
+    }
+
+    #[test]
+    fn nothing_read_from_process_without_gpu_fd() {
+        let mut env = Env::new();
+        let mark = env.fs.access_mark();
+        env.scan();
+        let log = env.fs.accesses_since(mark);
+        for name in ["comm", "status", "cgroup", "cmdline"] {
+            assert!(!log.contains(&format!("/proc/300/{name}")), "{name}");
+        }
+        assert!(log.contains(&"/proc/300/stat".to_string()));
+        assert!(!log.iter().any(|e| e.contains("environ")));
+    }
+
+    #[test]
+    fn fdinfo_skipped_for_quarantined_gpu() {
+        let mut env = Env::new();
+        env.quarantine.add(
+            Target::Gpu(bdf("0000:03:00.0")),
+            quarantine_entry(QuarantineScope::Boot),
+        );
+        let mark = env.fs.access_mark();
+        let snap = env.scan();
+        let handles = &proc_of(&snap, 100).handles;
+        assert!(!handles.is_empty());
+        for h in handles {
+            assert_eq!(h.skipped.as_deref(), Some("quarantined"));
+            assert!(h.drm.is_none());
+        }
+        let log = env.fs.accesses_since(mark);
+        assert!(!log.iter().any(|e| e.contains("fdinfo")), "{log:?}");
+        assert!(log.contains(&"/proc/100/comm".to_string()));
+    }
+
+    #[test]
+    fn quarantined_pid_is_skipped() {
+        let mut env = Env::new();
+        env.quarantine.add(
+            Target::Pid {
+                pid: 100,
+                start: 123456,
+            },
+            quarantine_entry(QuarantineScope::Boot),
+        );
+        let mark = env.fs.access_mark();
+        let snap = env.scan();
+        let pids: Vec<u32> = snap.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![200, 400]);
+        assert_eq!(snap.skipped, vec!["pid:100:123456 quarantined".to_string()]);
+        let log = env.fs.accesses_since(mark);
+        assert!(!log.iter().any(|e| e.contains("/proc/100/fd")), "{log:?}");
+        assert!(!log.contains(&"/proc/100/cmdline".to_string()));
+    }
+
+    #[test]
+    fn pid_quarantine_is_keyed_by_start_time() {
+        let mut env = Env::new();
+        env.quarantine.add(
+            Target::Pid {
+                pid: 100,
+                start: 999,
+            },
+            quarantine_entry(QuarantineScope::Boot),
+        );
+        let snap = env.scan();
+        assert!(snap.processes.iter().any(|p| p.pid == 100));
+        assert!(snap.skipped.is_empty());
+    }
+
+    #[test]
+    fn cmdline_read_once() {
+        let mut env = Env::new();
+        let mark = env.fs.access_mark();
+        env.scan();
+        let second = env.scan();
+        let log = env.fs.accesses_since(mark);
+        let reads = log.iter().filter(|e| *e == "/proc/100/cmdline").count();
+        assert_eq!(reads, 1);
+        assert_eq!(
+            proc_of(&second, 100).cmdline.as_ref().map(Vec::len),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn cmdline_cache_drops_vanished_processes() {
+        let mut env = Env::new();
+        env.scan();
+        env.cache.insert((999, 1), Some(vec!["gone".into()]));
+        env.cache.insert((100, 5), None);
+        env.scan();
+        assert!(env.cache.contains_key(&(100, 123456)));
+        assert!(!env.cache.contains_key(&(999, 1)));
+        assert!(!env.cache.contains_key(&(100, 5)));
+    }
+
+    #[test]
+    fn inflight_cleared_after_scan() {
+        let mut env = Env::new();
+        env.scan();
+        assert_eq!(env.inflight.get(), None);
+    }
+
+    #[test]
+    fn stat_fields_survive_awkward_comm() {
+        use super::parse_stat;
+        let line = "55 (a) b) R 1 55 55 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0 0\n";
+        assert_eq!(parse_stat(line), Some(('R', 777)));
+        assert_eq!(parse_stat("garbage"), None);
+        assert_eq!(parse_stat("1 (x) S 1"), None);
+    }
+
+    fn cpu_now() -> Duration {
+        let ts = clock_gettime(ClockId::CLOCK_PROCESS_CPUTIME_ID).unwrap();
+        Duration::new(ts.tv_sec() as u64, ts.tv_nsec() as u32)
+    }
+
+    fn write_stat(proc_dir: &Path, pid: u32) {
+        let stat = format!(
+            "{pid} (worker) S 1 {pid} {pid} 0 -1 4194304 1500 0 0 0 20 5 0 0 20 0 8 0 {} 1073741824 5000 0 0 0 0 0 0 0 0 0 0 0 0 17 2 0 0 0 0 0\n",
+            u64::from(pid) * 10
+        );
+        std::fs::write(proc_dir.join("stat"), stat).unwrap();
+    }
+
+    fn write_fds(proc_dir: &Path, targets: &[String]) {
+        let fd_dir = proc_dir.join("fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        for (n, target) in targets.iter().enumerate() {
+            std::os::unix::fs::symlink(target, fd_dir.join(n.to_string())).unwrap();
+        }
+    }
+
+    fn filler_fds(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| match n % 3 {
+                0 => format!("socket:[{}]", 9000 + n),
+                1 => format!("pipe:[{}]", 8000 + n),
+                _ => format!("/var/lib/data/file{n}.bin"),
+            })
+            .collect()
+    }
+
+    fn build_benchmark_root(root: &Path, gpu: u32, other: u32) {
+        let sys = root.join("sys/dev/char/1:3");
+        std::fs::create_dir_all(&sys).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0",
+            sys.join("device"),
+        )
+        .unwrap();
+        for pid in 1000..1000 + gpu {
+            let dir = root.join(format!("proc/{pid}"));
+            std::fs::create_dir_all(dir.join("fdinfo")).unwrap();
+            write_stat(&dir, pid);
+            std::fs::write(dir.join("comm"), "worker\n").unwrap();
+            std::fs::write(dir.join("cmdline"), "worker\0--run\0").unwrap();
+            std::fs::write(dir.join("status"), format!("PPid:\t1\nNSpid:\t{pid}\t7\n")).unwrap();
+            std::fs::write(dir.join("cgroup"), "0::/system.slice/worker.service\n").unwrap();
+            let mut targets = vec!["/dev/null".to_string(); 4];
+            targets.extend(filler_fds(16));
+            write_fds(&dir, &targets);
+            for fd in 0..4u32 {
+                let client = u64::from(pid) * 10 + u64::from(fd / 2);
+                let body = format!(
+                    "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t{client}\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t1024 KiB\ndrm-engine-gfx:\t5000 ns\n"
+                );
+                std::fs::write(dir.join(format!("fdinfo/{fd}")), body).unwrap();
+            }
+        }
+        for pid in 10_000..10_000 + other {
+            let dir = root.join(format!("proc/{pid}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            write_stat(&dir, pid);
+            let mut targets = vec!["/dev/ptmx".to_string(); 2];
+            targets.extend(filler_fds(18));
+            write_fds(&dir, &targets);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn scan_budget_256_gpu_2000_other() {
+        let dir = TempDir::new().unwrap();
+        build_benchmark_root(dir.path(), 256, 2000);
+        let fs = RealFs::new(dir.path().to_path_buf());
+        let majors = Majors {
+            drm: 1,
+            ..Majors::default()
+        };
+        let minors = BTreeMap::new();
+        let quarantine = Quarantine::new();
+        let inflight = InFlight::new();
+        let mut cache = BTreeMap::new();
+        let mut run = || {
+            let mut ctx = ScanCtx {
+                fs: &fs,
+                majors: &majors,
+                nvidia_minors: &minors,
+                quarantine: &quarantine,
+                inflight: &inflight,
+                cmdline_cache: &mut cache,
+                read_cap: READ_CAP,
+            };
+            let before = cpu_now();
+            let snap = scan_processes(&mut ctx);
+            let spent = cpu_now() - before;
+            assert_eq!(snap.processes.len(), 256);
+            assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+            spent
+        };
+        let first = run();
+        let mut samples: Vec<Duration> = (0..10).map(|_| run()).collect();
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        println!("scan_budget first={first:?} median={median:?} samples={samples:?}");
+        assert!(median < Duration::from_millis(50), "median {median:?}");
+    }
+}
