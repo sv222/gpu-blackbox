@@ -1,0 +1,7 @@
+# synthetic: older-kernel form without the inner "amdgpu:" prefix (dev_info in amdgpu_device.c)
+6,13001,400000000,-;amdgpu 0000:44:00.0: GPU reset begin!
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0
+6,13002,401000000,-;amdgpu 0000:44:00.0: GPU reset(5) succeeded!
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:44:00.0

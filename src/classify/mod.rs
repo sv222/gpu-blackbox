@@ -89,9 +89,12 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     xid_name: Regex::new(r"\bname=([^,]+)").unwrap(),
     amd_ring: Regex::new(r"\bring (\S+) timeout, signaled seq=").unwrap(),
     amd_process: Regex::new(r"Process information: process (.*?) pid (\d+) thread ").unwrap(),
-    amd_reset_begin: Regex::new(r"amdgpu: GPU reset begin!").unwrap(),
-    amd_reset_done: Regex::new(r"amdgpu: GPU reset\(\d+\) succeeded!").unwrap(),
-    amd_ras: Regex::new(r"(?i)amdgpu.*\b(?:uncorrectable|RAS)\b.*\b(?:error|errors|fatal)\b").unwrap(),
+    amd_reset_begin: Regex::new(r"\bamdgpu\b.*\bGPU reset begin!").unwrap(),
+    amd_reset_done: Regex::new(r"\bamdgpu\b.*\bGPU reset\(\d+\) succeeded!").unwrap(),
+    amd_ras: Regex::new(
+        r"^amdgpu \S+: (\d+) uncorrectable hardware errors(?: and \d+ deferred hardware errors)? detected in (\S+) block",
+    )
+    .unwrap(),
     i915_hang: Regex::new(r"i915 \S+: (?:\[drm\] )?GPU HANG: ecode ([0-9A-Za-z:]+)").unwrap(),
     xe_hang: Regex::new(r"\bxe \S+: .*Timedout job: seqno=").unwrap(),
     xe_reset_done: Regex::new(r"\bxe \S+: .*GT\d+: reset done").unwrap(),
@@ -161,9 +164,11 @@ pub fn classify(rec: &KmsgRecord) -> Option<Classified> {
     if p.amd_reset_done.is_match(msg) {
         return Some(amd(TriggerKind::AmdResetDone));
     }
-    if p.amd_ras.is_match(msg) {
-        return Some(amd(TriggerKind::AmdRas {
-            detail: msg.chars().take(200).collect(),
+    if let Some(c) = p.amd_ras.captures(msg) {
+        let ue_delta: u64 = c[1].parse().ok()?;
+        return Some(amd(TriggerKind::AmdRasCounter {
+            block: c[2].to_ascii_lowercase(),
+            ue_delta,
         }));
     }
     if let Some(c) = p.i915_hang.captures(msg) {
@@ -324,6 +329,32 @@ mod tests {
         assert_eq!(got[0].kind, TriggerKind::AmdResetBegin);
         assert_eq!(got[1].kind, TriggerKind::AmdResetDone);
         assert_eq!(got[1].gpu, bdf("0000:44:00.0"));
+    }
+
+    #[test]
+    fn amd_reset_legacy_prefix() {
+        let got = classify_all("amd_reset_legacy");
+        assert_eq!(got[0].kind, TriggerKind::AmdResetBegin);
+        assert_eq!(got[1].kind, TriggerKind::AmdResetDone);
+        assert_eq!(got[1].gpu, bdf("0000:44:00.0"));
+    }
+
+    #[test]
+    fn amd_ras_ue_counter() {
+        let got = classify_all("amd_ras_ue");
+        assert_eq!(
+            got[0].kind,
+            TriggerKind::AmdRasCounter {
+                block: "umc".into(),
+                ue_delta: 2
+            }
+        );
+        assert_eq!(got[0].gpu, bdf("0000:44:00.0"));
+    }
+
+    #[test]
+    fn amd_ras_correctable_is_none() {
+        assert!(classify_all("amd_ras_ce").is_empty());
     }
 
     #[test]

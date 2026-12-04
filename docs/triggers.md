@@ -31,10 +31,12 @@ Source for all codes: NVIDIA Xid catalog, https://docs.nvidia.com/deploy/xid-err
 | AmdRingTimeout, AmdResetBegin, I915Hang, XeHang | trigger | until_recovery | trigger |
 | AmdResetDone, IntelResetDone | info | none | recovery |
 | AmdProcessInfo | info | none | enrichment |
-| AmdRas, AmdRasCounter, NvmlDbe | trigger | incident | trigger |
+| AmdRasCounter, AmdRas, NvmlDbe | trigger | incident | trigger |
 | PcieAer fatal | trigger | boot | trigger |
 | PcieAer non-fatal | warn | none | ignore |
 | Devcoredump | trigger | none | trigger |
 | NvmlXid | same as NvidiaXid with the same code | | |
 
 Corrected PCIe AER lines are not classified.
+
+AmdRasCounter is matched only on the verified amdgpu_umc.c string "N uncorrectable hardware errors detected in <BLOCK> block" (optionally "and M deferred hardware errors"). Correctable lines and other RAS wording are not classified. The AmdRas kind is kept in the enum but the classifier does not emit it.
