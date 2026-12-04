@@ -69,7 +69,8 @@ mod tests {
 
     #[test]
     fn framer_joins_continuations() {
-        let data = "6,1,1,-;a\n SUBSYSTEM=pci\n DEVICE=+pci:x\n6,2,2,-;b\n SUBSYSTEM=pci\n6,3,3,-;c\n";
+        let data =
+            "6,1,1,-;a\n SUBSYSTEM=pci\n DEVICE=+pci:x\n6,2,2,-;b\n SUBSYSTEM=pci\n6,3,3,-;c\n";
         let items: Vec<String> = LineFramer::new(Cursor::new(data))
             .map(|r| r.unwrap())
             .collect();

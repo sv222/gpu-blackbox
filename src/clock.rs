@@ -18,7 +18,8 @@ pub struct RealClock;
 
 impl Clock for RealClock {
     fn now(&self) -> Stamp {
-        let ts = clock_gettime(ClockId::CLOCK_MONOTONIC).expect("CLOCK_MONOTONIC is always available");
+        let ts =
+            clock_gettime(ClockId::CLOCK_MONOTONIC).expect("CLOCK_MONOTONIC is always available");
         let mono_us = ts.tv_sec() as u64 * 1_000_000 + ts.tv_nsec() as u64 / 1_000;
         let wall_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_millis() as i64,
@@ -34,7 +35,9 @@ pub struct FakeClock {
 
 impl FakeClock {
     pub fn new(start: Stamp) -> Self {
-        Self { current: Mutex::new(start) }
+        Self {
+            current: Mutex::new(start),
+        }
     }
 
     pub fn advance_ms(&self, ms: u64) {
@@ -56,8 +59,17 @@ mod tests {
 
     #[test]
     fn fake_clock_advances_both_clocks() {
-        let c = FakeClock::new(Stamp { mono_us: 5, wall_ms: 1000 });
+        let c = FakeClock::new(Stamp {
+            mono_us: 5,
+            wall_ms: 1000,
+        });
         c.advance_ms(3);
-        assert_eq!(c.now(), Stamp { mono_us: 3005, wall_ms: 1003 });
+        assert_eq!(
+            c.now(),
+            Stamp {
+                mono_us: 3005,
+                wall_ms: 1003
+            }
+        );
     }
 }

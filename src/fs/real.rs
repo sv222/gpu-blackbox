@@ -27,7 +27,9 @@ impl RootFs for RealFs {
 
     fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        File::open(self.resolve(path))?.take(cap as u64).read_to_end(&mut buf)?;
+        File::open(self.resolve(path))?
+            .take(cap as u64)
+            .read_to_end(&mut buf)?;
         Ok(buf)
     }
 
@@ -41,7 +43,9 @@ impl RootFs for RealFs {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
-        Ok(fs::read_link(self.resolve(path))?.to_string_lossy().into_owned())
+        Ok(fs::read_link(self.resolve(path))?
+            .to_string_lossy()
+            .into_owned())
     }
 
     fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>> {
@@ -62,14 +66,23 @@ impl RootFs for RealFs {
     }
 
     fn open_read(&self, path: &str) -> io::Result<File> {
-        OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(self.resolve(path))
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.resolve(path))
     }
 
     fn open_rw(&self, path: &str) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(self.resolve(path))
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.resolve(path))
     }
 
     fn open_append(&self, path: &str) -> io::Result<File> {
-        OpenOptions::new().append(true).create(true).open(self.resolve(path))
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.resolve(path))
     }
 }

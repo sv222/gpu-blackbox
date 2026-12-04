@@ -1,7 +1,7 @@
+use nvml_wrapper::Nvml;
 use nvml_wrapper::bitmasks::event::EventTypes;
 use nvml_wrapper::enums::event::XidError;
 use nvml_wrapper::error::NvmlError;
-use nvml_wrapper::Nvml;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -45,7 +45,10 @@ fn init_and_enumerate() {
     assert_eq!(nvml.device_count().unwrap(), 2);
     let d0 = nvml.device_by_index(0).unwrap();
     assert!(d0.pci_info().unwrap().bus_id.contains("3b:00"));
-    assert_eq!(d0.uuid().unwrap(), "GPU-00000000-0000-0000-0000-000000000001");
+    assert_eq!(
+        d0.uuid().unwrap(),
+        "GPU-00000000-0000-0000-0000-000000000001"
+    );
 }
 
 #[test]
@@ -59,7 +62,10 @@ fn xid_delivered_once() {
     let set = nvml.create_event_set().unwrap();
     let d0 = nvml.device_by_index(0).unwrap();
     let set = d0
-        .register_events(EventTypes::CRITICAL_XID_ERROR | EventTypes::DOUBLE_BIT_ECC_ERROR, set)
+        .register_events(
+            EventTypes::CRITICAL_XID_ERROR | EventTypes::DOUBLE_BIT_ECC_ERROR,
+            set,
+        )
         .unwrap();
     let ev = set.wait(2000).unwrap();
     assert_eq!(ev.event_type, EventTypes::CRITICAL_XID_ERROR);
