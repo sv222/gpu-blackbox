@@ -22,7 +22,7 @@ fn parse_amount(value: &str, memory: bool) -> Option<u64> {
     let mult = match (unit, memory) {
         (None, _) => 1,
         (Some("B"), true) => 1,
-        (Some("KiB"), true) => 1 << 10,
+        (Some("KiB" | "kB"), true) => 1 << 10,
         (Some("MiB"), true) => 1 << 20,
         (Some("GiB"), true) => 1 << 30,
         (Some("ns"), false) => 1,
@@ -58,6 +58,7 @@ pub fn parse_fdinfo(text: &str) -> DrmUsage {
                     && let Some(n) = parse_amount(value, true)
                 {
                     usage.memory.insert(region.to_string(), n);
+                } else if key.starts_with("drm-total-cycles-") {
                 } else if let Some(region) = key.strip_prefix("drm-total-")
                     && let Some(n) = parse_amount(value, true)
                 {
@@ -115,8 +116,27 @@ mod tests {
     }
 
     #[test]
+    fn fdinfo_amdgpu_legacy_kb() {
+        let u = parse_fdinfo("vram mem:\t2048 kB\ndrm-memory-gtt:\t1 kB\n");
+        assert_eq!(u.memory["vram"], 2097152);
+        assert_eq!(u.memory["gtt"], 1024);
+    }
+
+    #[test]
+    fn fdinfo_cycles_not_memory() {
+        let u = parse_fdinfo(
+            "drm-total-cycles-rcs:\t12345\ndrm-cycles-rcs:\t99\ndrm-maxfreq-rcs:\t1000 Hz\ndrm-total-vram0:\t4 KiB\n",
+        );
+        assert_eq!(u.memory.len(), 1);
+        assert_eq!(u.memory["total-vram0"], 4096);
+        assert!(u.engines.is_empty());
+    }
+
+    #[test]
     fn fdinfo_i915() {
-        let u = parse_fdinfo("drm-driver:\ti915\ndrm-client-id:\t3\ndrm-pdev:\t0000:00:02.0\ndrm-engine-render:\t123 ns\ndrm-engine-capacity-render:\t1\n");
+        let u = parse_fdinfo(
+            "drm-driver:\ti915\ndrm-client-id:\t3\ndrm-pdev:\t0000:00:02.0\ndrm-engine-render:\t123 ns\ndrm-engine-capacity-render:\t1\n",
+        );
         assert_eq!(u.driver.as_deref(), Some("i915"));
         assert_eq!(u.engines["render"], 123);
         assert_eq!(u.engines.len(), 1);
@@ -124,7 +144,9 @@ mod tests {
 
     #[test]
     fn fdinfo_units_and_total_resident() {
-        let u = parse_fdinfo("drm-total-vram0:\t2 GiB\ndrm-resident-vram0:\t3\ndrm-memory-gtt:\t4 MiB\n");
+        let u = parse_fdinfo(
+            "drm-total-vram0:\t2 GiB\ndrm-resident-vram0:\t3\ndrm-memory-gtt:\t4 MiB\n",
+        );
         assert_eq!(u.memory["total-vram0"], 2 * 1024 * 1024 * 1024);
         assert_eq!(u.memory["resident-vram0"], 3);
         assert_eq!(u.memory["gtt"], 4 * 1024 * 1024);
@@ -132,7 +154,9 @@ mod tests {
 
     #[test]
     fn fdinfo_malformed_never_panics() {
-        let u = parse_fdinfo("drm-client-id:\tabc\ndrm-memory-vram:\txx KiB\n:::\n\ndrm-engine-gfx\n\u{0}\ndrm-pdev:\tnope\n");
+        let u = parse_fdinfo(
+            "drm-client-id:\tabc\ndrm-memory-vram:\txx KiB\n:::\n\ndrm-engine-gfx\n\u{0}\ndrm-pdev:\tnope\n",
+        );
         assert_eq!(u.client_id, None);
         assert!(u.memory.is_empty());
         assert_eq!(u.pdev, None);

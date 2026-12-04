@@ -31,8 +31,17 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
 fn pick_path(text: &str) -> String {
     let all = entries(text);
     let unified = all.iter().find(|e| e.controllers.is_empty());
-    let memory = || all.iter().find(|e| e.controllers.split(',').any(|c| c == "memory"));
-    let cpu = || all.iter().find(|e| e.controllers.split(',').any(|c| c == "cpu" || c == "cpuacct"));
+    let memory = || {
+        all.iter()
+            .find(|e| e.controllers.split(',').any(|c| c == "memory"))
+    };
+    let cpu = || {
+        all.iter().find(|e| {
+            e.controllers
+                .split(',')
+                .any(|c| c == "cpu" || c == "cpuacct")
+        })
+    };
     unified
         .or_else(memory)
         .or_else(cpu)
@@ -45,7 +54,9 @@ fn is_hex64(s: &str) -> bool {
 }
 
 fn is_uid(s: &str) -> bool {
-    s.len() >= 8 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    s.len() >= 8
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
 }
 
 pub fn parse_cgroup(text: &str) -> ContainerRef {
@@ -60,7 +71,10 @@ pub fn parse_cgroup(text: &str) -> ContainerRef {
             .unwrap_or(seg);
         if let Some(uid) = seg.strip_prefix("pod").filter(|u| is_uid(u)) {
             pod_uid = Some(uid.replace('_', "-"));
-        } else if let Some((_, uid)) = seg.rsplit_once("-pod").filter(|(p, u)| p.starts_with("kubepods") && is_uid(u)) {
+        } else if let Some((_, uid)) = seg
+            .rsplit_once("-pod")
+            .filter(|(p, u)| p.starts_with("kubepods") && is_uid(u))
+        {
             pod_uid = Some(uid.replace('_', "-"));
         }
         match seg {
@@ -76,7 +90,12 @@ pub fn parse_cgroup(text: &str) -> ContainerRef {
     if pod_uid.is_some() && qos.is_none() {
         qos = Some("guaranteed".to_string());
     }
-    ContainerRef { container_id, pod_uid, qos, cgroup_path: path }
+    ContainerRef {
+        container_id,
+        pod_uid,
+        qos,
+        cgroup_path: path,
+    }
 }
 
 #[cfg(test)]
@@ -87,9 +106,14 @@ mod tests {
 
     #[test]
     fn cgroup_v2_containerd() {
-        let t = format!("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b3c4d_5e6f_7a8b_9c0d_1e2f3a4b5c6d.slice/cri-containerd-{ID}.scope\n");
+        let t = format!(
+            "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b3c4d_5e6f_7a8b_9c0d_1e2f3a4b5c6d.slice/cri-containerd-{ID}.scope\n"
+        );
         let r = parse_cgroup(&t);
-        assert_eq!(r.pod_uid.as_deref(), Some("1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"));
+        assert_eq!(
+            r.pod_uid.as_deref(),
+            Some("1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d")
+        );
         assert_eq!(r.qos.as_deref(), Some("burstable"));
         assert_eq!(r.container_id.as_deref(), Some(ID));
         assert!(r.cgroup_path.starts_with("/kubepods.slice/"));

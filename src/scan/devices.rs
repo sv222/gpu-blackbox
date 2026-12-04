@@ -20,7 +20,13 @@ pub struct Majors {
 
 impl Default for Majors {
     fn default() -> Self {
-        Majors { drm: 226, nvidia: 195, nvidia_uvm: None, nvidia_caps: None, kfd: None }
+        Majors {
+            drm: 226,
+            nvidia: 195,
+            nvidia_uvm: None,
+            nvidia_caps: None,
+            kfd: None,
+        }
     }
 }
 
