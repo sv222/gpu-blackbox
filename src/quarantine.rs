@@ -101,6 +101,10 @@ impl Quarantine {
         self.read().contains_key(t)
     }
 
+    pub fn scope_of(&self, t: &Target) -> Option<QuarantineScope> {
+        self.read().get(t).map(|e| e.scope)
+    }
+
     pub fn lift_recovery(&self, gpu: &Bdf) {
         let target = Target::Gpu(gpu.clone());
         let mut map = self.write();
@@ -148,6 +152,19 @@ impl InFlight {
 
     pub fn get(&self) -> Option<Target> {
         self.slot().clone()
+    }
+
+    pub fn enter(&self, t: Target) -> InFlightGuard {
+        self.set(t);
+        InFlightGuard(self.clone())
+    }
+}
+
+pub struct InFlightGuard(InFlight);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -330,6 +347,43 @@ mod tests {
         q.add(t.clone(), entry(QuarantineScope::None, None));
         assert!(!q.contains(&t));
         assert!(q.snapshot().is_empty());
+    }
+
+    #[test]
+    fn scope_of_reports_strongest_scope() {
+        let q = Quarantine::new();
+        let t = Target::Gpu(bdf("0000:03:00.0"));
+        assert_eq!(q.scope_of(&t), None);
+        q.add(t.clone(), entry(QuarantineScope::UntilRecovery, None));
+        assert_eq!(q.scope_of(&t), Some(QuarantineScope::UntilRecovery));
+        q.add(t.clone(), entry(QuarantineScope::Boot, None));
+        q.add(t.clone(), entry(QuarantineScope::Incident, Some("inc-1")));
+        assert_eq!(q.scope_of(&t), Some(QuarantineScope::Boot));
+        assert_eq!(q.scope_of(&Target::Gpu(bdf("0000:04:00.0"))), None);
+    }
+
+    #[test]
+    fn inflight_guard_clears_on_drop() {
+        let f = InFlight::new();
+        let t = Target::Pid { pid: 1, start: 2 };
+        {
+            let _guard = f.enter(t.clone());
+            assert_eq!(f.get(), Some(t));
+        }
+        assert_eq!(f.get(), None);
+    }
+
+    #[test]
+    fn inflight_guard_clears_on_panic() {
+        let f = InFlight::new();
+        let t = Target::Pid { pid: 1, start: 2 };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = f.enter(t.clone());
+            assert_eq!(f.get(), Some(t));
+            panic!("read blew up");
+        }));
+        assert!(result.is_err());
+        assert_eq!(f.get(), None);
     }
 
     #[test]

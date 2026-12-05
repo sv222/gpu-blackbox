@@ -1,0 +1,165 @@
+use crate::fs::RootFs;
+use crate::scan::nvidia::NvidiaTable;
+use crate::schema::v1::NodeInfo;
+
+const UNKNOWN: &str = "unknown";
+const SMALL_CAP: usize = 4096;
+
+fn read_trimmed(fs: &dyn RootFs, path: &str) -> Option<String> {
+    let text = fs.read_to_string(path, SMALL_CAP).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub fn read_node(fs: &dyn RootFs) -> NodeInfo {
+    let or_unknown = |v: Option<String>| v.unwrap_or_else(|| UNKNOWN.to_string());
+    NodeInfo {
+        hostname: or_unknown(
+            read_trimmed(fs, "/etc/hostname")
+                .or_else(|| read_trimmed(fs, "/proc/sys/kernel/hostname")),
+        ),
+        boot_id: or_unknown(read_trimmed(fs, "/proc/sys/kernel/random/boot_id")),
+        kernel: or_unknown(read_trimmed(fs, "/proc/sys/kernel/osrelease")),
+    }
+}
+
+pub fn read_environment(fs: &dyn RootFs, nvidia: Option<&NvidiaTable>) -> serde_json::Value {
+    let node = read_node(fs);
+    let version_line = fs
+        .read_to_string("/proc/driver/nvidia/version", SMALL_CAP)
+        .ok()
+        .and_then(|t| t.lines().next().map(|l| l.trim().to_string()))
+        .filter(|l| !l.is_empty());
+    let gpus: Vec<serde_json::Value> = nvidia
+        .map(|t| {
+            t.gpus
+                .iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "bdf": g.bdf.as_str(),
+                        "minor": g.minor,
+                        "model": g.model,
+                        "skipped": g.skipped,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "kernel": node.kernel,
+        "boot_id": node.boot_id,
+        "nvidia_version": version_line,
+        "gpus": gpus,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::bdf::Bdf;
+    use crate::fs::FixtureFs;
+    use crate::scan::nvidia::NvidiaGpu;
+    use crate::scan::testfs::put;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn node_root() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "etc/hostname", "gpu-node-7\n");
+        put(dir.path(), "proc/sys/kernel/hostname", "kernel-name\n");
+        put(
+            dir.path(),
+            "proc/sys/kernel/random/boot_id",
+            "6f1c0d3a-aaaa-bbbb-cccc-0123456789ab\n",
+        );
+        put(
+            dir.path(),
+            "proc/sys/kernel/osrelease",
+            "6.8.0-45-generic\n",
+        );
+        dir
+    }
+
+    #[test]
+    fn node_info_read() {
+        let dir = node_root();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(
+            read_node(&fs),
+            NodeInfo {
+                hostname: "gpu-node-7".into(),
+                boot_id: "6f1c0d3a-aaaa-bbbb-cccc-0123456789ab".into(),
+                kernel: "6.8.0-45-generic".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn node_hostname_falls_back_to_proc() {
+        let dir = node_root();
+        std::fs::remove_file(dir.path().join("etc/hostname")).unwrap();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(read_node(&fs).hostname, "kernel-name");
+    }
+
+    #[test]
+    fn node_empty_etc_hostname_falls_back_to_proc() {
+        let dir = node_root();
+        put(dir.path(), "etc/hostname", "\n");
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(read_node(&fs).hostname, "kernel-name");
+    }
+
+    #[test]
+    fn node_missing_everything_is_unknown() {
+        let dir = TempDir::new().unwrap();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(
+            read_node(&fs),
+            NodeInfo {
+                hostname: "unknown".into(),
+                boot_id: "unknown".into(),
+                kernel: "unknown".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn environment_lists_kernel_version_line_and_gpus() {
+        let dir = node_root();
+        put(
+            dir.path(),
+            "proc/driver/nvidia/version",
+            "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.15  Tue\nGCC version: gcc 12\n",
+        );
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let table = NvidiaTable {
+            gpus: vec![NvidiaGpu {
+                bdf: Bdf::parse("0000:3b:00.0").unwrap(),
+                minor: 3,
+                model: Some("NVIDIA H100".into()),
+                skipped: None,
+            }],
+            driver_version: Some("550.54.15".into()),
+        };
+        let env = read_environment(&fs, Some(&table));
+        assert_eq!(
+            env,
+            json!({
+                "kernel": "6.8.0-45-generic",
+                "boot_id": "6f1c0d3a-aaaa-bbbb-cccc-0123456789ab",
+                "nvidia_version": "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.15  Tue",
+                "gpus": [{"bdf": "0000:3b:00.0", "minor": 3, "model": "NVIDIA H100", "skipped": null}],
+            })
+        );
+    }
+
+    #[test]
+    fn environment_without_nvidia() {
+        let dir = node_root();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let env = read_environment(&fs, None);
+        assert_eq!(env["nvidia_version"], serde_json::Value::Null);
+        assert_eq!(env["gpus"], json!([]));
+    }
+}

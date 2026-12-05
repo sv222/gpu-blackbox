@@ -217,6 +217,7 @@ impl RootFs for FixtureFs {
     }
 
     fn open_rw(&self, path: &str) -> io::Result<File> {
+        self.record(format!("rw:{path}"));
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -224,6 +225,7 @@ impl RootFs for FixtureFs {
     }
 
     fn open_append(&self, path: &str) -> io::Result<File> {
+        self.record(format!("append:{path}"));
         OpenOptions::new()
             .append(true)
             .create(true)
@@ -336,6 +338,17 @@ mod tests {
         assert!(body.is_empty());
         assert_eq!(fx.accesses_since(mark), vec!["/dev/nvidia0"]);
         assert!(fx.open_read("/dev/missing").is_err());
+    }
+
+    #[test]
+    fn write_opens_are_logged() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fx.access_mark();
+        fx.open_rw("/a").unwrap();
+        fx.open_append("/b").unwrap();
+        assert_eq!(fx.accesses_since(mark), vec!["rw:/a", "append:/b"]);
     }
 
     #[test]
