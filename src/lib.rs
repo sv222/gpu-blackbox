@@ -1,8 +1,10 @@
 pub mod classify;
 pub mod clock;
+pub mod config;
 pub mod core;
 pub mod fs;
 pub mod kmsg;
 pub mod scan;
+pub mod schema;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
