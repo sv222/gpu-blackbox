@@ -19,15 +19,16 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
       - name: Build mock NVML library
-        run: cargo build -p mock-nvml
+        run: cargo build -p mock-nvml --locked
       - name: Test
-        run: cargo test --workspace -- --test-threads=4
+        run: cargo test --workspace --locked -- --test-threads=4
       - name: Schema drift
-        run: cargo run -- schema | diff - docs/schema/incident-v1.json
+        shell: bash
+        run: cargo run --locked -- schema | diff - docs/schema/incident-v1.json
 
   fuzz-smoke:
     runs-on: ubuntu-latest
