@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::classify::bdf::Bdf;
+use crate::config::Config;
 
 const HOUR_US: u64 = 3_600_000_000;
 const US: u64 = 1_000_000;
@@ -22,6 +23,19 @@ impl Default for CoalesceCfg {
             chronic_seconds: 3600,
             max_new_incidents_per_hour: 10,
             max_backfill_incidents: 5,
+        }
+    }
+}
+
+impl From<&Config> for CoalesceCfg {
+    fn from(c: &Config) -> Self {
+        CoalesceCfg {
+            quiet_seconds: c.quiet_seconds,
+            max_incident_seconds: c.max_incident_seconds,
+            chronic_seconds: c.chronic_seconds,
+            max_new_incidents_per_hour: u32::try_from(c.max_new_incidents_per_hour)
+                .unwrap_or(u32::MAX),
+            max_backfill_incidents: u32::try_from(c.max_backfill_incidents).unwrap_or(u32::MAX),
         }
     }
 }
@@ -203,6 +217,10 @@ impl Coalescer {
             self.close_open(last, &mut actions);
         }
         actions
+    }
+
+    pub fn pin_taken(&mut self) {
+        self.opened_any = true;
     }
 
     pub fn open_id(&self) -> Option<&str> {
@@ -644,5 +662,39 @@ mod tests {
             vec![first.clone()]
         );
         assert_eq!(c.on_trigger(&inc(s(100 * 60), &k, false, "b")), vec![first]);
+    }
+
+    #[test]
+    fn pin_taken_leaves_first_open_unpinned() {
+        let mut c = co();
+        c.pin_taken();
+        let a = c.on_trigger(&inc(0, &key(G0, "a"), false, "0"));
+        assert!(matches!(&a[0], Action::Open { pinned: false, .. }));
+    }
+
+    #[test]
+    fn cfg_from_config_copies_and_saturates() {
+        let cfg = Config {
+            quiet_seconds: 7,
+            max_incident_seconds: 70,
+            chronic_seconds: 700,
+            max_new_incidents_per_hour: u64::MAX,
+            max_backfill_incidents: 3,
+            ..Config::default()
+        };
+        assert_eq!(
+            CoalesceCfg::from(&cfg),
+            CoalesceCfg {
+                quiet_seconds: 7,
+                max_incident_seconds: 70,
+                chronic_seconds: 700,
+                max_new_incidents_per_hour: u32::MAX,
+                max_backfill_incidents: 3,
+            }
+        );
+        assert_eq!(
+            CoalesceCfg::from(&Config::default()),
+            CoalesceCfg::default()
+        );
     }
 }
