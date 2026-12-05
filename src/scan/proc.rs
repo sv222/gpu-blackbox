@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -169,12 +170,20 @@ fn collect_handles(ctx: &ScanCtx<'_>, pid: u32, errors: &mut Vec<String>) -> Vec
         }
     };
     let mut fds: Vec<u32> = names.iter().filter_map(|n| n.parse().ok()).collect();
-    fds.sort_unstable();
+    if !fds.is_sorted() {
+        fds.sort_unstable();
+    }
     let mut handles = Vec::new();
+    let mut path = String::with_capacity(dir.len() + 12);
     for fd in fds {
-        let path = format!("{dir}/{fd}");
-        let Ok(link) = ctx.fs.read_link(&path) else {
-            continue;
+        path.clear();
+        let _ = write!(path, "{dir}/{fd}");
+        let link = match ctx.fs.read_link(&path) {
+            Ok(link) => link,
+            Err(e) => {
+                note_error(errors, &path, &e);
+                continue;
+            }
         };
         if !link.starts_with("/dev/") {
             continue;
@@ -290,6 +299,7 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
     let mut live: BTreeSet<(u32, u64)> = BTreeSet::new();
     let mut drm_cache: BTreeMap<u32, GpuRef> = BTreeMap::new();
     for pid in list_pids(fs, &mut snap.errors) {
+        ctx.inflight.clear();
         let stat_path = format!("/proc/{pid}/stat");
         let Some(stat) = read_text(fs, &stat_path, cap, &mut snap.errors) else {
             continue;
@@ -654,6 +664,121 @@ mod tests {
         let mut env = Env::new();
         env.scan();
         assert_eq!(env.inflight.get(), None);
+    }
+
+    struct Probe {
+        inner: FixtureFs,
+        inflight: InFlight,
+        stat_reads: std::sync::Mutex<Vec<(String, Option<Target>)>>,
+        fail_link: Option<(String, io::ErrorKind)>,
+    }
+
+    impl Probe {
+        fn new(fail_link: Option<(&str, io::ErrorKind)>) -> Self {
+            Probe {
+                inner: FixtureFs::new(basic_root()),
+                inflight: InFlight::new(),
+                stat_reads: std::sync::Mutex::new(Vec::new()),
+                fail_link: fail_link.map(|(p, k)| (p.to_string(), k)),
+            }
+        }
+
+        fn scan(&self) -> ProcSnapshot {
+            let majors = Majors::default();
+            let minors = nvidia_minors();
+            let quarantine = Quarantine::new();
+            let mut cache = BTreeMap::new();
+            let mut ctx = ScanCtx {
+                fs: self,
+                majors: &majors,
+                nvidia_minors: &minors,
+                quarantine: &quarantine,
+                inflight: &self.inflight,
+                cmdline_cache: &mut cache,
+                read_cap: READ_CAP,
+            };
+            scan_processes(&mut ctx)
+        }
+    }
+
+    impl RootFs for Probe {
+        fn read_to_string(&self, path: &str, cap: usize) -> io::Result<String> {
+            if path.starts_with("/proc/") && path.ends_with("/stat") {
+                self.stat_reads
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), self.inflight.get()));
+            }
+            self.inner.read_to_string(path, cap)
+        }
+
+        fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
+            self.inner.read_bytes(path, cap)
+        }
+
+        fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
+            self.inner.read_dir(path)
+        }
+
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            if let Some((failing, kind)) = &self.fail_link
+                && failing == path
+            {
+                return Err(io::Error::new(*kind, "injected"));
+            }
+            self.inner.read_link(path)
+        }
+
+        fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>> {
+            self.inner.stat_rdev(path)
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn is_char_device(&self, path: &str) -> bool {
+            self.inner.is_char_device(path)
+        }
+
+        fn open_read(&self, path: &str) -> io::Result<std::fs::File> {
+            self.inner.open_read(path)
+        }
+
+        fn open_rw(&self, path: &str) -> io::Result<std::fs::File> {
+            self.inner.open_rw(path)
+        }
+
+        fn open_append(&self, path: &str) -> io::Result<std::fs::File> {
+            self.inner.open_append(path)
+        }
+    }
+
+    #[test]
+    fn inflight_is_clear_when_next_stat_is_read() {
+        let probe = Probe::new(None);
+        probe.scan();
+        let reads = probe.stat_reads.lock().unwrap();
+        assert_eq!(reads.len(), 4);
+        for (path, inflight) in reads.iter() {
+            assert_eq!(*inflight, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn read_link_error_is_reported() {
+        let probe = Probe::new(Some(("/proc/100/fd/3", io::ErrorKind::PermissionDenied)));
+        let snap = probe.scan();
+        assert_eq!(snap.errors.len(), 1, "{:?}", snap.errors);
+        assert!(snap.errors[0].starts_with("/proc/100/fd/3: "));
+        assert_eq!(proc_of(&snap, 100).handles.len(), 1);
+    }
+
+    #[test]
+    fn read_link_not_found_is_silent() {
+        let probe = Probe::new(Some(("/proc/100/fd/3", io::ErrorKind::NotFound)));
+        let snap = probe.scan();
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
     }
 
     #[test]

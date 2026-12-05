@@ -1,4 +1,4 @@
-Name:	nvidia-cuda-mps-server
+Name:	nvidia-cuda-mps
 Umask:	0022
 State:	S (sleeping)
 Tgid:	200
