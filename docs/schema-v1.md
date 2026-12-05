@@ -52,15 +52,15 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
 
 - `pre_count`, `post_count`: ring entries before and after the trigger.
 - `period_ms`: sampling period.
-- `first_at`, `last_at`: stamps of the first and last entry.
+- `first_at`, `last_at`: stamps of the first and last entry. Null when the ring was empty (right after daemon start).
 
 ## attribution
 
 - `candidates[]`:
   - `pid`, `comm`: process id and command name.
   - `cmdline[]`: command line after redaction.
-  - `container_id`, `pod_uid`: from the cgroup path, or null.
-  - `gpu_bdf`: the GPU this candidate held, or null.
+  - `container_id`, `pod_uid`: from the cgroup path. Null for host processes (no container) and for containers without a pod.
+  - `gpu_bdf`: the GPU this candidate held. Null when the handle is on `/dev/nvidiactl` or on a device minor that does not map to a known BDF.
   - `vram_bytes`, `engines`: from fdinfo, or null. `engines` maps engine name to nanoseconds.
   - `confidence`: `line_pid`, `correlation` or `deduced`.
   - `via_mps`: true if the process reached the GPU through MPS.

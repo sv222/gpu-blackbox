@@ -724,10 +724,24 @@
       "type": "object",
       "properties": {
         "first_at": {
-          "$ref": "#/$defs/Stamp"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "last_at": {
-          "$ref": "#/$defs/Stamp"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "period_ms": {
           "type": "integer",
@@ -748,9 +762,7 @@
       "required": [
         "pre_count",
         "post_count",
-        "period_ms",
-        "first_at",
-        "last_at"
+        "period_ms"
       ]
     }
   }

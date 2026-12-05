@@ -63,8 +63,8 @@ mod tests {
                 pre_count: 24,
                 post_count: 3,
                 period_ms: 5000,
-                first_at: stamp(500_000, 1_700_000_000_500),
-                last_at: stamp(11_000_000, 1_700_000_011_000),
+                first_at: Some(stamp(500_000, 1_700_000_000_500)),
+                last_at: Some(stamp(11_000_000, 1_700_000_011_000)),
             },
             attribution: Attribution {
                 candidates: vec![Candidate {
@@ -131,6 +131,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_window_roundtrips() {
+        let mut incident = sample_incident();
+        incident.windows.first_at = None;
+        incident.windows.last_at = None;
+        incident.windows.pre_count = 0;
+        let text = serde_json::to_string(&incident).unwrap();
+        let back: Incident = serde_json::from_str(&text).unwrap();
+        assert_eq!(incident, back);
+    }
+
+    #[test]
+    fn missing_window_stamps_deserialize_as_none() {
+        let mut value = serde_json::to_value(sample_incident()).unwrap();
+        let windows = value["windows"].as_object_mut().unwrap();
+        windows.remove("first_at");
+        windows.remove("last_at");
+        let back: Incident = serde_json::from_value(value).unwrap();
+        assert_eq!(back.windows.first_at, None);
+        assert_eq!(back.windows.last_at, None);
+    }
+
+    #[test]
     fn bdf_serializes_as_string() {
         let value = serde_json::to_value(sample_incident()).unwrap();
         assert_eq!(value["triggers"][0]["gpu_bdf"], "0000:3b:00.0");
@@ -148,7 +170,7 @@ mod tests {
     fn schema_file_matches() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/schema/incident-v1.json");
         let generated = schema_json();
-        if std::env::var_os("BLESS").is_some() {
+        if std::env::var("BLESS").as_deref() == Ok("1") {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
             std::fs::write(path, &generated).unwrap();
         }

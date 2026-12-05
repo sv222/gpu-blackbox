@@ -40,8 +40,8 @@ pub struct Windows {
     pub pre_count: u64,
     pub post_count: u64,
     pub period_ms: u64,
-    pub first_at: Stamp,
-    pub last_at: Stamp,
+    pub first_at: Option<Stamp>,
+    pub last_at: Option<Stamp>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]

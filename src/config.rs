@@ -24,10 +24,21 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
-    #[error("cannot parse config: {0}")]
-    Parse(#[from] toml::de::Error),
+    #[error("cannot parse config{}: {source}", path_suffix(.path))]
+    Parse {
+        path: Option<PathBuf>,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("invalid config: {0}")]
     Invalid(String),
+}
+
+fn path_suffix(path: &Option<PathBuf>) -> String {
+    match path {
+        Some(p) => format!(" {}", p.display()),
+        None => String::new(),
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -92,12 +103,15 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
-        let (path, required) = match path {
-            Some(p) => (p, true),
-            None => (Path::new(DEFAULT_CONFIG_PATH), false),
-        };
+        match path {
+            Some(p) => Config::load_at(p, true),
+            None => Config::load_at(Path::new(DEFAULT_CONFIG_PATH), false),
+        }
+    }
+
+    fn load_at(path: &Path, required: bool) -> Result<Config, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Config::from_toml_str(&text),
+            Ok(text) => Config::parse(&text, Some(path)),
             Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
@@ -107,7 +121,14 @@ impl Config {
     }
 
     pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
-        let cfg: Config = toml::from_str(text)?;
+        Config::parse(text, None)
+    }
+
+    fn parse(text: &str, path: Option<&Path>) -> Result<Config, ConfigError> {
+        let cfg: Config = toml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: path.map(Path::to_path_buf),
+            source,
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -149,7 +170,10 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
+    use crate::classify::QuarantineScope;
 
     #[test]
     fn default_config_values() {
@@ -184,8 +208,34 @@ mod tests {
     }
 
     #[test]
+    fn toml_policy_map_with_integer_keys() {
+        let c = Config::from_toml_str("[policy.xid_quarantine]\n79 = \"incident\"\n").unwrap();
+        assert_eq!(
+            c.policy.xid_quarantine,
+            BTreeMap::from([(79, QuarantineScope::Incident)])
+        );
+        assert_eq!(c.policy.trigger_xids, PolicyConfig::default().trigger_xids);
+    }
+
+    #[test]
+    fn toml_policy_trigger_xids_list() {
+        let c = Config::from_toml_str("[policy]\ntrigger_xids = [79, 80]\n").unwrap();
+        assert_eq!(c.policy.trigger_xids, BTreeSet::from([79, 80]));
+        assert_eq!(
+            c.policy.xid_quarantine,
+            PolicyConfig::default().xid_quarantine
+        );
+    }
+
+    #[test]
+    fn toml_policy_bad_scope_is_error() {
+        assert!(Config::from_toml_str("[policy.xid_quarantine]\n79 = \"never\"\n").is_err());
+    }
+
+    #[test]
     fn unknown_field_is_error() {
-        assert!(Config::from_toml_str("perod_ms = 1").is_err());
+        let err = Config::from_toml_str("perod_ms = 1").unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { path: None, .. }));
     }
 
     #[test]
@@ -237,8 +287,20 @@ mod tests {
     }
 
     #[test]
-    fn load_none_without_default_file_gives_defaults() {
-        assert_eq!(Config::load(None).unwrap(), Config::default());
+    fn missing_default_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        assert_eq!(Config::load_at(&path, false).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn missing_required_file_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        assert!(matches!(
+            Config::load_at(&path, true),
+            Err(ConfigError::Read { .. })
+        ));
     }
 
     #[test]
@@ -264,9 +326,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.toml");
         std::fs::write(&path, "period_ms = \"x\"").unwrap();
-        assert!(matches!(
-            Config::load(Some(&path)),
-            Err(ConfigError::Parse(_))
-        ));
+        let err = Config::load(Some(&path)).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
+        assert!(err.to_string().contains("c.toml"), "{err}");
     }
 }
