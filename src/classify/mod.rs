@@ -4,6 +4,7 @@ pub mod policy;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::kmsg::KmsgRecord;
@@ -20,7 +21,7 @@ pub enum Vendor {
     Unknown,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerKind {
     NvidiaXid {
@@ -92,7 +93,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     amd_reset_begin: Regex::new(r"\bamdgpu\b.*\bGPU reset begin!").unwrap(),
     amd_reset_done: Regex::new(r"\bamdgpu\b.*\bGPU reset\(\d+\) succeeded!").unwrap(),
     amd_ras: Regex::new(
-        r"^amdgpu \S+: (\d+) uncorrectable hardware errors(?: and \d+ deferred hardware errors)? detected in (\S+) block",
+        r"^amdgpu \S+: (?:amdgpu: )?(\d+) uncorrectable hardware errors(?: and \d+ deferred hardware errors)? detected in (\S+) block",
     )
     .unwrap(),
     i915_hang: Regex::new(r"i915 \S+: (?:\[drm\] )?GPU HANG: ecode ([0-9A-Za-z:]+)").unwrap(),
@@ -165,7 +166,7 @@ pub fn classify(rec: &KmsgRecord) -> Option<Classified> {
         return Some(amd(TriggerKind::AmdResetDone));
     }
     if let Some(c) = p.amd_ras.captures(msg) {
-        let ue_delta: u64 = c[1].parse().ok()?;
+        let ue_delta: u64 = c[1].parse().ok().filter(|&n| n > 0)?;
         return Some(amd(TriggerKind::AmdRasCounter {
             block: c[2].to_ascii_lowercase(),
             ue_delta,
@@ -350,6 +351,24 @@ mod tests {
             }
         );
         assert_eq!(got[0].gpu, bdf("0000:44:00.0"));
+    }
+
+    #[test]
+    fn amd_ras_double_prefix() {
+        let got = classify_all("amd_ras_ue_double_prefix");
+        assert_eq!(
+            got[0].kind,
+            TriggerKind::AmdRasCounter {
+                block: "umc".into(),
+                ue_delta: 2
+            }
+        );
+        assert_eq!(got[0].gpu, bdf("0000:44:00.0"));
+    }
+
+    #[test]
+    fn amd_ras_zero_ue_is_none() {
+        assert!(classify_all("amd_ras_ue_zero").is_empty());
     }
 
     #[test]

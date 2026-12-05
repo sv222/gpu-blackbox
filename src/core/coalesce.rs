@@ -1,0 +1,648 @@
+use std::collections::{HashSet, VecDeque};
+
+use crate::classify::bdf::Bdf;
+
+const HOUR_US: u64 = 3_600_000_000;
+const US: u64 = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoalesceCfg {
+    pub quiet_seconds: u64,
+    pub max_incident_seconds: u64,
+    pub chronic_seconds: u64,
+    pub max_new_incidents_per_hour: u32,
+    pub max_backfill_incidents: u32,
+}
+
+impl Default for CoalesceCfg {
+    fn default() -> Self {
+        CoalesceCfg {
+            quiet_seconds: 10,
+            max_incident_seconds: 60,
+            chronic_seconds: 3600,
+            max_new_incidents_per_hour: 10,
+            max_backfill_incidents: 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct TriggerKey {
+    pub gpu: Option<Bdf>,
+    pub kind_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    pub event_time_us: u64,
+    pub key: TriggerKey,
+    pub backfilled: bool,
+    pub seq_hint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Open {
+        id: String,
+        related_to: Option<String>,
+        pinned: bool,
+        suppressed_before: u64,
+    },
+    Append {
+        id: String,
+    },
+    Followup {
+        id: String,
+    },
+    Suppress,
+    Close {
+        id: String,
+    },
+}
+
+struct OpenIncident {
+    id: String,
+    keys: HashSet<TriggerKey>,
+    opened_us: u64,
+    last_us: u64,
+    backfilled: bool,
+}
+
+struct ClosedIncident {
+    id: String,
+    keys: HashSet<TriggerKey>,
+    last_event_us: u64,
+    closed_us: u64,
+}
+
+pub struct Coalescer {
+    cfg: CoalesceCfg,
+    boot8: String,
+    open: Option<OpenIncident>,
+    closed: Vec<ClosedIncident>,
+    recent_opens: VecDeque<u64>,
+    suppressed: u64,
+    opened_any: bool,
+    backfill_opens: u32,
+    last_backfill_id: Option<String>,
+}
+
+impl Coalescer {
+    pub fn new(cfg: &CoalesceCfg, boot8: String) -> Self {
+        Coalescer {
+            cfg: cfg.clone(),
+            boot8,
+            open: None,
+            closed: Vec::new(),
+            recent_opens: VecDeque::new(),
+            suppressed: 0,
+            opened_any: false,
+            backfill_opens: 0,
+            last_backfill_id: None,
+        }
+    }
+
+    pub fn on_trigger(&mut self, t: &Incoming) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.expire(t.event_time_us, t.backfilled, &mut actions);
+        self.prune(t.event_time_us);
+
+        if let Some(id) = self.chronic_match(t) {
+            actions.push(Action::Followup { id });
+            return actions;
+        }
+
+        if let Some(open) = &mut self.open {
+            if open.backfilled == t.backfilled {
+                open.last_us = open.last_us.max(t.event_time_us);
+                open.keys.insert(t.key.clone());
+                actions.push(Action::Append {
+                    id: open.id.clone(),
+                });
+                return actions;
+            }
+            let last = open.last_us;
+            self.close_open(last, &mut actions);
+        }
+
+        if t.backfilled && self.backfill_opens >= self.cfg.max_backfill_incidents {
+            match self.last_backfill_id.clone() {
+                Some(id) => {
+                    if let Some(c) = self.closed.iter_mut().find(|c| c.id == id) {
+                        c.keys.insert(t.key.clone());
+                        c.last_event_us = c.last_event_us.max(t.event_time_us);
+                    }
+                    actions.push(Action::Append { id });
+                }
+                None => {
+                    self.suppressed += 1;
+                    actions.push(Action::Suppress);
+                }
+            }
+            return actions;
+        }
+
+        while let Some(&front) = self.recent_opens.front() {
+            if t.event_time_us.saturating_sub(front) >= HOUR_US {
+                self.recent_opens.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_opens.len() as u64 >= u64::from(self.cfg.max_new_incidents_per_hour) {
+            self.suppressed += 1;
+            actions.push(Action::Suppress);
+            return actions;
+        }
+
+        let max_us = self.cfg.max_incident_seconds * US;
+        let related_to = self
+            .closed
+            .last()
+            .filter(|c| t.event_time_us.saturating_sub(c.closed_us) <= max_us)
+            .map(|c| c.id.clone());
+        let id = format!("{}-{}", self.boot8, t.seq_hint);
+        let pinned = !self.opened_any;
+        self.opened_any = true;
+        self.recent_opens.push_back(t.event_time_us);
+        if t.backfilled {
+            self.backfill_opens += 1;
+            self.last_backfill_id = Some(id.clone());
+        }
+        let mut keys = HashSet::new();
+        keys.insert(t.key.clone());
+        self.open = Some(OpenIncident {
+            id: id.clone(),
+            keys,
+            opened_us: t.event_time_us,
+            last_us: t.event_time_us,
+            backfilled: t.backfilled,
+        });
+        actions.push(Action::Open {
+            id,
+            related_to,
+            pinned,
+            suppressed_before: std::mem::take(&mut self.suppressed),
+        });
+        actions
+    }
+
+    pub fn on_time(&mut self, now_us: u64, backfill: bool) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.expire(now_us, backfill, &mut actions);
+        self.prune(now_us);
+        actions
+    }
+
+    pub fn on_drain_complete(&mut self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(open) = &self.open
+            && open.backfilled
+        {
+            let last = open.last_us;
+            self.close_open(last, &mut actions);
+        }
+        actions
+    }
+
+    pub fn open_id(&self) -> Option<&str> {
+        self.open.as_ref().map(|o| o.id.as_str())
+    }
+
+    fn expire(&mut self, now_us: u64, backfill: bool, actions: &mut Vec<Action>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        if open.backfilled != backfill {
+            return;
+        }
+        let quiet_at = open.last_us.saturating_add(self.cfg.quiet_seconds * US);
+        let max_at = open
+            .opened_us
+            .saturating_add(self.cfg.max_incident_seconds * US);
+        let due = quiet_at.min(max_at);
+        if now_us >= due {
+            self.close_open(due, actions);
+        }
+    }
+
+    fn close_open(&mut self, closed_us: u64, actions: &mut Vec<Action>) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        actions.push(Action::Close {
+            id: open.id.clone(),
+        });
+        self.closed.push(ClosedIncident {
+            id: open.id,
+            keys: open.keys,
+            last_event_us: open.last_us,
+            closed_us,
+        });
+        self.prune(closed_us);
+    }
+
+    fn prune(&mut self, now_us: u64) {
+        let window = self.cfg.chronic_seconds * US;
+        let last = self.closed.len().saturating_sub(1);
+        let keep_id = self.last_backfill_id.as_deref();
+        let mut index = 0;
+        self.closed.retain(|c| {
+            let keep = index == last
+                || now_us.saturating_sub(c.last_event_us) <= window
+                || Some(c.id.as_str()) == keep_id;
+            index += 1;
+            keep
+        });
+    }
+
+    #[cfg(test)]
+    fn closed_len(&self) -> usize {
+        self.closed.len()
+    }
+
+    fn chronic_match(&mut self, t: &Incoming) -> Option<String> {
+        let window = self.cfg.chronic_seconds * US;
+        let found = self
+            .closed
+            .iter_mut()
+            .filter(|c| {
+                c.keys.contains(&t.key) && t.event_time_us.saturating_sub(c.last_event_us) <= window
+            })
+            .max_by_key(|c| c.last_event_us)?;
+        found.last_event_us = found.last_event_us.max(t.event_time_us);
+        Some(found.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(n: u64) -> u64 {
+        n * US
+    }
+
+    fn key(bdf: &str, kind: &str) -> TriggerKey {
+        TriggerKey {
+            gpu: Bdf::parse(bdf),
+            kind_name: kind.to_string(),
+        }
+    }
+
+    fn inc(t: u64, k: &TriggerKey, backfilled: bool, seq: &str) -> Incoming {
+        Incoming {
+            event_time_us: t,
+            key: k.clone(),
+            backfilled,
+            seq_hint: seq.to_string(),
+        }
+    }
+
+    fn co() -> Coalescer {
+        Coalescer::new(&CoalesceCfg::default(), "abcd1234".to_string())
+    }
+
+    fn opens(a: &[Action]) -> usize {
+        a.iter()
+            .filter(|x| matches!(x, Action::Open { .. }))
+            .count()
+    }
+
+    fn closes(a: &[Action]) -> usize {
+        a.iter()
+            .filter(|x| matches!(x, Action::Close { .. }))
+            .count()
+    }
+
+    const G0: &str = "0000:03:00.0";
+    const G1: &str = "0000:04:00.0";
+
+    #[test]
+    fn storm_is_one_incident() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        let mut all = Vec::new();
+        for i in 0..40u64 {
+            all.extend(c.on_trigger(&inc(i * 200_000, &k, false, &i.to_string())));
+        }
+        assert_eq!(opens(&all), 1);
+        let appends = all
+            .iter()
+            .filter(|x| matches!(x, Action::Append { .. }))
+            .count();
+        assert_eq!(appends, 39);
+        assert_eq!(all.len(), 40);
+        let t_last = 39 * 200_000;
+        assert!(c.on_time(t_last + s(9), false).is_empty());
+        assert_eq!(
+            c.on_time(t_last + s(10), false),
+            vec![Action::Close {
+                id: "abcd1234-0".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), None);
+    }
+
+    #[test]
+    fn max_incident_caps() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        let mut all = Vec::new();
+        let mut t = 0;
+        while t < s(60) {
+            all.extend(c.on_trigger(&inc(t, &k, false, &t.to_string())));
+            all.extend(c.on_time(t, false));
+            t += s(5);
+        }
+        assert_eq!(opens(&all), 1);
+        assert_eq!(closes(&all), 0);
+        assert_eq!(
+            c.on_time(s(60), false),
+            vec![Action::Close {
+                id: "abcd1234-0".to_string()
+            }]
+        );
+        assert_eq!(
+            c.on_trigger(&inc(s(65), &k, false, "65")),
+            vec![Action::Followup {
+                id: "abcd1234-0".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn trigger_arrival_closes_expired_incident_first() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k, false, "0"));
+        let a = c.on_trigger(&inc(s(60), &k, false, "60"));
+        assert_eq!(
+            a,
+            vec![
+                Action::Close {
+                    id: "abcd1234-0".to_string()
+                },
+                Action::Followup {
+                    id: "abcd1234-0".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn different_gpu_after_close_is_new() {
+        let mut c = co();
+        let k0 = key(G0, "nvidia_xid:79");
+        let k1 = key(G1, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k0, false, "0"));
+        assert_eq!(c.on_time(s(10), false).len(), 1);
+        let a = c.on_trigger(&inc(s(30), &k1, false, "30"));
+        assert_eq!(
+            a,
+            vec![Action::Open {
+                id: "abcd1234-30".to_string(),
+                related_to: Some("abcd1234-0".to_string()),
+                pinned: false,
+                suppressed_before: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn unrelated_when_previous_closed_long_ago() {
+        let mut c = co();
+        let k0 = key(G0, "nvidia_xid:79");
+        let k1 = key(G1, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k0, false, "0"));
+        c.on_time(s(10), false);
+        let a = c.on_trigger(&inc(s(100), &k1, false, "100"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn chronic_is_followup() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k, false, "0"));
+        c.on_time(s(10), false);
+        let a = c.on_trigger(&inc(s(10 + 1200), &k, false, "1210"));
+        assert_eq!(
+            a,
+            vec![Action::Followup {
+                id: "abcd1234-0".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), None);
+    }
+
+    #[test]
+    fn chronic_expires() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k, false, "0"));
+        c.on_time(s(10), false);
+        let a = c.on_trigger(&inc(s(10 + 3660), &k, false, "3670"));
+        assert_eq!(opens(&a), 1);
+    }
+
+    #[test]
+    fn followup_while_other_open_keeps_it_open() {
+        let mut c = co();
+        let k0 = key(G0, "nvidia_xid:79");
+        let k1 = key(G1, "nvidia_xid:79");
+        c.on_trigger(&inc(0, &k0, false, "0"));
+        c.on_time(s(10), false);
+        c.on_trigger(&inc(s(20), &k1, false, "20"));
+        let a = c.on_trigger(&inc(s(22), &k0, false, "22"));
+        assert_eq!(
+            a,
+            vec![Action::Followup {
+                id: "abcd1234-0".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), Some("abcd1234-20"));
+    }
+
+    #[test]
+    fn rate_limit_suppresses() {
+        let mut c = co();
+        let mut results = Vec::new();
+        for i in 0..11u64 {
+            let k = key(G0, &format!("kind{i}"));
+            let t = i * s(60);
+            results.push(c.on_trigger(&inc(t, &k, false, &i.to_string())));
+            c.on_time(t + s(10), false);
+        }
+        for r in &results[..10] {
+            assert_eq!(opens(r), 1);
+        }
+        assert_eq!(results[10], vec![Action::Suppress]);
+        let k = key(G1, "fresh");
+        let a = c.on_trigger(&inc(s(3800), &k, false, "3800"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                suppressed_before: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn first_open_is_pinned() {
+        let mut c = co();
+        let k0 = key(G0, "a");
+        let k1 = key(G1, "b");
+        let a = c.on_trigger(&inc(0, &k0, false, "0"));
+        assert!(matches!(&a[0], Action::Open { pinned: true, .. }));
+        c.on_time(s(10), false);
+        let b = c.on_trigger(&inc(s(100), &k1, false, "100"));
+        assert!(matches!(&b[0], Action::Open { pinned: false, .. }));
+    }
+
+    #[test]
+    fn backfill_cap() {
+        let mut c = co();
+        let mut all = Vec::new();
+        for i in 0..7u64 {
+            let k = key(G0, &format!("kind{i}"));
+            all.extend(c.on_trigger(&inc(i * s(600), &k, true, &i.to_string())));
+        }
+        assert_eq!(opens(&all), 5);
+        let appended: Vec<_> = all
+            .iter()
+            .filter_map(|x| match x {
+                Action::Append { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(appended, vec!["abcd1234-4", "abcd1234-4"]);
+    }
+
+    #[test]
+    fn drain_closes_backfill() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        assert_eq!(
+            c.on_drain_complete(),
+            vec![Action::Close {
+                id: "abcd1234-5".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), None);
+        let k1 = key(G1, "b");
+        let a = c.on_trigger(&inc(s(500), &k1, false, "x500000"));
+        assert_eq!(opens(&a), 1);
+    }
+
+    #[test]
+    fn live_trigger_closes_open_backfill() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        let k1 = key(G1, "b");
+        let a = c.on_trigger(&inc(s(2), &k1, false, "x2000"));
+        assert_eq!(
+            a[0],
+            Action::Close {
+                id: "abcd1234-5".to_string()
+            }
+        );
+        assert!(matches!(&a[1], Action::Open { .. }));
+        assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn wall_clock_jump_does_not_close_incident() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(s(100), &k, false, "x100000"));
+        for _ in 0..5 {
+            assert!(c.on_time(s(105), false).is_empty());
+        }
+        assert_eq!(c.open_id(), Some("abcd1234-x100000"));
+    }
+
+    #[test]
+    fn on_time_ignores_other_timeline() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        assert!(c.on_time(s(500), false).is_empty());
+        assert_eq!(c.on_time(s(500), true).len(), 1);
+    }
+
+    #[test]
+    fn closed_list_stays_small() {
+        let mut c = co();
+        for i in 0..60u64 {
+            let k = key(G0, &format!("kind{i}"));
+            let t = i * s(4000);
+            c.on_trigger(&inc(t, &k, false, &i.to_string()));
+            c.on_time(t + s(10), false);
+        }
+        assert!(c.closed_len() <= 2);
+    }
+
+    #[test]
+    fn related_across_drain_close() {
+        let mut c = co();
+        let k0 = key(G0, "a");
+        let k1 = key(G1, "b");
+        c.on_trigger(&inc(s(100), &k0, true, "5"));
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc(s(130), &k1, false, "x130000"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: Some(id),
+                ..
+            } if id == "abcd1234-5"
+        ));
+    }
+
+    #[test]
+    fn zero_backfill_cap_suppresses_backfilled() {
+        let cfg = CoalesceCfg {
+            max_backfill_incidents: 0,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
+        let k = key(G0, "a");
+        assert_eq!(c.on_trigger(&inc(0, &k, true, "1")), vec![Action::Suppress]);
+        assert_eq!(c.open_id(), None);
+        let k1 = key(G1, "b");
+        let a = c.on_trigger(&inc(s(5), &k1, false, "x5000"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                suppressed_before: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn followup_extends_chronic_window() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, false, "0"));
+        c.on_time(s(10), false);
+        let first = Action::Followup {
+            id: "abcd1234-0".to_string(),
+        };
+        assert_eq!(
+            c.on_trigger(&inc(s(50 * 60), &k, false, "a")),
+            vec![first.clone()]
+        );
+        assert_eq!(c.on_trigger(&inc(s(100 * 60), &k, false, "b")), vec![first]);
+    }
+}

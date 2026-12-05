@@ -1,0 +1,769 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Incident",
+  "type": "object",
+  "properties": {
+    "attribution": {
+      "$ref": "#/$defs/Attribution"
+    },
+    "closed_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Stamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "collection": {
+      "$ref": "#/$defs/Collection"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FileRec"
+      }
+    },
+    "followup_count": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "incident_id": {
+      "type": "string"
+    },
+    "last_followup_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Stamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "node": {
+      "$ref": "#/$defs/NodeInfo"
+    },
+    "opened_at": {
+      "$ref": "#/$defs/Stamp"
+    },
+    "pinned": {
+      "type": "boolean"
+    },
+    "quarantine": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/QuarantineRec"
+      }
+    },
+    "related_to": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "status": {
+      "$ref": "#/$defs/IncidentStatus"
+    },
+    "suppressed_before": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "triggers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TriggerRec"
+      }
+    },
+    "windows": {
+      "$ref": "#/$defs/Windows"
+    }
+  },
+  "required": [
+    "schema_version",
+    "incident_id",
+    "status",
+    "pinned",
+    "followup_count",
+    "suppressed_before",
+    "quarantine",
+    "opened_at",
+    "node",
+    "triggers",
+    "windows",
+    "attribution",
+    "collection",
+    "files"
+  ],
+  "$defs": {
+    "Attribution": {
+      "type": "object",
+      "properties": {
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Candidate"
+          }
+        },
+        "unattributed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Unattributed"
+          }
+        }
+      },
+      "required": [
+        "candidates",
+        "unattributed"
+      ]
+    },
+    "Candidate": {
+      "type": "object",
+      "properties": {
+        "cmdline": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "comm": {
+          "type": "string"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "container_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engines": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "exited_before_trigger": {
+          "type": "boolean"
+        },
+        "first_seen": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "gpu_bdf": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_seen": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pod_uid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "via_mps": {
+          "type": "boolean"
+        },
+        "vram_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pid",
+        "comm",
+        "cmdline",
+        "confidence",
+        "via_mps",
+        "first_seen",
+        "last_seen",
+        "exited_before_trigger"
+      ]
+    },
+    "Collection": {
+      "type": "object",
+      "properties": {
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "redacted": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RedactionCount"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceState"
+          }
+        },
+        "truncated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Warning"
+          }
+        }
+      },
+      "required": [
+        "sources",
+        "warnings",
+        "errors",
+        "redacted",
+        "truncated"
+      ]
+    },
+    "Confidence": {
+      "type": "string",
+      "enum": [
+        "line_pid",
+        "correlation",
+        "deduced"
+      ]
+    },
+    "FileRec": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "bytes"
+      ]
+    },
+    "IncidentStatus": {
+      "type": "string",
+      "enum": [
+        "open",
+        "closed",
+        "interrupted"
+      ]
+    },
+    "NodeInfo": {
+      "type": "object",
+      "properties": {
+        "boot_id": {
+          "type": "string"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "kernel": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostname",
+        "boot_id",
+        "kernel"
+      ]
+    },
+    "QuarantineRec": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "until": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "reason",
+        "until"
+      ]
+    },
+    "RedactionCount": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rule": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "count"
+      ]
+    },
+    "SourceState": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ]
+    },
+    "Stamp": {
+      "type": "object",
+      "properties": {
+        "mono_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wall_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "mono_us",
+        "wall_ms"
+      ]
+    },
+    "TriggerKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "nvidia_xid"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "amd_ring_timeout"
+            },
+            "ring": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "ring"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "comm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "amd_process_info"
+            },
+            "pid": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "amd_reset_begin"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "amd_reset_done"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "amd_ras"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ecode": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "i915_hang"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "xe_hang"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "intel_reset_done"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "fatal": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "pcie_aer"
+            }
+          },
+          "required": [
+            "kind",
+            "fatal"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "amd_ras_counter"
+            },
+            "ue_delta": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "block",
+            "ue_delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "devcoredump"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "nvml_xid"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "nvml_dbe"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "TriggerRec": {
+      "type": "object",
+      "properties": {
+        "backfilled": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "event_time_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "gpu_bdf": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/TriggerKind"
+        },
+        "kmsg_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kmsg_ts_usec": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "raw": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "received_at": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "source": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "source",
+        "received_at",
+        "event_time_us",
+        "backfilled",
+        "raw"
+      ]
+    },
+    "Unattributed": {
+      "type": "object",
+      "properties": {
+        "gpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "Warning": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Stamp"
+        },
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail",
+        "at"
+      ]
+    },
+    "Windows": {
+      "type": "object",
+      "properties": {
+        "first_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "period_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "post_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pre_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pre_count",
+        "post_count",
+        "period_ms"
+      ]
+    }
+  }
+}
