@@ -1,9 +1,138 @@
-use clap::Parser;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+
+use gpu_blackbox::clock::{Clock, RealClock};
+use gpu_blackbox::config::Config;
+use gpu_blackbox::core::ring::{Phase, RingEntry};
+use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_with_state_dir, render_table};
+use gpu_blackbox::event::Part;
+use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
+use gpu_blackbox::quarantine::{InFlight, Quarantine};
+use gpu_blackbox::scan::devices::{Majors, parse_proc_devices};
+use gpu_blackbox::scan::nvidia::read_nvidia;
+use gpu_blackbox::scan::proc::{ScanCtx, scan_processes};
+use gpu_blackbox::scan::ras::read_ras;
+use gpu_blackbox::schema::schema_json;
 
 #[derive(Parser)]
 #[command(name = "gpu-blackbox", version)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
 
-fn main() {
-    let _ = Cli::parse();
+#[derive(Args)]
+struct Source {
+    #[arg(long, default_value = "/")]
+    root: PathBuf,
+    #[arg(long)]
+    fixture_fs: bool,
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Doctor {
+        #[command(flatten)]
+        source: Source,
+        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+    },
+    Snapshot {
+        #[command(flatten)]
+        source: Source,
+    },
+    Schema,
+}
+
+impl Source {
+    fn open(&self) -> Result<(Box<dyn RootFs>, Config), String> {
+        let cfg = Config::load(self.config.as_deref()).map_err(|e| e.to_string())?;
+        let fs: Box<dyn RootFs> = if self.fixture_fs {
+            Box::new(FixtureFs::new(self.root.clone()))
+        } else {
+            Box::new(RealFs::new(self.root.clone()))
+        };
+        Ok((fs, cfg))
+    }
+}
+
+fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry {
+    let quarantine = Quarantine::new();
+    let inflight = InFlight::new();
+    let majors = fs
+        .read_to_string("/proc/devices", 65_536)
+        .map(|text| parse_proc_devices(&text))
+        .unwrap_or_else(|_| Majors::default());
+    let table = read_nvidia(fs, &quarantine, &inflight, None);
+    let minors = table.as_ref().map(|t| t.minors()).unwrap_or_default();
+    let mut cmdline_cache = BTreeMap::new();
+    let procs = scan_processes(&mut ScanCtx {
+        fs,
+        majors: &majors,
+        nvidia_minors: &minors,
+        quarantine: &quarantine,
+        inflight: &inflight,
+        cmdline_cache: &mut cmdline_cache,
+        read_cap: cfg.read_cap_bytes as usize,
+    });
+    let ras = read_ras(fs, &quarantine, &inflight);
+    RingEntry {
+        seq: 0,
+        at: clock.now(),
+        phase: Phase::Pre,
+        procs: Part::Fresh {
+            data: procs,
+            age_ms: 0,
+        },
+        nvidia: match table {
+            Some(data) => Part::Fresh { data, age_ms: 0 },
+            None => Part::Missing,
+        },
+        ras: Part::Fresh {
+            data: ras,
+            age_ms: 0,
+        },
+    }
+}
+
+fn run_doctor(source: &Source, state_dir: &std::path::Path) -> Result<ExitCode, String> {
+    let (fs, cfg) = source.open()?;
+    let checks = doctor_with_state_dir(fs.as_ref(), &cfg, state_dir);
+    print!("{}", render_table(&checks));
+    let kmsg_ok = checks.iter().any(|c| c.name == "kmsg" && c.ok);
+    Ok(if kmsg_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn run_snapshot(source: &Source) -> Result<ExitCode, String> {
+    let (fs, cfg) = source.open()?;
+    let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
+    let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Command::Doctor { source, state_dir }) => run_doctor(&source, &state_dir),
+        Some(Command::Snapshot { source }) => run_snapshot(&source),
+        Some(Command::Schema) => {
+            print!("{}", schema_json());
+            Ok(ExitCode::SUCCESS)
+        }
+        None => Ok(ExitCode::SUCCESS),
+    };
+    result.unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        ExitCode::from(2)
+    })
 }
