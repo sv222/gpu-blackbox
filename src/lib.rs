@@ -2,6 +2,7 @@ pub mod classify;
 pub mod clock;
 pub mod config;
 pub mod core;
+pub mod event;
 pub mod fs;
 pub mod kmsg;
 pub mod quarantine;
