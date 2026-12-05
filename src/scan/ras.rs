@@ -31,14 +31,22 @@ fn card_number(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn guarded<T>(inflight: &InFlight, bdf: Option<&Bdf>, f: impl FnOnce() -> T) -> T {
-    match bdf {
-        Some(b) => inflight.set(Target::Gpu(b.clone())),
-        None => inflight.clear(),
+fn gpu_read<T>(
+    q: &Quarantine,
+    inflight: &InFlight,
+    bdf: Option<&Bdf>,
+    f: impl FnOnce() -> T,
+) -> Option<T> {
+    let Some(b) = bdf else {
+        inflight.clear();
+        return Some(f());
+    };
+    let target = Target::Gpu(b.clone());
+    if q.contains(&target) {
+        return None;
     }
-    let out = f();
-    inflight.clear();
-    out
+    let _guard = inflight.enter(target);
+    Some(f())
 }
 
 fn parse_counters(text: &str) -> Option<(u64, u64)> {
@@ -79,14 +87,12 @@ pub fn read_ras(fs: &dyn RootFs, q: &Quarantine, inflight: &InFlight) -> RasRead
     for (_, card) in cards {
         let device = format!("{DRM_DIR}/{card}/device");
         let bdf = card_bdf(fs, &device);
-        if let Some(b) = &bdf
-            && q.contains(&Target::Gpu(b.clone()))
-        {
+        let ras_dir = format!("{device}/ras");
+        let Some(listing) = gpu_read(q, inflight, bdf.as_ref(), || fs.read_dir(&ras_dir)) else {
             reading.skipped.push(format!("{card}: quarantined"));
             continue;
-        }
-        let ras_dir = format!("{device}/ras");
-        let Ok(mut names) = guarded(inflight, bdf.as_ref(), || fs.read_dir(&ras_dir)) else {
+        };
+        let Ok(mut names) = listing else {
             continue;
         };
         if bdf.is_none() {
@@ -98,9 +104,12 @@ pub fn read_ras(fs: &dyn RootFs, q: &Quarantine, inflight: &InFlight) -> RasRead
                 continue;
             };
             let path = format!("{ras_dir}/{file}");
-            let text = guarded(inflight, bdf.as_ref(), || {
+            let Some(text) = gpu_read(q, inflight, bdf.as_ref(), || {
                 fs.read_to_string(&path, READ_CAP)
-            });
+            }) else {
+                reading.skipped.push(format!("{card}: quarantined"));
+                break;
+            };
             match text.ok().and_then(|t| parse_counters(&t)) {
                 Some((ue, ce)) => reading.blocks.push(RasBlock {
                     card: card.clone(),
@@ -322,6 +331,34 @@ mod tests {
         for (path, target) in fs.seen().into_iter().filter(|(p, _)| p.contains("/ras")) {
             assert_eq!(target, None, "{path}");
         }
+    }
+
+    #[test]
+    fn ras_quarantine_mid_card_stops_further_reads() {
+        let dir = card_root();
+        let inflight = InFlight::new();
+        let q = Quarantine::new();
+        let hook_q = q.clone();
+        let fs = ProbeFs::new(dir.path(), &inflight).after_read(move |path| {
+            if path.ends_with("gfx_err_count") {
+                quarantine_gpu(&hook_q, &bdf("0000:03:00.0"));
+            }
+        });
+        let reading = read_ras(&fs, &q, &inflight);
+        let counter_reads: Vec<String> = fs
+            .seen()
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| p.ends_with("_err_count"))
+            .collect();
+        assert_eq!(
+            counter_reads,
+            vec!["/sys/class/drm/card0/device/ras/gfx_err_count".to_string()]
+        );
+        assert_eq!(reading.blocks.len(), 1);
+        assert_eq!(reading.blocks[0].block, "gfx");
+        assert_eq!(reading.skipped, vec!["card0: quarantined".to_string()]);
+        assert_eq!(inflight.get(), None);
     }
 
     #[test]

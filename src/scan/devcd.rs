@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::classify::bdf::Bdf;
+use crate::classify::policy::QuarantineScope;
 use crate::fs::RootFs;
 use crate::quarantine::{InFlight, Quarantine, Target};
 
@@ -12,6 +13,7 @@ pub struct DevcdDump {
     pub failing_bdf: Option<Bdf>,
     pub data: Vec<u8>,
     pub truncated: bool,
+    pub error: Option<String>,
 }
 
 pub fn list_devcd(fs: &dyn RootFs) -> Vec<String> {
@@ -33,16 +35,21 @@ fn failing_bdf(fs: &dyn RootFs, name: &str) -> Option<Bdf> {
 }
 
 fn load(fs: &dyn RootFs, name: &str, failing_bdf: Option<Bdf>, cap: usize) -> DevcdDump {
-    let mut data = fs
-        .read_bytes(&format!("{DEVCD_DIR}/{name}/data"), cap.saturating_add(1))
-        .unwrap_or_default();
-    let truncated = data.len() > cap;
-    data.truncate(cap);
+    let read = fs.read_bytes(&format!("{DEVCD_DIR}/{name}/data"), cap.saturating_add(1));
+    let (data, truncated, error) = match read {
+        Ok(mut data) => {
+            let truncated = data.len() > cap;
+            data.truncate(cap);
+            (data, truncated, None)
+        }
+        Err(e) => (Vec::new(), false, Some(e.to_string())),
+    };
     DevcdDump {
         name: name.to_string(),
         failing_bdf,
         data,
         truncated,
+        error,
     }
 }
 
@@ -60,18 +67,14 @@ pub fn read_devcd_guarded(
     let bdf = failing_bdf(fs, name);
     let Some(b) = &bdf else {
         inflight.clear();
-        let dump = load(fs, name, None, cap);
-        inflight.clear();
-        return Ok(dump);
+        return Ok(load(fs, name, None, cap));
     };
     let target = Target::Gpu(b.clone());
-    if q.contains(&target) {
+    if q.scope_of(&target) == Some(QuarantineScope::Boot) {
         return Err("quarantined".to_string());
     }
-    inflight.set(target);
-    let dump = load(fs, name, bdf, cap);
-    inflight.clear();
-    Ok(dump)
+    let _guard = inflight.enter(target);
+    Ok(load(fs, name, bdf, cap))
 }
 
 #[cfg(test)]
@@ -158,6 +161,26 @@ mod tests {
         assert_eq!(dump.failing_bdf, None);
         assert!(dump.data.is_empty());
         assert!(!dump.truncated);
+        assert!(dump.error.is_some());
+    }
+
+    #[test]
+    fn devcd_read_error_is_reported() {
+        let dir = devcd_root(100);
+        let inflight = InFlight::new();
+        let fs = ProbeFs::new(dir.path(), &inflight).failing_reads_ending("/data");
+        let dump = read_devcd(&fs, "devcd1", 10);
+        assert!(dump.data.is_empty());
+        assert!(!dump.truncated);
+        assert!(dump.error.as_deref().is_some_and(|e| !e.is_empty()));
+        assert_eq!(dump.failing_bdf, Some(bdf("0000:3b:00.0")));
+    }
+
+    #[test]
+    fn devcd_successful_read_has_no_error() {
+        let dir = devcd_root(100);
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        assert_eq!(read_devcd(&fs, "devcd1", 10).error, None);
     }
 
     #[test]
@@ -176,23 +199,28 @@ mod tests {
         assert!(list_devcd(&fs).is_empty());
     }
 
-    #[test]
-    fn guarded_skips_quarantined_gpu_without_reading_data() {
-        let dir = devcd_root(100);
-        let fs = FixtureFs::new(dir.path().to_path_buf());
+    fn quarantine_with(scope: QuarantineScope) -> Quarantine {
         let q = Quarantine::new();
         q.add(
             Target::Gpu(bdf("0000:3b:00.0")),
             QEntry {
                 reason: "hang".into(),
-                scope: QuarantineScope::UntilRecovery,
+                scope,
                 since: Stamp {
                     mono_us: 1,
                     wall_ms: 1,
                 },
-                incident: None,
+                incident: Some("inc-1".into()),
             },
         );
+        q
+    }
+
+    #[test]
+    fn guarded_skips_boot_quarantined_gpu_without_reading_data() {
+        let dir = devcd_root(100);
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let q = quarantine_with(QuarantineScope::Boot);
         let mark = fs.access_mark();
         let out = read_devcd_guarded(&fs, &q, &InFlight::new(), "devcd1", 10);
         assert_eq!(out, Err("quarantined".to_string()));
@@ -201,6 +229,30 @@ mod tests {
                 .iter()
                 .all(|a| !a.ends_with("/data"))
         );
+    }
+
+    #[test]
+    fn guarded_reads_with_inflight_set_for_recoverable_scopes() {
+        for scope in [QuarantineScope::UntilRecovery, QuarantineScope::Incident] {
+            let dir = devcd_root(100);
+            let inflight = InFlight::new();
+            let fs = ProbeFs::new(dir.path(), &inflight);
+            let q = quarantine_with(scope);
+            let dump = read_devcd_guarded(&fs, &q, &inflight, "devcd1", 10).unwrap();
+            assert_eq!(dump.data.len(), 10, "{scope:?}");
+            let data_reads: Vec<_> = fs
+                .seen()
+                .into_iter()
+                .filter(|(p, _)| p.ends_with("/data"))
+                .collect();
+            assert_eq!(data_reads.len(), 1, "{scope:?}");
+            assert_eq!(
+                data_reads[0].1,
+                Some(Target::Gpu(bdf("0000:3b:00.0"))),
+                "{scope:?}"
+            );
+            assert_eq!(inflight.get(), None);
+        }
     }
 
     #[test]

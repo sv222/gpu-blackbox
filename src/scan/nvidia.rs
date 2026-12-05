@@ -83,9 +83,10 @@ pub fn read_nvidia(
             gpus.extend(skipped_from_prev(prev_row, "quarantined"));
             continue;
         }
-        inflight.set(target);
-        let text = fs.read_to_string(&format!("{GPUS_DIR}/{name}/information"), READ_CAP);
-        inflight.clear();
+        let text = {
+            let _guard = inflight.enter(target);
+            fs.read_to_string(&format!("{GPUS_DIR}/{name}/information"), READ_CAP)
+        };
         let row = match text {
             Err(_) => skipped_from_prev(prev_row, "unreadable"),
             Ok(text) => match parse_information(&text) {
