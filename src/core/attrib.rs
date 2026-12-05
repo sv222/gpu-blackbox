@@ -83,9 +83,7 @@ fn holders_of(pre: &[RingEntry], gpu: &Bdf) -> BTreeMap<Key, bool> {
         let Some(procs) = fresh_procs(entry) else {
             continue;
         };
-        let server_holds = procs
-            .iter()
-            .any(|p| p.mps_server && holds_direct(p, gpu));
+        let server_holds = procs.iter().any(|p| p.mps_server && holds_direct(p, gpu));
         for p in procs {
             let key = (p.pid, p.start_time);
             if holds_direct(p, gpu) {
@@ -368,12 +366,7 @@ mod tests {
     }
 
     fn gpu_handle(b: &str) -> GpuHandle {
-        handle(
-            DevClass::Nvidia,
-            GpuRef::Bdf(bdf(b)),
-            "/dev/nvidia0",
-            None,
-        )
+        handle(DevClass::Nvidia, GpuRef::Bdf(bdf(b)), "/dev/nvidia0", None)
     }
 
     fn drm_handle(b: &str, vram: u64, engine_ns: u64) -> GpuHandle {
@@ -391,12 +384,7 @@ mod tests {
     }
 
     fn ctl_handle() -> GpuHandle {
-        handle(
-            DevClass::Nvidia,
-            GpuRef::AnyNvidia,
-            "/dev/nvidiactl",
-            None,
-        )
+        handle(DevClass::Nvidia, GpuRef::AnyNvidia, "/dev/nvidiactl", None)
     }
 
     fn uvm_handle() -> GpuHandle {
@@ -494,10 +482,7 @@ mod tests {
 
     #[test]
     fn line_pid_ranks_first() {
-        let pre = vec![entry(
-            1,
-            vec![holder(101, 1, GPU_A), holder(100, 1, GPU_A)],
-        )];
+        let pre = vec![entry(1, vec![holder(101, 1, GPU_A), holder(100, 1, GPU_A)])];
         let a = run(&[trigger(Some(GPU_A), Some(100), None)], &pre);
         assert_eq!(a.candidates[0].pid, 100);
         assert_eq!(a.candidates[0].confidence, Confidence::LinePid);
@@ -660,12 +645,7 @@ mod tests {
     fn client_with_direct_handle_is_not_via_mps() {
         let mut server = proc_of(200, 1, "nvidia-cuda-mps", vec![gpu_handle(GPU_A)]);
         server.mps_server = true;
-        let client = proc_of(
-            400,
-            1,
-            "cuda-app",
-            vec![ctl_handle(), gpu_handle(GPU_A)],
-        );
+        let client = proc_of(400, 1, "cuda-app", vec![ctl_handle(), gpu_handle(GPU_A)]);
         let pre = vec![entry(1, vec![server, client])];
         let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
         assert!(a.candidates.iter().all(|c| !c.via_mps));
@@ -711,10 +691,7 @@ mod tests {
 
     #[test]
     fn triggers_merge_keeping_strongest_confidence() {
-        let pre = vec![entry(
-            1,
-            vec![holder(100, 1, GPU_A), holder(101, 1, GPU_A)],
-        )];
+        let pre = vec![entry(1, vec![holder(100, 1, GPU_A), holder(101, 1, GPU_A)])];
         let triggers = [
             trigger(Some(GPU_A), None, None),
             trigger(Some(GPU_A), Some(100), None),
