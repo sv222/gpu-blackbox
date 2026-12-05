@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::config::Config;
 use crate::core::ring::RingEntry;
@@ -15,6 +17,9 @@ const ENVIRONMENT_FILE: &str = "environment.json";
 const FOLLOWUPS_FILE: &str = "followups.jsonl";
 const SUPPRESSED_FILE: &str = "suppressed.jsonl";
 const KMSG_TRUNCATED: &str = "kmsg-tail";
+const ATTACHMENTS_DIR: &str = "attachments";
+const REMOVING_SUFFIX: &str = ".removing";
+const TMP_SUFFIX: &str = ".tmp";
 const MAX_ID_LEN: usize = 200;
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +32,33 @@ struct Limits {
 pub struct BundleWriter {
     state_dir: PathBuf,
     cfg_limits: Limits,
+    writing: Mutex<BTreeSet<String>>,
+}
+
+struct WriteGuard<'a> {
+    set: &'a Mutex<BTreeSet<String>>,
+    id: String,
+}
+
+impl<'a> WriteGuard<'a> {
+    fn new(set: &'a Mutex<BTreeSet<String>>, id: &str) -> Self {
+        set.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_string());
+        WriteGuard {
+            set,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 pub struct BundleUpdate<'a> {
@@ -63,6 +95,7 @@ fn check_id(id: &str) -> io::Result<()> {
     let ok = !id.is_empty()
         && id.len() <= MAX_ID_LEN
         && !id.starts_with('.')
+        && !id.ends_with(REMOVING_SUFFIX)
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
@@ -84,7 +117,7 @@ fn attachment_file_name(name: &str) -> String {
             }
         })
         .collect();
-    format!("devcd-{clean}.bin")
+    format!("{ATTACHMENTS_DIR}/devcd-{clean}.bin")
 }
 
 fn fsync_dir(dir: &Path) -> io::Result<()> {
@@ -92,7 +125,7 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
+    let tmp = dir.join(format!("{name}{TMP_SUFFIX}"));
     let target = dir.join(name);
     let staged = File::create(&tmp).and_then(|mut f| {
         f.write_all(bytes)?;
@@ -132,6 +165,18 @@ fn append_json_line(path: &Path, line: &serde_json::Value) -> io::Result<()> {
         fsync_dir(parent)?;
     }
     Ok(())
+}
+
+fn remove_tmp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if is_file && entry.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn tree_bytes(dir: &Path) -> u64 {
@@ -175,14 +220,49 @@ fn kmsg_lines(tail: &[String]) -> Vec<String> {
 impl BundleWriter {
     pub fn new(state_dir: PathBuf, cfg: &Config) -> io::Result<Self> {
         fs::create_dir_all(state_dir.join(INCIDENTS_DIR))?;
-        Ok(BundleWriter {
+        let writer = BundleWriter {
             state_dir,
             cfg_limits: Limits {
                 max_bundle_bytes: cfg.max_bundle_bytes,
                 max_incidents: cfg.max_incidents,
                 max_total_bytes: cfg.max_total_bytes,
             },
-        })
+            writing: Mutex::new(BTreeSet::new()),
+        };
+        writer.cleanup_leftovers();
+        Ok(writer)
+    }
+
+    fn cleanup_leftovers(&self) {
+        let Ok(entries) = fs::read_dir(self.incidents_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(REMOVING_SUFFIX)
+            {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                remove_tmp_files(&path);
+                remove_tmp_files(&path.join(ATTACHMENTS_DIR));
+            }
+        }
+        let _ = fsync_dir(&self.incidents_dir());
+    }
+
+    fn remove_bundle(&self, id: &str, dir: &Path) -> io::Result<()> {
+        let trash = self.incidents_dir().join(format!("{id}{REMOVING_SUFFIX}"));
+        let _ = fs::remove_dir_all(&trash);
+        fs::rename(dir, &trash)?;
+        fsync_dir(&self.incidents_dir())?;
+        let _ = fs::remove_dir_all(&trash);
+        Ok(())
     }
 
     fn incidents_dir(&self) -> PathBuf {
@@ -312,6 +392,7 @@ impl BundleWriter {
 
     pub fn write(&self, u: &BundleUpdate) -> io::Result<WriteOutcome> {
         let dir = self.incident_dir(&u.incident.incident_id)?;
+        let _guard = WriteGuard::new(&self.writing, &u.incident.incident_id);
         let plan = self.plan(u)?;
         let existed = dir.is_dir();
         fs::create_dir_all(&dir)?;
@@ -319,7 +400,17 @@ impl BundleWriter {
             fsync_dir(&self.incidents_dir())?;
         }
         for (name, data) in &plan.files {
-            write_atomic(&dir, name, data)?;
+            match name.split_once('/') {
+                Some((sub, file)) => {
+                    let sub_dir = dir.join(sub);
+                    if !sub_dir.is_dir() {
+                        fs::create_dir(&sub_dir)?;
+                        fsync_dir(&dir)?;
+                    }
+                    write_atomic(&sub_dir, file, data)?;
+                }
+                None => write_atomic(&dir, name, data)?,
+            }
         }
         write_atomic(&dir, INCIDENT_FILE, &plan.incident_json)?;
         Ok(plan.outcome)
@@ -352,7 +443,11 @@ impl BundleWriter {
     }
 
     pub fn exists(&self, id: &str) -> bool {
-        self.incident_dir(id).map(|d| d.is_dir()).unwrap_or(false)
+        self.incident_dir(id)
+            .ok()
+            .and_then(|d| fs::read(d.join(INCIDENT_FILE)).ok())
+            .and_then(|b| serde_json::from_slice::<Incident>(&b).ok())
+            .is_some()
     }
 
     fn scan(&self) -> io::Result<Vec<Found>> {
@@ -365,6 +460,9 @@ impl BundleWriter {
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
+            if id.ends_with(REMOVING_SUFFIX) {
+                continue;
+            }
             let dir = entry.path();
             let incident = fs::read(dir.join(INCIDENT_FILE))
                 .ok()
@@ -376,6 +474,7 @@ impl BundleWriter {
     }
 
     pub fn mark_interrupted_on_startup(&self) -> io::Result<Vec<String>> {
+        self.cleanup_leftovers();
         let mut changed = Vec::new();
         for f in self.scan()? {
             let Some(mut incident) = f.incident else {
@@ -406,36 +505,54 @@ impl BundleWriter {
             dir: PathBuf,
             bytes: u64,
             order: (i64, u64),
-            removable: bool,
         }
-        let mut entries: Vec<Entry> = self
-            .scan()?
-            .into_iter()
-            .filter_map(|f| {
-                let i = f.incident?;
-                Some(Entry {
-                    bytes: tree_bytes(&f.dir),
-                    order: (i.opened_at.wall_ms, i.opened_at.mono_us),
-                    removable: i.status != IncidentStatus::Open && !i.pinned,
-                    id: f.id,
-                    dir: f.dir,
-                })
-            })
-            .collect();
-        let mut count = entries.len();
-        let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
-        entries.retain(|e| e.removable);
-        entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        let writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leftovers: Vec<Entry> = Vec::new();
+        let mut incidents: Vec<Entry> = Vec::new();
+        let mut count = 0usize;
+        let mut total = 0u64;
+        for f in self.scan()? {
+            let bytes = tree_bytes(&f.dir);
+            total += bytes;
+            let busy = writing.contains(&f.id);
+            match f.incident {
+                None => {
+                    if !busy {
+                        leftovers.push(Entry {
+                            id: f.id,
+                            dir: f.dir,
+                            bytes,
+                            order: (0, 0),
+                        });
+                    }
+                }
+                Some(i) => {
+                    count += 1;
+                    if i.status != IncidentStatus::Open && !i.pinned && !busy {
+                        incidents.push(Entry {
+                            id: f.id,
+                            dir: f.dir,
+                            bytes,
+                            order: (i.opened_at.wall_ms, i.opened_at.mono_us),
+                        });
+                    }
+                }
+            }
+        }
+        incidents.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
 
         let mut removed = Vec::new();
         let mut first_err = None;
-        for e in entries {
+        let leftover_count = leftovers.len();
+        for (idx, e) in leftovers.into_iter().chain(incidents).enumerate() {
             if count <= self.cfg_limits.max_incidents && total <= self.cfg_limits.max_total_bytes {
                 break;
             }
-            match fs::remove_dir_all(&e.dir) {
+            match self.remove_bundle(&e.id, &e.dir) {
                 Ok(()) => {
-                    count -= 1;
+                    if idx >= leftover_count {
+                        count -= 1;
+                    }
                     total = total.saturating_sub(e.bytes);
                     removed.push(e.id);
                 }
@@ -443,9 +560,6 @@ impl BundleWriter {
                     first_err.get_or_insert(err);
                 }
             }
-        }
-        if !removed.is_empty() {
-            fsync_dir(&self.incidents_dir())?;
         }
         match first_err {
             Some(err) if removed.is_empty() => Err(err),
@@ -604,7 +718,15 @@ mod tests {
     fn dir_bytes(dir: &Path) -> u64 {
         fs::read_dir(dir)
             .unwrap()
-            .map(|e| e.unwrap().metadata().unwrap().len())
+            .map(|e| {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap();
+                if m.is_dir() {
+                    dir_bytes(&e.path())
+                } else {
+                    m.len()
+                }
+            })
             .sum()
     }
 
@@ -664,7 +786,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "devcd-devcd1.bin",
+                "attachments/devcd-devcd1.bin",
                 "environment.json",
                 "kmsg-tail.txt",
                 "ring.jsonl"
@@ -726,7 +848,7 @@ mod tests {
         let out = w.write(&parts.update()).unwrap();
         assert_eq!(out.truncated, ["attachment:devcd1"]);
         let dir = bundle_dir(state.path(), "aa-1");
-        let att = fs::read(dir.join("devcd-devcd1.bin")).unwrap();
+        let att = fs::read(dir.join("attachments").join("devcd-devcd1.bin")).unwrap();
         assert!(!att.is_empty() && att.len() < 100_000);
         assert_eq!(att, parts.attachments[0].data[..att.len()]);
         assert_eq!(
@@ -773,7 +895,12 @@ mod tests {
         assert_eq!(out.truncated, ["attachment:devcd1", "kmsg-tail"]);
         let dir = bundle_dir(state.path(), "aa-1");
         assert!(dir_bytes(&dir) <= limit);
-        assert_eq!(fs::read(dir.join("devcd-devcd1.bin")).unwrap().len(), 0);
+        assert_eq!(
+            fs::read(dir.join("attachments").join("devcd-devcd1.bin"))
+                .unwrap()
+                .len(),
+            0
+        );
         let kmsg = fs::read_to_string(dir.join("kmsg-tail.txt")).unwrap();
         assert!(kmsg.lines().count() > 10 && kmsg.lines().count() < 5000);
         assert_eq!(kmsg.lines().last().unwrap(), "line 04999");
@@ -802,7 +929,7 @@ mod tests {
         parts.attachments = vec![dump("../../evil", 10)];
         let out = w.write(&parts.update()).unwrap();
         let names: Vec<&str> = out.files.iter().map(|f| f.name.as_str()).collect();
-        assert!(names.contains(&"devcd-.._.._evil.bin"));
+        assert!(names.contains(&"attachments/devcd-.._.._evil.bin"));
         assert!(!state.path().join("evil.bin").exists());
         assert!(!state.path().join("incidents").join("evil.bin").exists());
     }
@@ -816,14 +943,23 @@ mod tests {
         bad.error = Some("read failed".into());
         parts.attachments = vec![bad];
         let out = w.write(&parts.update()).unwrap();
-        assert!(out.files.iter().all(|f| !f.name.starts_with("devcd-")));
+        assert!(
+            out.files
+                .iter()
+                .all(|f| !f.name.starts_with("attachments/"))
+        );
+        assert!(
+            !bundle_dir(state.path(), "aa-1")
+                .join("attachments")
+                .exists()
+        );
     }
 
     #[test]
     fn bad_incident_id_is_rejected() {
         let state = tempfile::tempdir().unwrap();
         let w = writer(state.path(), Config::default());
-        for id in ["", "..", ".", "a/b", "../x", ".hidden"] {
+        for id in ["", "..", ".", "a/b", "../x", ".hidden", "x.removing"] {
             let parts = Parts::new(incident(id, IncidentStatus::Open, 1, false));
             let err = w.write(&parts.update()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{id:?}");
@@ -1017,13 +1153,184 @@ mod tests {
         }
         assert_eq!(w.unreadable_incidents().unwrap(), ["bb-1", "bb-2"]);
         assert!(w.mark_interrupted_on_startup().unwrap().is_empty());
-        assert_eq!(w.rotate().unwrap(), ["aa-1"]);
         assert!(missing.join("ring.jsonl").exists());
         assert_eq!(
             fs::read(garbage.join("incident.json")).unwrap(),
             b"{not json"
         );
-        assert!(w.exists("bb-1") && w.exists("bb-2"));
+        assert!(!w.exists("bb-1") && !w.exists("bb-2"));
+    }
+
+    #[test]
+    fn attachments_live_in_subdirectory() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
+        parts.attachments = vec![dump("devcd1", 100), dump("devcd2", 50)];
+        let out = w.write(&parts.update()).unwrap();
+        let dir = bundle_dir(state.path(), "aa-1");
+        assert!(dir.join("attachments").is_dir());
+        assert_eq!(
+            fs::read(dir.join("attachments").join("devcd-devcd2.bin"))
+                .unwrap()
+                .len(),
+            50
+        );
+        assert!(!dir.join("devcd-devcd1.bin").exists());
+        let names: Vec<&str> = out.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            &names[..2],
+            [
+                "attachments/devcd-devcd1.bin",
+                "attachments/devcd-devcd2.bin"
+            ]
+        );
+        w.write(&parts.update()).unwrap();
+        let tmp_free = fs::read_dir(dir.join("attachments"))
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(tmp_free);
+    }
+
+    #[test]
+    fn leftover_dir_is_not_an_incident() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let dir = bundle_dir(state.path(), "aa-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ring.jsonl"), "x\n").unwrap();
+        assert!(!w.exists("aa-1"));
+        let parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+        w.write(&parts.update()).unwrap();
+        assert!(w.exists("aa-1"));
+        assert_eq!(read_incident(state.path(), "aa-1").incident_id, "aa-1");
+        assert_ne!(fs::read(dir.join("ring.jsonl")).unwrap(), b"x\n");
+    }
+
+    #[test]
+    fn rotation_removes_leftovers_first_and_counts_their_bytes() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_total_bytes: 50_000,
+                ..Config::default()
+            },
+        );
+        let parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
+        w.write(&parts.update()).unwrap();
+        let leftover = bundle_dir(state.path(), "bb-1");
+        fs::create_dir_all(leftover.join("attachments")).unwrap();
+        fs::write(
+            leftover.join("attachments").join("devcd-x.bin"),
+            vec![0u8; 60_000],
+        )
+        .unwrap();
+        assert_eq!(w.rotate().unwrap(), ["bb-1"]);
+        assert!(!leftover.exists());
+        assert!(w.exists("aa-1"));
+    }
+
+    #[test]
+    fn rotation_removes_leftovers_before_closed_incidents() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_incidents: 1,
+                ..Config::default()
+            },
+        );
+        for (id, opened) in [("aa-1", 1), ("aa-2", 2)] {
+            let parts = Parts::new(incident(id, IncidentStatus::Closed, opened, false));
+            w.write(&parts.update()).unwrap();
+        }
+        fs::create_dir_all(bundle_dir(state.path(), "bb-1")).unwrap();
+        assert_eq!(w.rotate().unwrap(), ["bb-1", "aa-1"]);
+    }
+
+    #[test]
+    fn rotation_skips_bundle_being_written() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_total_bytes: 1,
+                ..Config::default()
+            },
+        );
+        fs::create_dir_all(bundle_dir(state.path(), "bb-1")).unwrap();
+        fs::write(bundle_dir(state.path(), "bb-1").join("ring.jsonl"), "x\n").unwrap();
+        let guard = WriteGuard::new(&w.writing, "bb-1");
+        assert!(w.rotate().unwrap().is_empty());
+        assert!(bundle_dir(state.path(), "bb-1").exists());
+        drop(guard);
+        assert_eq!(w.rotate().unwrap(), ["bb-1"]);
+    }
+
+    #[test]
+    fn rotation_leaves_no_removing_dirs() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_incidents: 1,
+                ..Config::default()
+            },
+        );
+        for (id, opened) in [("aa-1", 1), ("aa-2", 2)] {
+            let parts = Parts::new(incident(id, IncidentStatus::Closed, opened, false));
+            w.write(&parts.update()).unwrap();
+        }
+        assert_eq!(w.rotate().unwrap(), ["aa-1"]);
+        let names: Vec<String> = fs::read_dir(state.path().join("incidents"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["aa-2"]);
+    }
+
+    fn plant_crash_leftovers(state: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let removing = bundle_dir(state, "x.removing");
+        fs::create_dir_all(&removing).unwrap();
+        fs::write(removing.join("ring.jsonl"), "x\n").unwrap();
+        let bundle = bundle_dir(state, "aa-1");
+        let tmp = bundle.join("ring.jsonl.tmp");
+        let att_tmp = bundle.join("attachments").join("devcd-a.bin.tmp");
+        fs::write(&tmp, "partial").unwrap();
+        fs::write(&att_tmp, "partial").unwrap();
+        (removing, tmp, att_tmp)
+    }
+
+    fn writer_with_bundle(state: &Path) -> BundleWriter {
+        let w = writer(state, Config::default());
+        let mut parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
+        parts.attachments = vec![dump("devcd1", 10)];
+        w.write(&parts.update()).unwrap();
+        w
+    }
+
+    #[test]
+    fn new_removes_removing_dirs_and_stale_tmp_files() {
+        let state = tempfile::tempdir().unwrap();
+        drop(writer_with_bundle(state.path()));
+        let (removing, tmp, att_tmp) = plant_crash_leftovers(state.path());
+        let w = writer(state.path(), Config::default());
+        assert!(!removing.exists() && !tmp.exists() && !att_tmp.exists());
+        assert!(w.exists("aa-1"));
+        assert!(bundle_dir(state.path(), "aa-1").join("ring.jsonl").exists());
+    }
+
+    #[test]
+    fn startup_path_removes_removing_dirs_and_stale_tmp_files() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer_with_bundle(state.path());
+        let (removing, tmp, att_tmp) = plant_crash_leftovers(state.path());
+        assert!(w.unreadable_incidents().unwrap().is_empty());
+        assert!(w.rotate().unwrap().is_empty());
+        assert!(removing.exists());
+        w.mark_interrupted_on_startup().unwrap();
+        assert!(!removing.exists() && !tmp.exists() && !att_tmp.exists());
     }
 
     #[test]
