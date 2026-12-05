@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-gnu
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build
+        run: cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
+      - name: Check dynamic dependencies
+        run: bash scripts/check-needed.sh target/${{ matrix.arch }}-unknown-linux-gnu/release/gpu-blackbox
+      - name: Package
+        run: |
+          name="gpu-blackbox-${GITHUB_REF_NAME}-${{ matrix.arch }}-unknown-linux-gnu"
+          mkdir "$name"
+          cp target/${{ matrix.arch }}-unknown-linux-gnu/release/gpu-blackbox LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: gpu-blackbox-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum gpu-blackbox-*.tar.gz | tee SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            gpu-blackbox-*.tar.gz
+            SHA256SUMS

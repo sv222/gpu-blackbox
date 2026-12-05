@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/mock-nvml"]
+exclude = ["fuzz"]
 
 [package]
 name = "gpu-blackbox"
