@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod fs;
 pub mod kmsg;
+pub mod quarantine;
 pub mod scan;
 pub mod schema;
 

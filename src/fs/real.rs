@@ -26,7 +26,7 @@ impl RootFs for RealFs {
     }
 
     fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(cap.min(4096));
         File::open(self.resolve(path))?
             .take(cap as u64)
             .read_to_end(&mut buf)?;
@@ -43,9 +43,10 @@ impl RootFs for RealFs {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
-        Ok(fs::read_link(self.resolve(path))?
-            .to_string_lossy()
-            .into_owned())
+        let target = fs::read_link(self.resolve(path))?.into_os_string();
+        Ok(target
+            .into_string()
+            .unwrap_or_else(|raw| raw.to_string_lossy().into_owned()))
     }
 
     fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>> {
