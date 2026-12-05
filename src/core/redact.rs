@@ -14,7 +14,7 @@ static HOME: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SECRET_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)token|secret|password|passwd|api[-_]?key").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(token|secret|password|passwd|key|credential)").unwrap());
 
 static ENV_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
@@ -259,6 +259,33 @@ mod tests {
                 "<redacted>",
             ])
         );
+    }
+
+    #[test]
+    fn redact_full_masks_key_and_credential_names() {
+        let r = redactor(CmdlinePolicy::Full);
+        let (out, counts) = r.redact_cmdline(&argv(&[
+            "x",
+            "SSH_KEY=x",
+            "CREDENTIAL=x",
+            "--credential",
+            "v",
+            "--key",
+            "v2",
+        ]));
+        assert_eq!(
+            out,
+            argv(&[
+                "x",
+                "SSH_KEY=<redacted>",
+                "CREDENTIAL=<redacted>",
+                "--credential",
+                "<redacted>",
+                "--key",
+                "<redacted>",
+            ])
+        );
+        assert_eq!(count_of(&counts, "secret_arg"), 4);
     }
 
     #[test]

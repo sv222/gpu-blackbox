@@ -77,7 +77,12 @@ fn control_only(p: &GpuProcess) -> bool {
         })
 }
 
-fn holders_of(pre: &[RingEntry], gpu: &Bdf) -> BTreeMap<Key, bool> {
+struct Hold<'a> {
+    via_mps: bool,
+    proc: &'a GpuProcess,
+}
+
+fn holders_of<'a>(pre: &'a [RingEntry], gpu: &Bdf) -> BTreeMap<Key, Hold<'a>> {
     let mut holders = BTreeMap::new();
     for entry in pre {
         let Some(procs) = fresh_procs(entry) else {
@@ -87,20 +92,44 @@ fn holders_of(pre: &[RingEntry], gpu: &Bdf) -> BTreeMap<Key, bool> {
         for p in procs {
             let key = (p.pid, p.start_time);
             if holds_direct(p, gpu) {
-                holders.insert(key, false);
+                holders.insert(
+                    key,
+                    Hold {
+                        via_mps: false,
+                        proc: p,
+                    },
+                );
             } else if server_holds && !p.mps_server && control_only(p) {
-                holders.insert(key, true);
+                holders.insert(
+                    key,
+                    Hold {
+                        via_mps: true,
+                        proc: p,
+                    },
+                );
             }
         }
     }
     holders
 }
 
-fn any_gpu_holders(seen: &BTreeMap<Key, Seen<'_>>) -> BTreeMap<Key, bool> {
-    seen.iter()
-        .filter(|(_, s)| !s.proc.handles.is_empty())
-        .map(|(k, _)| (*k, false))
-        .collect()
+fn any_gpu_holders(pre: &[RingEntry]) -> BTreeMap<Key, Hold<'_>> {
+    let mut holders = BTreeMap::new();
+    for entry in pre {
+        let Some(procs) = fresh_procs(entry) else {
+            continue;
+        };
+        for p in procs.iter().filter(|p| !p.handles.is_empty()) {
+            holders.insert(
+                (p.pid, p.start_time),
+                Hold {
+                    via_mps: false,
+                    proc: p,
+                },
+            );
+        }
+    }
+    holders
 }
 
 fn handle_vram(h: &GpuHandle) -> Option<u64> {
@@ -136,11 +165,13 @@ impl Builder<'_> {
         key: Key,
         gpu: Option<&Bdf>,
         confidence: Confidence,
-        via_mps: bool,
+        hold: Option<&Hold<'_>>,
     ) -> Option<Candidate> {
         let seen = self.seen.get(&key)?;
         let p = seen.proc;
-        let relevant: Vec<&GpuHandle> = p
+        let gpu_src = hold.map_or(p, |h| h.proc);
+        let via_mps = hold.is_some_and(|h| h.via_mps);
+        let relevant: Vec<&GpuHandle> = gpu_src
             .handles
             .iter()
             .filter(|h| match gpu {
@@ -162,7 +193,7 @@ impl Builder<'_> {
                 }
             }
         }
-        let gpu_bdf = p
+        let gpu_bdf = gpu_src
             .handles
             .iter()
             .filter_map(|h| match &h.gpu {
@@ -226,7 +257,7 @@ pub fn attribute(
         let gpu = t.gpu_bdf.as_ref();
         let holders = match gpu {
             Some(g) => holders_of(pre, g),
-            None => any_gpu_holders(&seen),
+            None => any_gpu_holders(pre),
         };
         let confidence = if gpu.is_some() {
             Confidence::Correlation
@@ -239,8 +270,8 @@ pub fn attribute(
             produced = true;
             match builder.latest_key_for_pid(pid) {
                 Some(key) => {
-                    let via_mps = gpu.is_some() && holders.get(&key).copied().unwrap_or(false);
-                    if let Some(c) = builder.build(key, gpu, Confidence::LinePid, via_mps) {
+                    let hold = holders.get(&key);
+                    if let Some(c) = builder.build(key, gpu, Confidence::LinePid, hold) {
                         merge(&mut merged, key, c);
                     }
                 }
@@ -265,10 +296,10 @@ pub fn attribute(
             }
         }
 
-        for (key, via_mps) in holders {
-            if let Some(c) = builder.build(key, gpu, confidence, via_mps) {
+        for (key, hold) in &holders {
+            if let Some(c) = builder.build(*key, gpu, confidence, Some(hold)) {
                 produced = true;
-                merge(&mut merged, key, c);
+                merge(&mut merged, *key, c);
             }
         }
 
@@ -751,6 +782,58 @@ mod tests {
             a.candidates[0].engines,
             Some(BTreeMap::from([("gfx".to_string(), 12)]))
         );
+    }
+
+    #[test]
+    fn deduced_includes_process_that_closed_its_handles() {
+        let pre = vec![
+            entry(1, vec![holder(100, 1, GPU_A)]),
+            entry(2, vec![proc_of(100, 1, "app", Vec::new())]),
+        ];
+        let a = run(&[trigger(None, None, None)], &pre);
+        assert_eq!(pids(&a), vec![100]);
+        assert_eq!(a.candidates[0].confidence, Confidence::Deduced);
+        assert!(!a.candidates[0].exited_before_trigger);
+    }
+
+    #[test]
+    fn gpu_data_comes_from_latest_holding_sighting() {
+        let pre = vec![
+            entry(
+                1,
+                vec![proc_of(100, 1, "app", vec![drm_handle(GPU_A, 100, 5)])],
+            ),
+            entry(2, vec![proc_of(100, 1, "app", Vec::new())]),
+        ];
+        let expected_engines = Some(BTreeMap::from([("gfx".to_string(), 5)]));
+        for gpu in [Some(GPU_A), None] {
+            let a = run(&[trigger(gpu, None, None)], &pre);
+            let c = &a.candidates[0];
+            assert_eq!(c.gpu_bdf, Some(bdf(GPU_A)));
+            assert_eq!(c.vram_bytes, Some(100));
+            assert_eq!(c.engines, expected_engines);
+            assert!(!c.exited_before_trigger);
+            assert_eq!(c.last_seen, stamp(2));
+        }
+    }
+
+    #[test]
+    fn gpu_data_is_per_trigger_gpu() {
+        let pre = vec![
+            entry(
+                1,
+                vec![proc_of(100, 1, "app", vec![drm_handle(GPU_A, 100, 5)])],
+            ),
+            entry(
+                2,
+                vec![proc_of(100, 1, "app", vec![drm_handle(GPU_B, 7, 1)])],
+            ),
+        ];
+        let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
+        assert_eq!(a.candidates[0].vram_bytes, Some(100));
+        assert_eq!(a.candidates[0].gpu_bdf, Some(bdf(GPU_A)));
+        let b = run(&[trigger(Some(GPU_B), None, None)], &pre);
+        assert_eq!(b.candidates[0].vram_bytes, Some(7));
     }
 
     #[test]
