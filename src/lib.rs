@@ -14,5 +14,7 @@ pub mod quarantine;
 pub mod replay;
 pub mod scan;
 pub mod schema;
+#[cfg(test)]
+mod testlog;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -139,6 +139,12 @@ impl Node {
         mkfifo(&path, Mode::from_bits_truncate(0o600)).unwrap();
     }
 
+    fn block_nvidia_information(&self) {
+        let dir = self.root().join("proc/driver/nvidia/gpus/0000%3A03%3A00.0");
+        fs::create_dir_all(&dir).unwrap();
+        mkfifo(&dir.join("information"), Mode::from_bits_truncate(0o600)).unwrap();
+    }
+
     fn add_devcoredump(&self) {
         self.put_in_root("sys/class/devcoredump/devcd1/data", "dump-bytes");
         self.put_in_root(
@@ -194,6 +200,19 @@ impl Node {
                 let lines = self.access_lines();
                 lines.iter().any(|l| l.ends_with(" /proc/100/fdinfo/3"))
                     && extra_path.is_none_or(|p| lines.iter().any(|l| l.ends_with(p)))
+            },
+        );
+        thread::sleep(Duration::from_millis(3 * PERIOD_MS));
+    }
+
+    fn wait_scanning_other_processes(&self) {
+        wait_until(
+            "a scan of an unrelated process in the access log",
+            Duration::from_secs(15),
+            || {
+                self.access_lines()
+                    .iter()
+                    .any(|l| l.contains(" /proc/400/"))
             },
         );
         thread::sleep(Duration::from_millis(3 * PERIOD_MS));
@@ -554,6 +573,61 @@ fn stalled_reader_is_flagged_in_the_bundle_and_shutdown_stays_fast() {
     assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+}
+
+#[test]
+fn trigger_sent_right_before_sigterm_is_never_lost() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    assert_eq!(first.terminate().code(), Some(0), "{}", first.log());
+
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
+    assert_eq!(incident["triggers"].as_array().unwrap().len(), 1);
+    assert_eq!(incident["triggers"][0]["code"], 79);
+    assert_eq!(incident["triggers"][0]["gpu_bdf"], "0000:03:00.0");
+}
+
+#[test]
+fn hung_startup_nvidia_read_is_quarantined_and_flagged_in_the_bundle() {
+    let mut node = Node::new("");
+    node.put_in_root(
+        "proc/driver/nvidia/version",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.15  Tue Mar  5 2024\n",
+    );
+    node.block_nvidia_information();
+    let mut daemon = node.spawn(&[]);
+    node.wait_scanning_other_processes();
+    assert!(
+        !node
+            .access_lines()
+            .iter()
+            .any(|l| l.ends_with(" /proc/100/fdinfo/3")),
+        "a process holding the quarantined GPU was scanned"
+    );
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let incident = node.incident(&id).unwrap();
+    let warnings = incident["collection"]["warnings"].as_array().unwrap();
+    let stalled = warnings
+        .iter()
+        .find(|w| w["code"] == "snapshot_worker_stalled")
+        .unwrap_or_else(|| panic!("no stall warning: {warnings:?}\n{}", daemon.log()));
+    let detail = stalled["detail"].as_str().unwrap();
+    assert!(detail.contains("actor=startup-nvidia"), "{detail}");
+    assert!(detail.contains("target=gpu:0000:03:00.0"), "{detail}");
+    let reads = node
+        .access_lines()
+        .iter()
+        .filter(|l| l.ends_with("/information"))
+        .count();
+    assert_eq!(reads, 1, "{:?}", node.access_lines());
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
 }
 
 #[test]
