@@ -21,7 +21,10 @@ fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, S
     if ctx.should_exit() {
         return;
     }
-    let mut events = match open() {
+    let opened = open();
+    ctx.beat();
+    ctx.heartbeat.end_grace();
+    let mut events = match opened {
         Ok(events) => events,
         Err(reason) => {
             unavailable(ctx, reason);
@@ -163,6 +166,32 @@ mod tests {
         }
         run_with(&ctx, || Ok(Box::new(CloseOnWait(script, hb))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn slow_open_is_held_in_grace_and_released_after_open() {
+        let (ctx, _rx, _dir) = ctx();
+        ctx.heartbeat.begin_grace();
+        let hb = ctx.heartbeat.clone();
+        let stop = ctx.stop.clone();
+        let script = Script {
+            steps: VecDeque::new(),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+        };
+        run_with(&ctx, || {
+            assert!(hb.in_grace());
+            Ok(Box::new(script))
+        });
+        assert!(!ctx.heartbeat.in_grace());
+        assert!(ctx.heartbeat.last() > 0);
+    }
+
+    #[test]
+    fn failed_open_releases_grace() {
+        let (ctx, _rx, _dir) = ctx();
+        ctx.heartbeat.begin_grace();
+        run_with(&ctx, || Err("no library".to_string()));
+        assert!(!ctx.heartbeat.in_grace());
     }
 
     #[test]

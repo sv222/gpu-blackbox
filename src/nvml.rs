@@ -46,7 +46,16 @@ fn init(lib: Option<&Path>) -> Result<Nvml, String> {
 fn normalize_bus_id(raw: &str) -> Option<Bdf> {
     let raw = raw.trim();
     let (domain, rest) = raw.split_once(':')?;
-    let domain = &domain[domain.len().saturating_sub(4)..];
+    let domain = match domain.len().checked_sub(4) {
+        Some(split) if split > 0 => {
+            let (high, low) = (domain.get(..split)?, domain.get(split..)?);
+            if !high.bytes().all(|b| b == b'0') {
+                return None;
+            }
+            low
+        }
+        _ => domain,
+    };
     Bdf::parse(&format!("{domain}:{rest}"))
 }
 
@@ -127,5 +136,18 @@ mod tests {
         );
         assert_eq!(normalize_bus_id("0000:af:00.0"), Bdf::parse("0000:af:00.0"));
         assert_eq!(normalize_bus_id("garbage"), None);
+    }
+
+    #[test]
+    fn nonzero_high_domain_digits_are_rejected() {
+        assert_eq!(normalize_bus_id("00010000:3b:00.0"), None);
+        assert_eq!(normalize_bus_id("10000000:3b:00.0"), None);
+    }
+
+    #[test]
+    fn non_ascii_bus_id_does_not_panic() {
+        assert_eq!(normalize_bus_id("\u{e9}\u{e9}\u{e9}:3b:00.0"), None);
+        assert_eq!(normalize_bus_id("000\u{e9}0000:3b:00.0"), None);
+        assert_eq!(normalize_bus_id("\u{e9}:3b:00.0"), None);
     }
 }

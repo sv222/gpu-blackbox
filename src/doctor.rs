@@ -84,8 +84,10 @@ fn check_proc_fd(fs: &dyn RootFs) -> Check {
     }
 }
 
-fn check_nvml(cfg: &Config) -> Check {
-    match nvml_device_count(cfg.nvml_lib.as_deref()) {
+type NvmlProbe<'a> = &'a dyn Fn(Option<&Path>) -> Result<u32, String>;
+
+fn check_nvml(cfg: &Config, probe: NvmlProbe) -> Check {
+    match probe(cfg.nvml_lib.as_deref()) {
         Ok(count) => Check::pass("nvml", format!("loaded, {count} device(s)")),
         Err(reason) => Check::fail(
             "nvml",
@@ -198,18 +200,27 @@ fn state_dir_check(dir: &Path) -> Check {
     }
 }
 
-pub fn doctor_with_state_dir(fs: &dyn RootFs, cfg: &Config, state_dir: &Path) -> Vec<Check> {
+fn doctor_probing(
+    fs: &dyn RootFs,
+    cfg: &Config,
+    state_dir: &Path,
+    nvml_probe: NvmlProbe,
+) -> Vec<Check> {
     let cards = drm_cards(fs);
     vec![
         check_kmsg(fs, cfg),
         check_proc_fd(fs),
-        check_nvml(cfg),
+        check_nvml(cfg, nvml_probe),
         check_drm(&cards),
         check_amdgpu_ras(fs, &cards),
         check_devcoredump(fs),
         check_pmsg(fs, cfg),
         state_dir_check(state_dir),
     ]
+}
+
+pub fn doctor_with_state_dir(fs: &dyn RootFs, cfg: &Config, state_dir: &Path) -> Vec<Check> {
+    doctor_probing(fs, cfg, state_dir, &nvml_device_count)
 }
 
 pub fn doctor(fs: &dyn RootFs, cfg: &Config) -> Vec<Check> {
@@ -277,6 +288,14 @@ mod tests {
         }
     }
 
+    fn no_nvml(_lib: Option<&Path>) -> Result<u32, String> {
+        Err("NVML init failed: test".to_string())
+    }
+
+    fn doctor_offline(fs: &dyn RootFs, cfg: &Config) -> Vec<Check> {
+        doctor_probing(fs, cfg, Path::new(DEFAULT_STATE_DIR), &no_nvml)
+    }
+
     fn by_name<'a>(checks: &'a [Check], name: &str) -> &'a Check {
         checks.iter().find(|c| c.name == name).unwrap()
     }
@@ -288,7 +307,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("dev")).unwrap();
         fs::write(dir.path().join("dev/kmsg"), "6,1,100,-;hello\n").unwrap();
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        let checks = doctor(&fx, &Config::default());
+        let checks = doctor_offline(&fx, &Config::default());
         let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
         assert_eq!(
             names,
@@ -312,20 +331,31 @@ mod tests {
 
     #[test]
     fn nvml_check_reports_load_failure_reason() {
-        let cfg = Config {
-            nvml_lib: Some(std::path::PathBuf::from("/nonexistent/libnvidia-ml.so")),
-            ..Config::default()
-        };
-        let check = check_nvml(&cfg);
+        let check = check_nvml(&Config::default(), &no_nvml);
         assert!(!check.ok);
         assert!(check.detail.contains("NVML init failed"));
         assert!(check.fix.is_some());
     }
 
     #[test]
+    fn nvml_check_passes_with_device_count_and_forwards_configured_lib() {
+        let cfg = Config {
+            nvml_lib: Some(PathBuf::from("/opt/libnvidia-ml.so.1")),
+            ..Config::default()
+        };
+        let probe = |lib: Option<&Path>| {
+            assert_eq!(lib, Some(Path::new("/opt/libnvidia-ml.so.1")));
+            Ok(2)
+        };
+        let check = check_nvml(&cfg, &probe);
+        assert!(check.ok);
+        assert_eq!(check.detail, "loaded, 2 device(s)");
+    }
+
+    #[test]
     fn missing_kmsg_is_not_ok() {
         let fx = FixtureFs::new(basic_root());
-        let checks = doctor(&fx, &Config::default());
+        let checks = doctor_offline(&fx, &Config::default());
         let kmsg = by_name(&checks, "kmsg");
         assert!(!kmsg.ok);
         assert!(kmsg.fix.is_some());
@@ -355,7 +385,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("sys/class/drm/card0-DP-1")).unwrap();
         fs::create_dir_all(dir.path().join("sys/class/devcoredump")).unwrap();
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        let checks = doctor(&fx, &Config::default());
+        let checks = doctor_offline(&fx, &Config::default());
         let drm = by_name(&checks, "drm");
         assert!(drm.ok);
         assert!(drm.detail.starts_with('2'));
@@ -377,7 +407,7 @@ mod tests {
         let file = dir.path().join("plain");
         fs::write(&file, "x").unwrap();
         assert!(!state_dir_check(&file).ok);
-        let checks = doctor_with_state_dir(&fx, &cfg, dir.path());
+        let checks = doctor_probing(&fx, &cfg, dir.path(), &no_nvml);
         assert!(by_name(&checks, "state_dir").ok);
     }
 
