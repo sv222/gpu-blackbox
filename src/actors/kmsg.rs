@@ -38,7 +38,11 @@ struct Follower<'a> {
 
 impl<'a> Follower<'a> {
     fn new(ctx: &'a ActorCtx) -> Self {
-        let cursor = ctx.shared.state_dir.as_deref().and_then(KmsgCursor::load);
+        let cursor = ctx
+            .shared
+            .state_dir
+            .as_deref()
+            .and_then(KmsgCursor::load_at_startup);
         Follower {
             ctx,
             cursor,

@@ -1,7 +1,8 @@
 use std::io;
 use std::path::Path;
 
-use nix::unistd::{AccessFlags, access};
+use nix::fcntl::{AT_FDCWD, AtFlags};
+use nix::unistd::{AccessFlags, faccessat};
 
 use crate::config::Config;
 use crate::fs::RootFs;
@@ -163,7 +164,7 @@ fn check_pmsg(fs: &dyn RootFs, cfg: &Config) -> Check {
             "needs the pstore pmsg backend (CONFIG_PSTORE_PMSG and a ramoops region)",
         );
     }
-    match fs.open_append(&path) {
+    match fs.open_write_existing(&path) {
         Ok(_) => Check::pass("pmsg", format!("{path} writable")),
         Err(e) => Check::fail(
             "pmsg",
@@ -189,7 +190,7 @@ fn state_dir_check(dir: &Path) -> Check {
             "use --state-dir with a writable directory",
         );
     }
-    match access(probe, AccessFlags::W_OK) {
+    match faccessat(AT_FDCWD, probe, AccessFlags::W_OK, AtFlags::AT_EACCESS) {
         Ok(()) if probe == dir => Check::pass("state_dir", format!("{shown} writable")),
         Ok(()) => Check::pass("state_dir", format!("{shown} will be created")),
         Err(e) => Check::fail(
@@ -327,6 +328,47 @@ mod tests {
         assert!(!nvml.ok);
         assert!(!nvml.detail.is_empty());
         assert!(!by_name(&checks, "pmsg").ok);
+    }
+
+    fn file_set(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                out.push(path.clone());
+                if path.is_dir() {
+                    walk(&path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn doctor_never_creates_files_in_the_root() {
+        let dir = TempDir::new().unwrap();
+        copy_tree(&basic_root(), dir.path());
+        fs::create_dir_all(dir.path().join("dev")).unwrap();
+        fs::write(dir.path().join("dev/kmsg"), "6,1,100,-;hello\n").unwrap();
+        fs::write(dir.path().join("dev/pmsg0.rdev"), "249:0\n").unwrap();
+        let before = file_set(dir.path());
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let checks = doctor_offline(&fx, &Config::default());
+        assert!(by_name(&checks, "pmsg").ok);
+        assert_eq!(file_set(dir.path()), before);
+        assert!(!dir.path().join("dev/pmsg0").exists());
+    }
+
+    #[test]
+    fn pmsg_check_fails_when_the_device_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let before = file_set(dir.path());
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let check = check_pmsg(&fx, &Config::default());
+        assert!(!check.ok);
+        assert_eq!(file_set(dir.path()), before);
     }
 
     #[test]

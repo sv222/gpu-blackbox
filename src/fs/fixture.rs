@@ -231,6 +231,15 @@ impl RootFs for FixtureFs {
             .create(true)
             .open(self.encoded(path))
     }
+
+    fn open_write_existing(&self, path: &str) -> io::Result<File> {
+        self.record(format!("write:{path}"));
+        let plain = self.encoded(path);
+        if !plain.exists() && self.suffixed(path, ".rdev").is_file() {
+            return OpenOptions::new().write(true).open("/dev/null");
+        }
+        OpenOptions::new().write(true).open(plain)
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +358,27 @@ mod tests {
         fx.open_rw("/a").unwrap();
         fx.open_append("/b").unwrap();
         assert_eq!(fx.accesses_since(mark), vec!["rw:/a", "append:/b"]);
+    }
+
+    #[test]
+    fn write_existing_never_creates() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        put(dir.path(), "dev/pmsg0.rdev", "249:0\n");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fx.access_mark();
+        fx.open_write_existing("/a").unwrap();
+        fx.open_write_existing("/dev/pmsg0").unwrap();
+        assert_eq!(
+            fx.open_write_existing("/b").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!dir.path().join("b").exists());
+        assert!(!dir.path().join("dev/pmsg0").exists());
+        assert_eq!(
+            fx.accesses_since(mark),
+            vec!["write:/a", "write:/dev/pmsg0", "write:/b"]
+        );
     }
 
     #[test]
