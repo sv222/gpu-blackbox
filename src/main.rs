@@ -11,6 +11,7 @@ use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_with_state_dir, render_tabl
 use gpu_blackbox::event::Part;
 use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
+use gpu_blackbox::replay::run_scenario;
 use gpu_blackbox::scan::devices::{Majors, parse_proc_devices};
 use gpu_blackbox::scan::nvidia::read_nvidia;
 use gpu_blackbox::scan::proc::{ScanCtx, scan_processes};
@@ -47,6 +48,11 @@ enum Command {
         source: Source,
     },
     Schema,
+    Replay {
+        scenario_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 impl Source {
@@ -120,11 +126,17 @@ fn run_snapshot(source: &Source) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_replay(scenario_dir: &std::path::Path, out: &std::path::Path) -> Result<ExitCode, String> {
+    run_scenario(scenario_dir, out).map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Doctor { source, state_dir }) => run_doctor(&source, &state_dir),
         Some(Command::Snapshot { source }) => run_snapshot(&source),
+        Some(Command::Replay { scenario_dir, out }) => run_replay(&scenario_dir, &out),
         Some(Command::Schema) => {
             print!("{}", schema_json());
             Ok(ExitCode::SUCCESS)

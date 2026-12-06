@@ -1,0 +1,2 @@
+# source: https://github.com/vllm-project/vllm/issues/40652
+4,4011,29730000,-;NVRM: Xid (PCI:0000:4c:00): 154, GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)

@@ -1,0 +1,11 @@
+# source: https://github.com/vllm-project/vllm/issues/40652
+4,4001,20200000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a
+4,4002,20370000,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b
+4,4003,20540000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c
+4,4004,20710000,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d
+4,4005,20880000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e
+4,4006,21050000,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000f
+4,4007,21220000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x00000010
+4,4008,21390000,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x00000011
+4,4009,21560000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x00000012
+4,4010,21730000,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x00000013

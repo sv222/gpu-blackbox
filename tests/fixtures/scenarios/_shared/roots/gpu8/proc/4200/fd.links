@@ -1,0 +1,5 @@
+3 195:4 /dev/nvidia4
+4 195:5 /dev/nvidia5
+5 195:6 /dev/nvidia6
+6 195:7 /dev/nvidia7
+7 195:255 /dev/nvidiactl

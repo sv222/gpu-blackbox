@@ -98,3 +98,22 @@ fn schema_cli_matches_file() {
     .unwrap();
     assert_eq!(String::from_utf8(out.stdout).unwrap(), committed);
 }
+
+#[test]
+fn replay_writes_state_and_access_log() {
+    let scenario =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenarios/xid79-single");
+    let out = TempDir::new().unwrap();
+    let result = run(&["replay", path_arg(&scenario), "--out", path_arg(out.path())]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(out.path().join("access.log").is_file());
+    assert!(out.path().join("state/incidents").is_dir());
+
+    let missing = run(&[
+        "replay",
+        path_arg(&scenario.join("nope")),
+        "--out",
+        path_arg(out.path()),
+    ]);
+    assert_eq!(missing.status.code(), Some(2));
+}

@@ -1,0 +1,7 @@
+3 195:0 /dev/nvidia0
+4 195:1 /dev/nvidia1
+5 195:2 /dev/nvidia2
+6 195:3 /dev/nvidia3
+7 195:255 /dev/nvidiactl
+8 235:0 /dev/nvidia-uvm
+9 0:0 socket:[40001]

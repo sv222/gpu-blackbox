@@ -10,6 +10,7 @@ pub mod fs;
 pub mod kmsg;
 pub mod nvml;
 pub mod quarantine;
+pub mod replay;
 pub mod scan;
 pub mod schema;
 
