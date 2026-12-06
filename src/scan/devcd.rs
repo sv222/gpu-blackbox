@@ -27,7 +27,7 @@ pub fn list_devcd(fs: &dyn RootFs) -> Vec<String> {
     names
 }
 
-fn failing_bdf(fs: &dyn RootFs, name: &str) -> Option<Bdf> {
+pub fn failing_bdf(fs: &dyn RootFs, name: &str) -> Option<Bdf> {
     let target = fs
         .read_link(&format!("{DEVCD_DIR}/{name}/failing_device"))
         .ok()?;
