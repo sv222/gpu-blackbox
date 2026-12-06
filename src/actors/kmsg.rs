@@ -111,6 +111,9 @@ impl<'a> Follower<'a> {
     }
 
     fn save(&mut self) -> bool {
+        if self.ctx.heartbeat.is_closed() {
+            return false;
+        }
         let Some(seq) = self.unsaved else {
             return true;
         };
@@ -427,6 +430,52 @@ mod tests {
         follow(&ctx, &mut src);
         assert_eq!(cursor_seq(state.path()), Some(5));
         assert_eq!(events(&rx).len(), 6);
+    }
+
+    #[test]
+    fn closed_heartbeat_blocks_cursor_writes() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let before = KmsgCursor {
+            boot_id: "other-boot".into(),
+            last_seq: 7,
+        };
+        before.save(state.path()).unwrap();
+        let (ctx, rx) = test_ctx(
+            fixture(dir.path()),
+            test_clock(),
+            Config::default(),
+            Some(state.path().to_path_buf()),
+        );
+        let hb = ctx.heartbeat.clone();
+        follow(
+            &ctx,
+            &mut Script::new(vec![
+                rec(1, "plain"),
+                Step::Check(Box::new(move || hb.close())),
+                xid79(2),
+                rec(3, "plain"),
+            ]),
+        );
+        assert_eq!(KmsgCursor::load(state.path()), Some(before));
+        assert_eq!(summary(&events(&rx)), vec!["kmsg 1 true"]);
+    }
+
+    #[test]
+    fn closed_heartbeat_blocks_save_after_send() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (ctx, _rx) = test_ctx(
+            fixture(dir.path()),
+            test_clock(),
+            Config::default(),
+            Some(state.path().to_path_buf()),
+        );
+        let mut f = Follower::new(&ctx);
+        f.unsaved = Some(5);
+        ctx.heartbeat.close();
+        f.save();
+        assert_eq!(KmsgCursor::load(state.path()), None);
     }
 
     #[test]

@@ -68,11 +68,18 @@ impl Supervisor {
         let now_ms = now.mono_us / 1000;
         let mut actions = Vec::new();
         for w in std::mem::take(&mut self.actors) {
+            let last = w.heartbeat.last();
             if w.heartbeat.is_closed() {
                 continue;
             }
-            if now_ms.saturating_sub(w.heartbeat.last()) <= self.threshold_ms {
+            if now_ms.saturating_sub(last) <= self.threshold_ms {
                 self.actors.push(w);
+                continue;
+            }
+            if !w.heartbeat.close_if_unchanged(last) {
+                if !w.heartbeat.is_closed() {
+                    self.actors.push(w);
+                }
                 continue;
             }
             actions.push(self.stalled(w, now));
@@ -85,7 +92,6 @@ impl Supervisor {
         if let Some(t) = &target {
             self.quarantine.add(t.clone(), stall_entry(now));
         }
-        w.heartbeat.close();
         let replaced = self.leaked < self.max_leaked;
         let record = StallRecord {
             actor: w.kind.name().to_string(),

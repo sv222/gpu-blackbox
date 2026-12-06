@@ -39,6 +39,14 @@ impl Heartbeat {
     pub fn is_closed(&self) -> bool {
         self.last() == CLOSED
     }
+
+    pub fn close_if_unchanged(&self, expected: u64) -> bool {
+        expected != CLOSED
+            && self
+                .0
+                .compare_exchange(expected, CLOSED, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -253,6 +261,18 @@ mod tests {
         send_sync::<Arc<dyn Clock>>();
         send_sync::<ActorCtx>();
         send_sync::<SharedTables>();
+    }
+
+    #[test]
+    fn close_if_unchanged_fails_after_a_new_beat() {
+        let hb = Heartbeat::default();
+        hb.beat(100);
+        hb.beat(150);
+        assert!(!hb.close_if_unchanged(100));
+        assert!(!hb.is_closed());
+        assert!(hb.close_if_unchanged(150));
+        assert!(hb.is_closed());
+        assert!(!hb.close_if_unchanged(150));
     }
 
     #[test]

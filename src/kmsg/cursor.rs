@@ -2,9 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const CURSOR_FILE: &str = "kmsg-cursor.json";
-const CURSOR_TMP: &str = "kmsg-cursor.json.tmp";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_name() -> String {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{CURSOR_FILE}.{}.{n}.tmp", std::process::id())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KmsgCursor {
@@ -19,7 +26,7 @@ impl KmsgCursor {
     }
 
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
-        let tmp = state_dir.join(CURSOR_TMP);
+        let tmp = state_dir.join(tmp_name());
         let body = serde_json::to_vec(self).map_err(io::Error::other)?;
         let mut file = File::create(&tmp)?;
         file.write_all(&body)?;
@@ -52,7 +59,43 @@ mod tests {
         assert_eq!(KmsgCursor::load(dir.path()), Some(cursor));
         let raw = fs::read_to_string(dir.path().join(CURSOR_FILE)).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&raw).is_ok());
-        assert!(!dir.path().join(CURSOR_TMP).exists());
+        assert_eq!(dir_names(dir.path()), vec![CURSOR_FILE.to_string()]);
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200u64 {
+                        KmsgCursor {
+                            boot_id: format!("writer-{w}"),
+                            last_seq: i,
+                        }
+                        .save(&path)
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let saved = KmsgCursor::load(&path).unwrap();
+        assert_eq!(saved.last_seq, 199);
+        assert_eq!(dir_names(&path), vec![CURSOR_FILE.to_string()]);
     }
 
     #[test]

@@ -92,6 +92,9 @@ impl NvidiaProcActor {
         else {
             return Vec::new();
         };
+        if ctx.should_exit() {
+            return Vec::new();
+        }
         *write_lock(&ctx.shared.nvidia_minors) = table.minors();
         self.prev = Some(table.clone());
         vec![Event::Nvidia(table)]
@@ -252,6 +255,41 @@ mod tests {
         assert_eq!(detail(&second), "2");
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn heartbeat_closed_during_read_sends_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (ctx, rx) = test_ctx(fixture(dir.path()), test_clock(), Config::default(), None);
+        run_periodic(&ctx, |c| {
+            c.heartbeat.close();
+            vec![Event::KmsgIssue {
+                code: "late".into(),
+                detail: String::new(),
+            }]
+        });
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn leaked_nvidia_proc_writes_no_minors_and_sends_nothing() {
+        let dir = TempDir::new().unwrap();
+        put(
+            dir.path(),
+            "proc/driver/nvidia/gpus/0000%3A3b%3A00.0/information",
+            INFO,
+        );
+        let hb = crate::actors::Heartbeat::default();
+        let closer = hb.clone();
+        let probe = Arc::new(
+            ProbeFs::new(dir.path(), &InFlight::new()).after_read(move |_| closer.close()),
+        );
+        let (mut ctx, rx) = test_ctx(probe, test_clock(), Config::default(), None);
+        ctx.heartbeat = hb.clone();
+        run_nvidia_proc(&ctx);
+        assert!(hb.is_closed());
+        assert!(rx.try_recv().is_err());
+        assert!(ctx.shared.nvidia_minors.read().unwrap().is_empty());
     }
 
     #[test]
