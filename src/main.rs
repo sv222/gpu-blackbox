@@ -1,12 +1,18 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 use gpu_blackbox::clock::{Clock, RealClock};
 use gpu_blackbox::config::Config;
 use gpu_blackbox::core::ring::{Phase, RingEntry};
+use gpu_blackbox::daemon::{RunOpts, run};
 use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_with_state_dir, render_table};
 use gpu_blackbox::event::Part;
 use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
@@ -17,6 +23,10 @@ use gpu_blackbox::scan::nvidia::read_nvidia;
 use gpu_blackbox::scan::proc::{ScanCtx, scan_processes};
 use gpu_blackbox::scan::ras::read_ras;
 use gpu_blackbox::schema::schema_json;
+
+const SIGNAL_POLL_MS: u64 = 25;
+
+static TERMINATED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(name = "gpu-blackbox", version)]
@@ -29,7 +39,7 @@ struct Cli {
 struct Source {
     #[arg(long, default_value = "/")]
     root: PathBuf,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     fixture_fs: bool,
     #[arg(long)]
     config: Option<PathBuf>,
@@ -37,6 +47,12 @@ struct Source {
 
 #[derive(Subcommand)]
 enum Command {
+    Run {
+        #[command(flatten)]
+        source: Source,
+        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+    },
     Doctor {
         #[command(flatten)]
         source: Source,
@@ -131,9 +147,64 @@ fn run_replay(scenario_dir: &std::path::Path, out: &std::path::Path) -> Result<E
     Ok(ExitCode::SUCCESS)
 }
 
+extern "C" fn on_terminate(_signal: libc::c_int) {
+    TERMINATED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() -> Result<(), String> {
+    let terminate = SigAction::new(
+        SigHandler::Handler(on_terminate),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+    for (signal, action) in [
+        (Signal::SIGTERM, &terminate),
+        (Signal::SIGINT, &terminate),
+        (Signal::SIGHUP, &ignore),
+    ] {
+        unsafe { sigaction(signal, action) }
+            .map_err(|e| format!("cannot install the {signal} handler: {e}"))?;
+    }
+    Ok(())
+}
+
+fn forward_termination(stop: Arc<AtomicBool>) -> Result<(), String> {
+    thread::Builder::new()
+        .name("gbb-signals".to_string())
+        .spawn(move || {
+            while !TERMINATED.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(SIGNAL_POLL_MS));
+            }
+            stop.store(true, Ordering::SeqCst);
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot start the signal thread: {e}"))
+}
+
+fn run_daemon(source: &Source, state_dir: &Path) -> Result<ExitCode, String> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
+    install_signal_handlers()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    forward_termination(stop.clone())?;
+    let opts = RunOpts {
+        root: source.root.clone(),
+        state_dir: state_dir.to_path_buf(),
+        config: source.config.clone(),
+        fixture: source.fixture_fs,
+    };
+    run(opts, stop).map_err(|e| e.to_string())?;
+    std::process::exit(0)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Some(Command::Run { source, state_dir }) => run_daemon(&source, &state_dir),
         Some(Command::Doctor { source, state_dir }) => run_doctor(&source, &state_dir),
         Some(Command::Snapshot { source }) => run_snapshot(&source),
         Some(Command::Replay { scenario_dir, out }) => run_replay(&scenario_dir, &out),

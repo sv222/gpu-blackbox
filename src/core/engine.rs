@@ -11,7 +11,7 @@ use crate::core::attrib::attribute;
 use crate::core::coalesce::{Action, CoalesceCfg, Coalescer, Incoming, TriggerKey};
 use crate::core::redact::Redactor;
 use crate::core::ring::{Phase, Ring, RingEntry};
-use crate::event::{Envelope, Event, NvmlEvent, Part, StallRecord};
+use crate::event::{Envelope, Event, NvmlEvent, PARSE_ERROR_CODE, Part, StallRecord};
 use crate::kmsg::KmsgRecord;
 use crate::quarantine::{QEntry, Quarantine, Target};
 use crate::scan::devcd::DevcdDump;
@@ -285,7 +285,12 @@ impl Engine {
                 let actions = self.coalescer.on_drain_complete();
                 self.apply(at, actions, None);
             }
-            Event::KmsgIssue { code, detail } => self.warn(&code, detail, at),
+            Event::KmsgIssue { code, detail } => {
+                if code == PARSE_ERROR_CODE {
+                    self.push_tail(&detail);
+                }
+                self.warn(&code, detail, at);
+            }
             Event::Proc(snapshot) => {
                 self.learn_procs(&snapshot);
                 self.procs = Some((at, snapshot));
@@ -2128,6 +2133,43 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("noise 3"));
         assert!(lines[2].contains("Xid"));
+    }
+
+    #[test]
+    fn unparsed_kmsg_text_is_kept_in_the_tail_after_higher_seq_records() {
+        let mut h = H::new();
+        h.kmsg("noise before", &[]);
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: "garbage without header\n".into(),
+        });
+        h.kmsg("noise after", &[]);
+        h.xid(NV_XID, 79);
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 4, "{tail}");
+        assert_eq!(lines[1], "garbage without header");
+        assert!(lines[2].contains("noise after"));
+        assert!(
+            inc.collection
+                .warnings
+                .iter()
+                .any(|w| w.code == "parse_error")
+        );
+    }
+
+    #[test]
+    fn other_kmsg_issues_do_not_enter_the_tail() {
+        let mut h = H::new();
+        h.send(Event::KmsgIssue {
+            code: "kmsg_gap".into(),
+            detail: "expected 2 got 4".into(),
+        });
+        h.xid(NV_XID, 79);
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        assert_eq!(tail.lines().count(), 1, "{tail}");
     }
 
     #[test]

@@ -9,6 +9,8 @@ use crate::scan::proc::ProcSnapshot;
 use crate::scan::ras::RasReading;
 use crate::schema::v1::SourceState;
 
+pub const PARSE_ERROR_CODE: &str = "parse_error";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NvmlEvent {
     pub bdf: Option<Bdf>,

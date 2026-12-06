@@ -10,13 +10,17 @@ use std::time::{Duration, Instant};
 
 use gpu_blackbox::actors::supervisor::{Supervisor, run_supervised};
 use gpu_blackbox::actors::{ActorCtx, ActorKind, Heartbeat, SharedTables};
+use gpu_blackbox::bundle::BundleWriter;
 use gpu_blackbox::clock::{Clock, FakeClock, Stamp};
 use gpu_blackbox::config::Config;
+use gpu_blackbox::core::engine::Engine;
+use gpu_blackbox::core::redact::Redactor;
 use gpu_blackbox::event::{Envelope, Event};
 use gpu_blackbox::fs::{FixtureFs, RootFs};
 use gpu_blackbox::kmsg::cursor::KmsgCursor;
 use gpu_blackbox::quarantine::{InFlight, Quarantine, Target};
 use gpu_blackbox::scan::devices::Majors;
+use gpu_blackbox::schema::v1::NodeInfo;
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
 use tempfile::TempDir;
@@ -50,6 +54,7 @@ fn make_fifo(path: &Path) {
 
 fn wait_event(
     rx: &mpsc::Receiver<Envelope>,
+    engine: &mut Engine,
     within: Duration,
     seen: &mut Vec<Event>,
     pred: impl Fn(&Event) -> bool,
@@ -59,6 +64,7 @@ fn wait_event(
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(env) => {
+                engine.handle(env.clone());
                 seen.push(env.event.clone());
                 if pred(&env.event) {
                     return env.event;
@@ -102,6 +108,18 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Envelope>();
+    let mut engine = Engine::new(
+        (*cfg).clone(),
+        NodeInfo {
+            hostname: "stall-test".into(),
+            boot_id: BOOT_ID.into(),
+            kernel: "6.8.0".into(),
+        },
+        serde_json::json!({"kernel": "6.8.0"}),
+        BundleWriter::new(state.path().join("bundles"), &cfg).unwrap(),
+        quarantine.clone(),
+        Redactor::new(&cfg).unwrap(),
+    );
 
     let ticker = {
         let clock = clock.clone();
@@ -152,6 +170,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
     let mut seen = Vec::new();
     let stall = wait_event(
         &rx,
+        &mut engine,
         Duration::from_secs(5),
         &mut seen,
         |e| matches!(e, Event::Stall(r) if r.actor == "proc-scan"),
@@ -167,6 +186,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
 
     let proc = wait_event(
         &rx,
+        &mut engine,
         Duration::from_secs(5),
         &mut seen,
         |e| matches!(e, Event::Proc(s) if s.processes.iter().any(|p| p.pid == 400)),
@@ -189,11 +209,37 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
         .unwrap();
     let xid = wait_event(
         &rx,
+        &mut engine,
         Duration::from_secs(2),
         &mut seen,
         |e| matches!(e, Event::Kmsg(r) if r.seq == 2001),
     );
     assert!(matches!(xid, Event::Kmsg(r) if !r.backfilled));
+    let incidents = state.path().join("bundles/incidents");
+    let ids: Vec<String> = fs::read_dir(&incidents)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["6f1c2a9e-2001".to_string()]);
+    let incident: serde_json::Value =
+        serde_json::from_slice(&fs::read(incidents.join(&ids[0]).join("incident.json")).unwrap())
+            .unwrap();
+    let warnings = incident["collection"]["warnings"].as_array().unwrap();
+    let stalled = warnings
+        .iter()
+        .find(|w| w["code"] == "snapshot_worker_stalled")
+        .unwrap_or_else(|| panic!("no stall warning in {warnings:?}"));
+    let detail = stalled["detail"].as_str().unwrap();
+    assert!(detail.contains("actor=proc-scan"), "{detail}");
+    assert!(detail.contains("target=gpu:0000:03:00.0"), "{detail}");
+    assert!(
+        incident["quarantine"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["target"] == "gpu:0000:03:00.0")
+    );
+    assert_eq!(incident["status"], "open");
     let cursor_deadline = Instant::now() + Duration::from_secs(2);
     while KmsgCursor::load(state.path()).map(|c| c.last_seq) != Some(2001) {
         assert!(Instant::now() < cursor_deadline, "cursor not saved");
