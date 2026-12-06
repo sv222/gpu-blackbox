@@ -419,7 +419,12 @@ impl BundleWriter {
                         fs::create_dir(&sub_dir)?;
                         fsync_dir(&dir)?;
                     }
-                    write_atomic(&sub_dir, file, data)?;
+                    let unchanged = sub == ATTACHMENTS_DIR
+                        && fs::metadata(sub_dir.join(file))
+                            .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64);
+                    if !unchanged {
+                        write_atomic(&sub_dir, file, data)?;
+                    }
                 }
                 None => write_atomic(&dir, name, data)?,
             }
@@ -1285,6 +1290,27 @@ mod tests {
             .unwrap()
             .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
         assert!(tmp_free);
+    }
+
+    #[test]
+    fn unchanged_attachment_is_not_rewritten() {
+        use std::os::unix::fs::MetadataExt;
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+        parts.attachments = vec![dump("devcd1", 100)];
+        w.write(&parts.update()).unwrap();
+        let path = bundle_dir(state.path(), "aa-1")
+            .join("attachments")
+            .join("devcd-devcd1.bin");
+        let first = fs::metadata(&path).unwrap().ino();
+        w.write(&parts.update()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+        parts.attachments = vec![dump("devcd1", 120)];
+        w.write(&parts.update()).unwrap();
+        let grown = fs::metadata(&path).unwrap();
+        assert_ne!(grown.ino(), first);
+        assert_eq!(grown.len(), 120);
     }
 
     #[test]
