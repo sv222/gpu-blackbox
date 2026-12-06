@@ -77,6 +77,9 @@ fn refresh_majors(ctx: &ActorCtx) {
         return;
     }
     if let Ok(text) = ctx.fs.read_to_string("/proc/devices", read_cap(ctx)) {
+        if ctx.should_exit() {
+            return;
+        }
         *write_lock(&ctx.shared.majors) = parse_proc_devices(&text);
     }
 }
@@ -290,6 +293,24 @@ mod tests {
         assert!(hb.is_closed());
         assert!(rx.try_recv().is_err());
         assert!(ctx.shared.nvidia_minors.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn leaked_proc_scan_does_not_write_majors() {
+        let hb = crate::actors::Heartbeat::default();
+        let closer = hb.clone();
+        let probe = Arc::new(ProbeFs::new(&basic_root(), &InFlight::new()).after_read(
+            move |path| {
+                if path == "/proc/devices" {
+                    closer.close();
+                }
+            },
+        ));
+        let (mut ctx, _rx) = test_ctx(probe, test_clock(), Config::default(), None);
+        ctx.heartbeat = hb.clone();
+        refresh_majors(&ctx);
+        assert!(hb.is_closed());
+        assert_eq!(*ctx.shared.majors.read().unwrap(), Majors::default());
     }
 
     #[test]

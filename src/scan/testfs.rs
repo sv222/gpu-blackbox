@@ -115,4 +115,8 @@ impl RootFs for ProbeFs {
     fn open_append(&self, path: &str) -> io::Result<File> {
         self.inner.open_append(path)
     }
+
+    fn open_write_existing(&self, path: &str) -> io::Result<File> {
+        self.inner.open_write_existing(path)
+    }
 }

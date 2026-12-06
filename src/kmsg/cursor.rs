@@ -13,6 +13,31 @@ fn tmp_name() -> String {
     format!("{CURSOR_FILE}.{}.{n}.tmp", std::process::id())
 }
 
+fn is_stale_tmp_name(name: &str) -> bool {
+    name.strip_prefix(CURSOR_FILE)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|middle| {
+            let mut parts = middle.split('.');
+            let numeric = |p: Option<&str>| {
+                p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            };
+            numeric(parts.next()) && numeric(parts.next()) && parts.next().is_none()
+        })
+}
+
+fn remove_stale_tmp_files(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(is_stale_tmp_name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KmsgCursor {
     pub boot_id: String,
@@ -20,6 +45,11 @@ pub struct KmsgCursor {
 }
 
 impl KmsgCursor {
+    pub fn load_at_startup(state_dir: &Path) -> Option<KmsgCursor> {
+        remove_stale_tmp_files(state_dir);
+        Self::load(state_dir)
+    }
+
     pub fn load(state_dir: &Path) -> Option<KmsgCursor> {
         let bytes = fs::read(state_dir.join(CURSOR_FILE)).ok()?;
         serde_json::from_slice(&bytes).ok()
@@ -96,6 +126,37 @@ mod tests {
         let saved = KmsgCursor::load(&path).unwrap();
         assert_eq!(saved.last_seq, 199);
         assert_eq!(dir_names(&path), vec![CURSOR_FILE.to_string()]);
+    }
+
+    #[test]
+    fn startup_load_removes_stale_tmp_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = KmsgCursor {
+            boot_id: "b1".into(),
+            last_seq: 7,
+        };
+        cursor.save(dir.path()).unwrap();
+        fs::write(dir.path().join("kmsg-cursor.json.123.0.tmp"), "{").unwrap();
+        fs::write(dir.path().join("kmsg-cursor.json.99999.17.tmp"), "").unwrap();
+        fs::write(dir.path().join("kmsg-cursor.json.x.tmp"), "keep").unwrap();
+        fs::write(dir.path().join("other.json.1.2.tmp"), "keep").unwrap();
+        assert_eq!(KmsgCursor::load_at_startup(dir.path()), Some(cursor));
+        assert_eq!(
+            dir_names(dir.path()),
+            vec![
+                CURSOR_FILE.to_string(),
+                "kmsg-cursor.json.x.tmp".to_string(),
+                "other.json.1.2.tmp".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_load_without_cursor_still_cleans() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("kmsg-cursor.json.5.1.tmp"), "{").unwrap();
+        assert_eq!(KmsgCursor::load_at_startup(dir.path()), None);
+        assert!(dir_names(dir.path()).is_empty());
     }
 
     #[test]

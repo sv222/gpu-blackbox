@@ -23,3 +23,14 @@ fn real_pipe_has_no_rdev() {
     assert!(fs.read_link(&path).unwrap().starts_with("pipe:"));
     assert_eq!(fs.stat_rdev(&path).unwrap(), None);
 }
+
+#[test]
+fn real_write_existing_does_not_create() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("present"), "x").unwrap();
+    let fs = RealFs::new(dir.path().to_path_buf());
+    fs.open_write_existing("/present").unwrap();
+    let err = fs.open_write_existing("/absent").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(!dir.path().join("absent").exists());
+}

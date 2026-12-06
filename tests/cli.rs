@@ -62,6 +62,15 @@ fn doctor_exit_code() {
 }
 
 #[test]
+fn no_subcommand_prints_help_and_exits_2() {
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Usage"));
+    assert!(text.contains("doctor"));
+}
+
+#[test]
 fn snapshot_cli_json() {
     let out = run(&[
         "snapshot",
