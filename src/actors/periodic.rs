@@ -4,26 +4,38 @@ use std::time::Duration;
 
 use crate::actors::{ActorCtx, SLICE_MS, read_lock, write_lock};
 use crate::event::Event;
-use crate::scan::devcd::{DevcdDump, failing_bdf, list_devcd, read_devcd_guarded};
+use crate::scan::devcd::{
+    DevcdDump, failing_bdf, list_devcd, load_handled_at_startup, read_devcd_guarded, save_handled,
+};
 use crate::scan::devices::parse_proc_devices;
 use crate::scan::nvidia::{NvidiaTable, read_nvidia};
 use crate::scan::proc::{ScanCtx, scan_processes};
 use crate::scan::ras::read_ras;
 
 pub fn run_periodic(ctx: &ActorCtx, mut f: impl FnMut(&ActorCtx) -> Vec<Event>) {
+    run_stateful(ctx, &mut f, |f, c| f(c), |_, _| {});
+}
+
+pub fn run_stateful<S>(
+    ctx: &ActorCtx,
+    state: &mut S,
+    mut tick: impl FnMut(&mut S, &ActorCtx) -> Vec<Event>,
+    mut committed: impl FnMut(&mut S, &ActorCtx),
+) {
     loop {
         if ctx.should_exit() {
             return;
         }
         ctx.beat();
         let started = ctx.now_ms();
-        let events = f(ctx);
+        let events = tick(state, ctx);
         ctx.beat();
         for event in events {
             if !ctx.send(event) {
                 return;
             }
         }
+        committed(state, ctx);
         let deadline = started.saturating_add(ctx.cfg.period_ms);
         loop {
             if ctx.should_exit() {
@@ -119,9 +131,24 @@ impl RasActor {
 #[derive(Default)]
 pub struct DevcdActor {
     sent: BTreeSet<String>,
+    unsaved: bool,
+    save_failed: bool,
 }
 
 impl DevcdActor {
+    pub fn restored(ctx: &ActorCtx) -> Self {
+        let sent = ctx
+            .shared
+            .state_dir
+            .as_deref()
+            .map(|dir| load_handled_at_startup(dir, &ctx.shared.boot_id))
+            .unwrap_or_default();
+        DevcdActor {
+            sent,
+            ..DevcdActor::default()
+        }
+    }
+
     pub fn tick(&mut self, ctx: &ActorCtx) -> Vec<Event> {
         let fs = &*ctx.fs;
         let names = list_devcd(fs);
@@ -141,9 +168,34 @@ impl DevcdActor {
                     error: Some(reason),
                 });
             self.sent.insert(name);
+            self.unsaved = true;
             events.push(Event::Devcd(dump));
         }
         events
+    }
+
+    pub fn commit(&mut self, ctx: &ActorCtx) {
+        if !self.unsaved || ctx.heartbeat.is_closed() {
+            return;
+        }
+        let Some(dir) = ctx.shared.state_dir.as_deref() else {
+            self.unsaved = false;
+            return;
+        };
+        match save_handled(dir, &ctx.shared.boot_id, &self.sent) {
+            Ok(()) => {
+                self.unsaved = false;
+                self.save_failed = false;
+            }
+            Err(e) if !self.save_failed => {
+                self.save_failed = true;
+                ctx.send(Event::KmsgIssue {
+                    code: "devcd_handled_save_failed".to_string(),
+                    detail: e.to_string(),
+                });
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -162,8 +214,8 @@ pub fn run_ras(ctx: &ActorCtx) {
 }
 
 pub fn run_devcd(ctx: &ActorCtx) {
-    let mut actor = DevcdActor::default();
-    run_periodic(ctx, |c| actor.tick(c));
+    let mut actor = DevcdActor::restored(ctx);
+    run_stateful(ctx, &mut actor, DevcdActor::tick, DevcdActor::commit);
 }
 
 #[cfg(test)]
@@ -184,6 +236,7 @@ mod tests {
     use crate::event::Envelope;
     use crate::fs::{FixtureFs, RootFs};
     use crate::quarantine::{InFlight, QEntry, Target};
+    use crate::scan::devcd::load_handled;
     use crate::scan::devices::Majors;
     use crate::scan::testfs::{ProbeFs, put};
     use std::sync::Arc;
@@ -532,5 +585,138 @@ mod tests {
         };
         assert_eq!(dump.data, b"abcd");
         assert!(dump.truncated);
+    }
+
+    fn state_ctx(dir: &TempDir, state: &TempDir) -> ActorCtx {
+        let (ctx, _rx) = test_ctx(
+            fixture(dir.path()),
+            test_clock(),
+            Config::default(),
+            Some(state.path().to_path_buf()),
+        );
+        ctx
+    }
+
+    #[test]
+    fn devcd_handled_before_restart_is_not_a_trigger_again() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let ctx = state_ctx(&dir, &state);
+        let mut before = DevcdActor::restored(&ctx);
+        assert_eq!(dump_names(&before.tick(&ctx)), vec!["devcd1"]);
+        before.commit(&ctx);
+
+        let mut after = DevcdActor::restored(&ctx);
+        assert!(after.tick(&ctx).is_empty());
+        put_dump(dir.path(), "devcd2", "def");
+        assert_eq!(dump_names(&after.tick(&ctx)), vec!["devcd2"]);
+    }
+
+    #[test]
+    fn devcd_not_committed_before_restart_triggers_again() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let ctx = state_ctx(&dir, &state);
+        let mut before = DevcdActor::restored(&ctx);
+        assert_eq!(dump_names(&before.tick(&ctx)), vec!["devcd1"]);
+
+        let mut after = DevcdActor::restored(&ctx);
+        assert_eq!(dump_names(&after.tick(&ctx)), vec!["devcd1"]);
+    }
+
+    #[test]
+    fn devcd_ledger_of_another_boot_is_ignored() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let names: BTreeSet<String> = ["devcd1".to_string()].into();
+        save_handled(state.path(), "some-other-boot", &names).unwrap();
+        let ctx = state_ctx(&dir, &state);
+        let mut actor = DevcdActor::restored(&ctx);
+        assert_eq!(dump_names(&actor.tick(&ctx)), vec!["devcd1"]);
+    }
+
+    #[test]
+    fn devcd_name_that_vanished_can_trigger_again_after_restart() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let ctx = state_ctx(&dir, &state);
+        let mut before = DevcdActor::restored(&ctx);
+        before.tick(&ctx);
+        before.commit(&ctx);
+        std::fs::remove_dir_all(dir.path().join("sys/class/devcoredump/devcd1")).unwrap();
+        assert!(before.tick(&ctx).is_empty());
+
+        let mut after = DevcdActor::restored(&ctx);
+        assert!(after.tick(&ctx).is_empty());
+        put_dump(dir.path(), "devcd1", "new");
+        assert_eq!(dump_names(&after.tick(&ctx)), vec!["devcd1"]);
+    }
+
+    #[test]
+    fn closed_heartbeat_blocks_devcd_ledger_write() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let ctx = state_ctx(&dir, &state);
+        let mut actor = DevcdActor::restored(&ctx);
+        actor.tick(&ctx);
+        ctx.heartbeat.close();
+        actor.commit(&ctx);
+        assert!(load_handled(state.path(), &ctx.shared.boot_id).is_empty());
+    }
+
+    #[test]
+    fn devcd_ledger_save_failure_is_reported_once() {
+        let dir = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let (ctx, rx) = test_ctx(
+            fixture(dir.path()),
+            test_clock(),
+            Config::default(),
+            Some(dir.path().join("missing/state")),
+        );
+        let mut actor = DevcdActor::restored(&ctx);
+        actor.tick(&ctx);
+        actor.commit(&ctx);
+        actor.commit(&ctx);
+        let issues: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(matches!(
+            &issues[0],
+            Event::KmsgIssue { code, .. } if code == "devcd_handled_save_failed"
+        ));
+    }
+
+    #[test]
+    fn run_devcd_saves_the_ledger_after_sending() {
+        let dir = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        put_dump(dir.path(), "devcd1", "abc");
+        let (ctx, rx) = test_ctx(
+            fixture(dir.path()),
+            test_clock(),
+            Config::default(),
+            Some(state.path().to_path_buf()),
+        );
+        let stop = ctx.stop.clone();
+        let boot = ctx.shared.boot_id.clone();
+        let worker = thread::spawn(move || run_devcd(&ctx));
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first.event, Event::Devcd(ref d) if d.name == "devcd1"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while load_handled(state.path(), &boot).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "ledger not saved");
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(
+            load_handled(state.path(), &boot),
+            BTreeSet::from(["devcd1".to_string()])
+        );
     }
 }

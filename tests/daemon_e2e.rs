@@ -1,0 +1,694 @@
+#![cfg(target_os = "linux")]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, kill};
+use nix::sys::stat::Mode;
+use nix::time::{ClockId, clock_gettime};
+use nix::unistd::{Pid, mkfifo};
+use serde_json::Value;
+use tempfile::TempDir;
+
+const BOOT_ID: &str = "6f1c2a9e-0000-4000-8000-000000000001";
+const BOOT8: &str = "6f1c2a9e";
+const PERIOD_MS: u64 = 500;
+const DEVCD_LINK: &str = "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0";
+const XID79: &str =
+    "NVRM: Xid (PCI:0000:03:00): 79, pid=100, name=python3, GPU has fallen off the bus.";
+
+fn basic_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenarios/_shared/roots/basic")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn put(root: &Path, rel: &str, body: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn mock_lib() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join("libmock_nvml.so"))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("run cargo build --workspace first"))
+}
+
+fn mono_us() -> u64 {
+    let ts = clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap();
+    ts.tv_sec() as u64 * 1_000_000 + ts.tv_nsec() as u64 / 1_000
+}
+
+fn wait_until(what: &str, within: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cond(), "timed out after {within:?} waiting for {what}");
+}
+
+struct Node {
+    work: TempDir,
+    kmsg: File,
+    seq: u64,
+}
+
+impl Node {
+    fn new(extra_config: &str) -> Node {
+        let work = TempDir::new().unwrap();
+        let root = work.path().join("root");
+        copy_tree(&basic_root(), &root);
+        put(&root, "proc/sys/kernel/random/boot_id", BOOT_ID);
+        put(&root, "proc/sys/kernel/osrelease", "6.8.0-test");
+        put(&root, "etc/hostname", "gpu-node-e2e");
+        let fifo = root.join("dev/kmsg");
+        fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
+        let kmsg = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        fs::write(
+            work.path().join("config.toml"),
+            format!("period_ms = {PERIOD_MS}\nquiet_seconds = 2\n{extra_config}"),
+        )
+        .unwrap();
+        Node {
+            work,
+            kmsg,
+            seq: 1000,
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.work.path().join("root")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.work.path().join("state")
+    }
+
+    fn access_log(&self) -> PathBuf {
+        self.work.path().join("access.log")
+    }
+
+    fn put_in_root(&self, rel: &str, body: &str) {
+        put(&self.root(), rel, body);
+    }
+
+    fn add_amd_ras(&self) {
+        self.put_in_root(
+            "sys/class/drm/card0/device.link",
+            "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0",
+        );
+        self.put_in_root(
+            "sys/class/drm/card0/device/ras/umc_err_count",
+            "ue: 0\nce: 0\n",
+        );
+    }
+
+    fn block_fdinfo(&self) {
+        let path = self.root().join("proc/100/fdinfo/3");
+        fs::remove_file(&path).unwrap();
+        mkfifo(&path, Mode::from_bits_truncate(0o600)).unwrap();
+    }
+
+    fn block_nvidia_information(&self) {
+        let dir = self.root().join("proc/driver/nvidia/gpus/0000%3A03%3A00.0");
+        fs::create_dir_all(&dir).unwrap();
+        mkfifo(&dir.join("information"), Mode::from_bits_truncate(0o600)).unwrap();
+    }
+
+    fn add_devcoredump(&self) {
+        self.put_in_root("sys/class/devcoredump/devcd1/data", "dump-bytes");
+        self.put_in_root(
+            "sys/class/devcoredump/devcd1/failing_device.link",
+            DEVCD_LINK,
+        );
+    }
+
+    fn spawn(&self, extra_env: &[(&str, &Path)]) -> Daemon {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpu-blackbox"));
+        cmd.arg("run")
+            .arg("--root")
+            .arg(self.root())
+            .arg("--state-dir")
+            .arg(self.state())
+            .arg("--config")
+            .arg(self.work.path().join("config.toml"))
+            .arg("--fixture-fs")
+            .env("GBB_ACCESS_LOG", self.access_log())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let sink = stderr.clone();
+        let pipe = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let mut text = sink.lock().unwrap();
+                text.push_str(&line);
+                text.push('\n');
+            }
+        });
+        Daemon { child, stderr }
+    }
+
+    fn access_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.access_log())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn wait_ready(&self, extra_path: Option<&str>) {
+        wait_until(
+            "first scan in the access log",
+            Duration::from_secs(15),
+            || {
+                let lines = self.access_lines();
+                lines.iter().any(|l| l.ends_with(" /proc/100/fdinfo/3"))
+                    && extra_path.is_none_or(|p| lines.iter().any(|l| l.ends_with(p)))
+            },
+        );
+        thread::sleep(Duration::from_millis(3 * PERIOD_MS));
+    }
+
+    fn wait_scanning_other_processes(&self) {
+        wait_until(
+            "a scan of an unrelated process in the access log",
+            Duration::from_secs(15),
+            || {
+                self.access_lines()
+                    .iter()
+                    .any(|l| l.contains(" /proc/400/"))
+            },
+        );
+        thread::sleep(Duration::from_millis(3 * PERIOD_MS));
+    }
+
+    fn send_raw(&mut self, line: &str) {
+        self.kmsg.write_all(line.as_bytes()).unwrap();
+        self.kmsg.write_all(b"\n").unwrap();
+    }
+
+    fn send(&mut self, level: u8, message: &str) -> u64 {
+        self.seq += 1;
+        let seq = self.seq;
+        let line = format!("{level},{seq},{},-;{message}", mono_us());
+        self.send_raw(&line);
+        seq
+    }
+
+    fn incident_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = fs::read_dir(self.state().join("incidents"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    fn incident_file(&self, id: &str, name: &str) -> PathBuf {
+        self.state().join("incidents").join(id).join(name)
+    }
+
+    fn incident(&self, id: &str) -> Option<Value> {
+        let bytes = fs::read(self.incident_file(id, "incident.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn wait_for_incident(&self) -> String {
+        let mut found = None;
+        wait_until("an incident bundle", Duration::from_secs(20), || {
+            found = self
+                .incident_ids()
+                .into_iter()
+                .find(|id| self.incident(id).is_some());
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    fn wait_for_status(&self, id: &str, status: &str) -> Value {
+        let mut last = None;
+        wait_until(
+            &format!("incident {id} status {status}"),
+            Duration::from_secs(25),
+            || {
+                last = self.incident(id);
+                last.as_ref().is_some_and(|v| v["status"] == status)
+            },
+        );
+        last.unwrap()
+    }
+}
+
+struct Daemon {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Daemon {
+    fn log(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill(Pid::from_raw(self.child.id() as i32), signal).unwrap();
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    fn stop_with(&mut self, signal: Signal) -> ExitStatus {
+        self.signal(signal);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon still running 3 s after {signal}; log:\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn terminate(&mut self) -> ExitStatus {
+        self.stop_with(Signal::SIGTERM)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn names_of(sources: &Value) -> Vec<(String, String)> {
+    sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap().to_string(),
+                s["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn storm_gives_one_bundle() {
+    let mut node = Node::new("");
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    for i in 0..40u32 {
+        let code = if i % 2 == 0 { 45 } else { 74 };
+        node.send(
+            4,
+            &format!(
+                "NVRM: Xid (PCI:0000:{:02x}:00): {code}, pid=100, name=python3, channel 0x0000000a",
+                3 + i % 8
+            ),
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    assert_eq!(node.incident_ids(), vec![id.clone()], "{}", daemon.log());
+    assert_eq!(incident["triggers"].as_array().unwrap().len(), 40);
+    assert!(id.starts_with(BOOT8), "{id}");
+}
+
+#[test]
+fn candidates_correct() {
+    let mut node = Node::new("");
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    let candidates = incident["attribution"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates[0]["pid"], 100, "{}", daemon.log());
+    assert_eq!(candidates[0]["gpu_bdf"], "0000:03:00.0");
+    assert_eq!(incident["triggers"][0]["gpu_bdf"], "0000:03:00.0");
+}
+
+#[test]
+fn unparsed_kmsg_line_is_kept_in_the_tail() {
+    let mut node = Node::new("");
+    let _daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send_raw("this line is not a kmsg record");
+    node.send(4, XID79);
+    node.send_raw("another broken line without header");
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    let tail = fs::read_to_string(node.incident_file(&id, "kmsg-tail.txt")).unwrap();
+    assert!(tail.contains("this line is not a kmsg record"), "{tail}");
+    assert!(tail.contains("Xid (PCI:0000:03:00): 79"), "{tail}");
+    let incident = node.incident(&id).unwrap();
+    let codes: Vec<&str> = incident["collection"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"parse_error"), "{codes:?}");
+}
+
+#[test]
+fn no_read_of_dead_gpu_after_trigger() {
+    let mut node = Node::new("");
+    node.add_amd_ras();
+    let _daemon = node.spawn(&[]);
+    node.wait_ready(Some("/sys/class/drm/card0/device/ras/umc_err_count"));
+    node.send(4, XID79);
+    node.wait_for_incident();
+    thread::sleep(Duration::from_millis(200));
+    let mark = node.access_lines().len();
+    thread::sleep(Duration::from_millis(4 * PERIOD_MS));
+    let lines = node.access_lines();
+    let after = &lines[mark..];
+    assert!(
+        after.iter().any(|l| l.contains(" /proc/400/")),
+        "scanning stopped: {after:?}"
+    );
+    let touched: Vec<&String> = after
+        .iter()
+        .filter(|l| l.contains("/proc/100/fdinfo") || l.contains("/sys/class/drm/card0/device/ras"))
+        .collect();
+    assert!(touched.is_empty(), "{touched:?}");
+}
+
+#[test]
+fn nvml_absent_still_works() {
+    let mut node = Node::new("nvml_lib = \"/nonexistent.so\"\n");
+    let _daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    let sources = names_of(&incident["collection"]["sources"]);
+    assert!(
+        sources.contains(&("nvml".to_string(), "unavailable".to_string())),
+        "{sources:?}"
+    );
+}
+
+#[test]
+fn nvml_mock_trigger() {
+    let node = Node::new(&format!("nvml_lib = \"{}\"\n", mock_lib().display()));
+    let scenario = node.work.path().join("scenario.json");
+    fs::write(
+        &scenario,
+        r#"{"devices":[{"bdf":"0000:3b:00.0","uuid":"GPU-00000000-0000-0000-0000-000000000001"}],
+"events":[{"after_ms":3000,"device":0,"type":"xid","data":79}]}"#,
+    )
+    .unwrap();
+    let daemon = node.spawn(&[("MOCK_NVML_SCENARIO", scenario.as_path())]);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    let trigger = &incident["triggers"][0];
+    assert_eq!(
+        trigger["source"],
+        serde_json::json!(["nvml"]),
+        "{}",
+        daemon.log()
+    );
+    assert_eq!(trigger["gpu_bdf"], "0000:3b:00.0");
+    assert_eq!(trigger["code"], 79);
+}
+
+#[test]
+fn sigterm_closes_open_incident() {
+    let mut node = Node::new("");
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    assert_eq!(node.incident(&id).unwrap()["status"], "open");
+    let started = Instant::now();
+    let status = daemon.terminate();
+    assert_eq!(status.code(), Some(0), "{}", daemon.log());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let incident = node.incident(&id).unwrap();
+    assert_eq!(incident["status"], "closed");
+    assert!(incident["closed_at"].is_object());
+}
+
+#[test]
+fn restart_does_not_duplicate() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    let seq = node.send(4, XID79);
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    assert_eq!(first.terminate().code(), Some(0));
+
+    node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
+    assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+}
+
+#[test]
+fn restart_without_cursor_does_not_duplicate() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    let seq = node.send(4, XID79);
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    assert_eq!(first.terminate().code(), Some(0));
+    fs::remove_file(node.state().join("kmsg-cursor.json")).unwrap();
+
+    node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
+    assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+}
+
+#[test]
+fn restart_marks_open_incident_interrupted() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    assert_eq!(node.incident(&id).unwrap()["status"], "open");
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let _second = node.spawn(&[]);
+    node.wait_for_status(&id, "interrupted");
+}
+
+#[test]
+fn restart_does_not_retrigger_existing_devcoredump() {
+    let node = Node::new("");
+    node.add_devcoredump();
+    let mut first = node.spawn(&[]);
+    let id = node.wait_for_incident();
+    assert!(id.contains("-x"), "{id}");
+    node.wait_for_status(&id, "closed");
+    assert_eq!(first.terminate().code(), Some(0));
+    assert_eq!(node.incident_ids(), vec![id.clone()]);
+
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    assert_eq!(node.incident_ids(), vec![id], "{}", second.log());
+}
+
+#[test]
+fn stalled_reader_is_flagged_in_the_bundle_and_shutdown_stays_fast() {
+    let mut node = Node::new("stall_min_ms = 1500\n");
+    node.block_fdinfo();
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    thread::sleep(Duration::from_secs(3));
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let incident = node.incident(&id).unwrap();
+    let warnings = incident["collection"]["warnings"].as_array().unwrap();
+    let stalled = warnings
+        .iter()
+        .find(|w| w["code"] == "snapshot_worker_stalled")
+        .unwrap_or_else(|| panic!("no stall warning: {warnings:?}\n{}", daemon.log()));
+    let detail = stalled["detail"].as_str().unwrap();
+    assert!(detail.contains("actor=proc-scan"), "{detail}");
+    assert!(detail.contains("target=gpu:0000:03:00.0"), "{detail}");
+    assert!(detail.contains("replaced=true"), "{detail}");
+    let started = Instant::now();
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+}
+
+#[test]
+fn trigger_sent_right_before_sigterm_is_never_lost() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    assert_eq!(first.terminate().code(), Some(0), "{}", first.log());
+
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
+    assert_eq!(incident["triggers"].as_array().unwrap().len(), 1);
+    assert_eq!(incident["triggers"][0]["code"], 79);
+    assert_eq!(incident["triggers"][0]["gpu_bdf"], "0000:03:00.0");
+}
+
+#[test]
+fn hung_startup_nvidia_read_is_quarantined_and_flagged_in_the_bundle() {
+    let mut node = Node::new("");
+    node.put_in_root(
+        "proc/driver/nvidia/version",
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.15  Tue Mar  5 2024\n",
+    );
+    node.block_nvidia_information();
+    let mut daemon = node.spawn(&[]);
+    node.wait_scanning_other_processes();
+    assert!(
+        !node
+            .access_lines()
+            .iter()
+            .any(|l| l.ends_with(" /proc/100/fdinfo/3")),
+        "a process holding the quarantined GPU was scanned"
+    );
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let incident = node.incident(&id).unwrap();
+    let warnings = incident["collection"]["warnings"].as_array().unwrap();
+    let stalled = warnings
+        .iter()
+        .find(|w| w["code"] == "snapshot_worker_stalled")
+        .unwrap_or_else(|| panic!("no stall warning: {warnings:?}\n{}", daemon.log()));
+    let detail = stalled["detail"].as_str().unwrap();
+    assert!(detail.contains("actor=startup-nvidia"), "{detail}");
+    assert!(detail.contains("target=gpu:0000:03:00.0"), "{detail}");
+    let reads = node
+        .access_lines()
+        .iter()
+        .filter(|l| l.ends_with("/information"))
+        .count();
+    assert_eq!(reads, 1, "{:?}", node.access_lines());
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+}
+
+#[test]
+fn sigterm_does_not_wait_for_a_stuck_reader() {
+    let node = Node::new("stall_min_ms = 60000\n");
+    node.block_fdinfo();
+    let mut daemon = node.spawn(&[]);
+    wait_until("the stuck read to start", Duration::from_secs(15), || {
+        node.access_lines()
+            .iter()
+            .any(|l| l.ends_with(" /proc/100/fdinfo/3"))
+    });
+    let started = Instant::now();
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn sigint_stops_like_sigterm_and_sighup_is_ignored() {
+    let mut node = Node::new("");
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    daemon.signal(Signal::SIGHUP);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    assert!(daemon.running(), "{}", daemon.log());
+    assert_eq!(node.incident(&id).unwrap()["status"], "open");
+    assert_eq!(daemon.stop_with(Signal::SIGINT).code(), Some(0));
+    assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+}
+
+#[test]
+fn pmsg_lines_follow_the_engine_state() {
+    let mut node = Node::new("");
+    node.put_in_root("dev/pmsg0", "");
+    let _daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let pmsg = node.root().join("dev/pmsg0");
+    let last_line = || -> Option<Value> {
+        let text = fs::read_to_string(&pmsg).ok()?;
+        serde_json::from_str(text.lines().last()?).ok()
+    };
+    wait_until(
+        "a pmsg line naming the incident",
+        Duration::from_secs(10),
+        || last_line().is_some_and(|line| line["i"] == id.as_str()),
+    );
+    let line = last_line().unwrap();
+    assert_eq!(line["v"], 1);
+    assert_eq!(line["b"], BOOT8);
+    assert!(line["q"].as_u64().unwrap() >= 3);
+    assert!(
+        line["g"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["03:00", 2]))
+    );
+    let text = fs::read_to_string(&pmsg).unwrap();
+    assert!(text.lines().all(|l| l.len() < 512), "{text}");
+    assert!(text.lines().count() >= 3, "{text}");
+}

@@ -1,8 +1,10 @@
+use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::actors::{ActorCtx, ActorKind, Heartbeat, spawn_actor};
 use crate::classify::policy::QuarantineScope;
@@ -14,6 +16,8 @@ use crate::quarantine::{InFlight, QEntry, Quarantine, Target};
 const CHECK_EVERY_MS: u64 = 1000;
 const STOP_POLL_MS: u64 = 100;
 const NVML_OPEN_GRACE_MS: u64 = 120_000;
+const JOIN_POLL_MS: u64 = 10;
+pub const STOP_JOIN_MS: u64 = 1500;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SupervisorAction {
@@ -97,23 +101,33 @@ impl Supervisor {
     }
 
     fn stalled(&mut self, w: Watched, now: Stamp) -> SupervisorAction {
-        let target = w.inflight.get();
-        if let Some(t) = &target {
-            self.quarantine.add(t.clone(), stall_entry(now));
-        }
         let replaced = self.leaked < self.max_leaked;
-        let record = StallRecord {
-            actor: w.kind.name().to_string(),
-            target: target.as_ref().map(Target::to_string),
-            since: now,
-            replaced,
-        };
+        let record = record_stall(&self.quarantine, w.kind.name(), &w.inflight, now, replaced);
         if replaced {
             self.leaked += 1;
             SupervisorAction::Stalled(record, w.kind)
         } else {
             SupervisorAction::GiveUp(record, w.kind)
         }
+    }
+}
+
+pub fn record_stall(
+    quarantine: &Quarantine,
+    actor: &str,
+    inflight: &InFlight,
+    since: Stamp,
+    replaced: bool,
+) -> StallRecord {
+    let target = inflight.get();
+    if let Some(t) = &target {
+        quarantine.add(t.clone(), stall_entry(since));
+    }
+    StallRecord {
+        actor: actor.to_string(),
+        target: target.as_ref().map(Target::to_string),
+        since,
+        replaced,
     }
 }
 
@@ -130,11 +144,40 @@ fn start(
     sup: &mut Supervisor,
     ctx_factory: &impl Fn(ActorKind, Heartbeat, InFlight) -> ActorCtx,
     kind: ActorKind,
-) {
+) -> JoinHandle<()> {
     let heartbeat = Heartbeat::default();
     let inflight = InFlight::new();
     sup.register(kind, heartbeat.clone(), inflight.clone());
-    spawn_actor(kind, ctx_factory(kind, heartbeat, inflight));
+    spawn_actor(kind, ctx_factory(kind, heartbeat, inflight))
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-text panic payload".to_string()
+    }
+}
+
+pub fn join_bounded(handles: Vec<JoinHandle<()>>, within: Duration) -> usize {
+    let deadline = Instant::now() + within;
+    let mut pending = handles;
+    loop {
+        let (done, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|h| h.is_finished());
+        for handle in done {
+            let name = handle.thread().name().unwrap_or("unnamed").to_string();
+            if let Err(payload) = handle.join() {
+                tracing::error!(thread = %name, panic = %panic_text(&*payload), "thread panicked");
+            }
+        }
+        pending = rest;
+        if pending.is_empty() || Instant::now() >= deadline {
+            return pending.len();
+        }
+        thread::sleep(Duration::from_millis(JOIN_POLL_MS));
+    }
 }
 
 fn sleep_unless_stopped(stop: &AtomicBool, ms: u64) -> bool {
@@ -157,15 +200,18 @@ pub fn run_supervised(
     tx: Sender<Envelope>,
     stop: Arc<AtomicBool>,
 ) {
+    let mut live: BTreeMap<ActorKind, JoinHandle<()>> = BTreeMap::new();
     for &kind in kinds {
-        start(&mut sup, &ctx_factory, kind);
+        let handle = start(&mut sup, &ctx_factory, kind);
+        live.insert(kind, handle);
     }
     while sleep_unless_stopped(&stop, CHECK_EVERY_MS) {
         for action in sup.check() {
-            let (record, respawn) = match action {
-                SupervisorAction::Stalled(record, kind) => (record, Some(kind)),
-                SupervisorAction::GiveUp(record, _) => (record, None),
+            let (record, kind, respawn) = match action {
+                SupervisorAction::Stalled(record, kind) => (record, kind, true),
+                SupervisorAction::GiveUp(record, kind) => (record, kind, false),
             };
+            live.remove(&kind);
             let sent = tx.send(Envelope {
                 at: record.since,
                 event: Event::Stall(record),
@@ -173,11 +219,16 @@ pub fn run_supervised(
             if sent.is_err() {
                 return;
             }
-            if let Some(kind) = respawn {
-                start(&mut sup, &ctx_factory, kind);
+            if respawn {
+                let handle = start(&mut sup, &ctx_factory, kind);
+                live.insert(kind, handle);
             }
         }
     }
+    join_bounded(
+        live.into_values().collect(),
+        Duration::from_millis(STOP_JOIN_MS),
+    );
 }
 
 #[cfg(test)]
@@ -404,5 +455,94 @@ mod tests {
         let hb = Heartbeat::default();
         sup.register(ActorKind::ProcScan, hb.clone(), InFlight::new());
         assert_eq!(hb.last(), clock.now().mono_us / 1000);
+    }
+
+    #[test]
+    fn join_bounded_joins_finished_and_abandons_stuck_threads() {
+        let release = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = {
+            let done = done.clone();
+            thread::spawn(move || done.store(true, Ordering::Relaxed))
+        };
+        let stuck = {
+            let release = release.clone();
+            thread::spawn(move || {
+                while !release.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let started = Instant::now();
+        let abandoned = join_bounded(vec![finished, stuck], Duration::from_millis(150));
+        assert_eq!(abandoned, 1);
+        assert!(done.load(Ordering::Relaxed));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        release.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn join_bounded_logs_the_panic_of_a_finished_thread() {
+        let victim = thread::Builder::new()
+            .name("gbb-test-victim".to_string())
+            .spawn(|| panic!("boom in worker"))
+            .unwrap();
+        let (abandoned, log) =
+            crate::testlog::capture(|| join_bounded(vec![victim], Duration::from_secs(5)));
+        assert_eq!(abandoned, 0);
+        assert!(log.contains("gbb-test-victim"), "{log}");
+        assert!(log.contains("boom in worker"), "{log}");
+    }
+
+    #[test]
+    fn join_bounded_logs_a_formatted_panic_message() {
+        let victim = thread::spawn(|| panic!("code {}", 79));
+        let (_, log) =
+            crate::testlog::capture(|| join_bounded(vec![victim], Duration::from_secs(5)));
+        assert!(log.contains("code 79"), "{log}");
+    }
+
+    #[test]
+    fn join_bounded_stays_quiet_for_clean_exits() {
+        let quick = thread::spawn(|| {});
+        let (_, log) =
+            crate::testlog::capture(|| join_bounded(vec![quick], Duration::from_secs(5)));
+        assert!(log.is_empty(), "{log}");
+    }
+
+    #[test]
+    fn record_stall_quarantines_the_inflight_target_and_names_it() {
+        let q = Quarantine::new();
+        let inflight = InFlight::new();
+        let target = Target::Gpu(Bdf::parse("0000:03:00.0").unwrap());
+        inflight.set(target.clone());
+        let since = Stamp {
+            mono_us: 5,
+            wall_ms: 6,
+        };
+        let record = record_stall(&q, "startup-nvidia", &inflight, since, false);
+        assert_eq!(
+            record,
+            StallRecord {
+                actor: "startup-nvidia".into(),
+                target: Some("gpu:0000:03:00.0".into()),
+                since,
+                replaced: false,
+            }
+        );
+        assert!(q.contains(&target));
+        let idle = record_stall(&q, "x", &InFlight::new(), since, true);
+        assert_eq!(idle.target, None);
+        assert_eq!(q.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn join_bounded_returns_at_once_when_all_finish() {
+        let quick = thread::spawn(|| thread::sleep(Duration::from_millis(30)));
+        let started = Instant::now();
+        assert_eq!(join_bounded(vec![quick], Duration::from_secs(5)), 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(join_bounded(Vec::new(), Duration::from_secs(5)), 0);
     }
 }

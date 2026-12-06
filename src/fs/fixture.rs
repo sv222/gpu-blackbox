@@ -1,14 +1,20 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use super::RootFs;
 
+#[derive(Default)]
+struct AccessLog {
+    entries: Vec<String>,
+    sink: Option<File>,
+}
+
 pub struct FixtureFs {
     root: PathBuf,
-    log: Mutex<Vec<String>>,
+    log: Mutex<AccessLog>,
 }
 
 fn not_found(path: &str) -> io::Error {
@@ -50,21 +56,48 @@ impl FixtureFs {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            log: Mutex::new(Vec::new()),
+            log: Mutex::new(AccessLog::default()),
         }
     }
 
+    pub fn with_access_log(root: PathBuf, path: &Path) -> io::Result<Self> {
+        let sink = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Self {
+            root,
+            log: Mutex::new(AccessLog {
+                entries: Vec::new(),
+                sink: Some(sink),
+            }),
+        })
+    }
+
+    fn log(&self) -> std::sync::MutexGuard<'_, AccessLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn access_mark(&self) -> usize {
-        self.log.lock().unwrap().len()
+        self.log().entries.len()
     }
 
     pub fn accesses_since(&self, mark: usize) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        log.get(mark..).map(<[String]>::to_vec).unwrap_or_default()
+        let log = self.log();
+        log.entries
+            .get(mark..)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default()
     }
 
     fn record(&self, entry: String) {
-        self.log.lock().unwrap().push(entry);
+        let mut log = self.log();
+        let index = log.entries.len();
+        if let Some(sink) = log.sink.as_mut() {
+            let _ = sink.write_all(format!("{index} {entry}\n").as_bytes());
+        }
+        log.entries.push(entry);
     }
 
     fn encoded(&self, path: &str) -> PathBuf {
@@ -401,5 +434,61 @@ mod tests {
         let fx = FixtureFs::new(dir.path().to_path_buf());
         assert_eq!(fx.read_to_string("/big", 10).unwrap().len(), 10);
         assert_eq!(fx.read_bytes("/big", 10).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn access_log_file_gets_one_indexed_line_per_access() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        put(dir.path(), "b%3Ax", "2");
+        let log = dir.path().join("access.log");
+        let fx = FixtureFs::with_access_log(dir.path().to_path_buf(), &log).unwrap();
+        fx.read_to_string("/a", 10).unwrap();
+        fx.read_to_string("/b:x", 10).unwrap();
+        fx.stat_rdev("/a").unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "0 /a\n1 /b:x\n2 stat:/a\n"
+        );
+        assert_eq!(fx.accesses_since(1), vec!["/b:x", "stat:/a"]);
+    }
+
+    #[test]
+    fn access_log_file_is_truncated_on_open() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("access.log");
+        fs::write(&log, "old line\n").unwrap();
+        let fx = FixtureFs::with_access_log(dir.path().to_path_buf(), &log).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        assert_eq!(fx.access_mark(), 0);
+    }
+
+    #[test]
+    fn access_log_file_orders_lines_across_threads() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        let log = dir.path().join("access.log");
+        let fx = std::sync::Arc::new(
+            FixtureFs::with_access_log(dir.path().to_path_buf(), &log).unwrap(),
+        );
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let fx = fx.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        fx.read_to_string("/a", 10).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let text = fs::read_to_string(&log).unwrap();
+        let indexes: Vec<usize> = text
+            .lines()
+            .map(|l| l.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(indexes, (0..200).collect::<Vec<_>>());
     }
 }

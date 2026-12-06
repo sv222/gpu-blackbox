@@ -2,7 +2,7 @@ use std::io;
 
 use crate::actors::ActorCtx;
 use crate::classify::{Role, classify, policy_for};
-use crate::event::Event;
+use crate::event::{Event, PARSE_ERROR_CODE};
 use crate::kmsg::cursor::{KmsgCursor, should_skip};
 use crate::kmsg::device::{ReadOutcome, RecordSource, open_source};
 use crate::kmsg::parse_record;
@@ -73,7 +73,7 @@ impl<'a> Follower<'a> {
     fn record(&mut self, raw: String) -> bool {
         let mut rec = match parse_record(&raw) {
             Ok(rec) => rec,
-            Err(_) => return self.issue("parse_error", raw),
+            Err(_) => return self.issue(PARSE_ERROR_CODE, raw),
         };
         if let Some(prev) = self.last_seq
             && rec.seq > prev.saturating_add(1)

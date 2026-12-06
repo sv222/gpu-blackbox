@@ -1,4 +1,10 @@
-use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 use crate::classify::bdf::Bdf;
 use crate::classify::policy::QuarantineScope;
@@ -6,6 +12,9 @@ use crate::fs::RootFs;
 use crate::quarantine::{InFlight, Quarantine, Target};
 
 const DEVCD_DIR: &str = "/sys/class/devcoredump";
+const LEDGER_FILE: &str = "devcd-handled.json";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct DevcdDump {
@@ -75,6 +84,66 @@ pub fn read_devcd_guarded(
     }
     let _guard = inflight.enter(target);
     Ok(load(fs, name, bdf, cap))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Ledger {
+    boot_id: String,
+    names: Vec<String>,
+}
+
+fn is_stale_ledger_tmp(name: &str) -> bool {
+    name.strip_prefix(LEDGER_FILE)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|middle| {
+            let mut parts = middle.split('.');
+            let numeric = |p: Option<&str>| {
+                p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            };
+            numeric(parts.next()) && numeric(parts.next()) && parts.next().is_none()
+        })
+}
+
+fn sweep_stale_ledger_tmp(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_stale_ledger_tmp) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn load_handled_at_startup(state_dir: &Path, boot_id: &str) -> BTreeSet<String> {
+    sweep_stale_ledger_tmp(state_dir);
+    load_handled(state_dir, boot_id)
+}
+
+pub fn load_handled(state_dir: &Path, boot_id: &str) -> BTreeSet<String> {
+    fs::read(state_dir.join(LEDGER_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Ledger>(&bytes).ok())
+        .filter(|ledger| ledger.boot_id == boot_id)
+        .map(|ledger| ledger.names.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn save_handled(state_dir: &Path, boot_id: &str, names: &BTreeSet<String>) -> io::Result<()> {
+    let body = serde_json::to_vec(&Ledger {
+        boot_id: boot_id.to_string(),
+        names: names.iter().cloned().collect(),
+    })
+    .map_err(io::Error::other)?;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!("{LEDGER_FILE}.{}.{n}.tmp", std::process::id()));
+    let mut file = File::create(&tmp)?;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, state_dir.join(LEDGER_FILE))?;
+    File::open(state_dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -270,5 +339,49 @@ mod tests {
         assert_eq!(data_reads.len(), 1);
         assert_eq!(data_reads[0].1, Some(Target::Gpu(bdf("0000:3b:00.0"))));
         assert_eq!(inflight.get(), None);
+    }
+
+    #[test]
+    fn handled_ledger_round_trips_for_the_same_boot() {
+        let state = TempDir::new().unwrap();
+        let names: BTreeSet<String> = ["devcd1", "devcd7"].map(String::from).into();
+        save_handled(state.path(), "boot-a", &names).unwrap();
+        assert_eq!(load_handled(state.path(), "boot-a"), names);
+        assert!(load_handled(state.path(), "boot-b").is_empty());
+    }
+
+    #[test]
+    fn handled_ledger_missing_or_corrupt_is_empty() {
+        let state = TempDir::new().unwrap();
+        assert!(load_handled(state.path(), "boot-a").is_empty());
+        std::fs::write(state.path().join("devcd-handled.json"), "{not json").unwrap();
+        assert!(load_handled(state.path(), "boot-a").is_empty());
+    }
+
+    #[test]
+    fn handled_ledger_save_leaves_no_temp_files() {
+        let state = TempDir::new().unwrap();
+        let names: BTreeSet<String> = ["devcd1"].map(String::from).into();
+        save_handled(state.path(), "boot-a", &names).unwrap();
+        save_handled(state.path(), "boot-a", &names).unwrap();
+        let files: Vec<String> = std::fs::read_dir(state.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(files, vec!["devcd-handled.json".to_string()]);
+    }
+
+    #[test]
+    fn handled_ledger_startup_load_sweeps_stale_temp_files() {
+        let state = TempDir::new().unwrap();
+        let stale = state.path().join("devcd-handled.json.123.4.tmp");
+        std::fs::write(&stale, "x").unwrap();
+        let other = state.path().join("keep.tmp");
+        std::fs::write(&other, "x").unwrap();
+        load_handled(state.path(), "boot-a");
+        assert!(stale.exists());
+        load_handled_at_startup(state.path(), "boot-a");
+        assert!(!stale.exists());
+        assert!(other.exists());
     }
 }

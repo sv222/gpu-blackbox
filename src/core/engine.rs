@@ -11,7 +11,7 @@ use crate::core::attrib::attribute;
 use crate::core::coalesce::{Action, CoalesceCfg, Coalescer, Incoming, TriggerKey};
 use crate::core::redact::Redactor;
 use crate::core::ring::{Phase, Ring, RingEntry};
-use crate::event::{Envelope, Event, NvmlEvent, Part, StallRecord};
+use crate::event::{Envelope, Event, NvmlEvent, PARSE_ERROR_CODE, Part, StallRecord};
 use crate::kmsg::KmsgRecord;
 use crate::quarantine::{QEntry, Quarantine, Target};
 use crate::scan::devcd::DevcdDump;
@@ -26,6 +26,7 @@ use crate::schema::v1::{
 };
 
 const MAX_WARNINGS: usize = 1000;
+const PARSE_ERROR_DETAIL_MAX: usize = 256;
 const MAX_RECENT_TRIGGERS: usize = 256;
 const ENRICH_WINDOW_RECORDS: u64 = 3;
 const US: u64 = 1_000_000;
@@ -285,7 +286,15 @@ impl Engine {
                 let actions = self.coalescer.on_drain_complete();
                 self.apply(at, actions, None);
             }
-            Event::KmsgIssue { code, detail } => self.warn(&code, detail, at),
+            Event::KmsgIssue { code, detail } => {
+                let detail = if code == PARSE_ERROR_CODE {
+                    self.push_tail(&detail);
+                    cut_at_char_boundary(&detail, PARSE_ERROR_DETAIL_MAX).to_string()
+                } else {
+                    detail
+                };
+                self.warn(&code, detail, at);
+            }
             Event::Proc(snapshot) => {
                 self.learn_procs(&snapshot);
                 self.procs = Some((at, snapshot));
@@ -1205,6 +1214,17 @@ pub(crate) fn boot8_of(boot_id: &str) -> String {
     } else {
         id
     }
+}
+
+fn cut_at_char_boundary(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn short_bdf(bdf: &Bdf) -> String {
@@ -2128,6 +2148,129 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("noise 3"));
         assert!(lines[2].contains("Xid"));
+    }
+
+    #[test]
+    fn unparsed_kmsg_text_is_kept_in_the_tail_after_higher_seq_records() {
+        let mut h = H::new();
+        h.kmsg("noise before", &[]);
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: "garbage without header\n".into(),
+        });
+        h.kmsg("noise after", &[]);
+        h.xid(NV_XID, 79);
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 4, "{tail}");
+        assert_eq!(lines[1], "garbage without header");
+        assert!(lines[2].contains("noise after"));
+        assert!(
+            inc.collection
+                .warnings
+                .iter()
+                .any(|w| w.code == "parse_error")
+        );
+    }
+
+    fn parse_error_warning(h: &H) -> Warning {
+        h.engine
+            .warnings()
+            .iter()
+            .find(|w| w.code == "parse_error")
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn long_parse_error_detail_is_cut_to_256_bytes_but_the_tail_keeps_it_whole() {
+        let mut h = H::new();
+        let long = format!("{}END", "x".repeat(600));
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: long.clone(),
+        });
+        h.xid(NV_XID, 79);
+        let warning = parse_error_warning(&h);
+        assert_eq!(warning.detail.len(), 256);
+        assert!(long.starts_with(&warning.detail));
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        assert!(tail.contains(&long), "{tail}");
+        let stored = inc
+            .collection
+            .warnings
+            .iter()
+            .find(|w| w.code == "parse_error")
+            .unwrap();
+        assert_eq!(stored.detail.len(), 256);
+    }
+
+    #[test]
+    fn parse_error_detail_is_cut_on_a_char_boundary() {
+        let mut h = H::new();
+        let long = "\u{20ac}".repeat(100);
+        assert_eq!(long.len(), 300);
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: long.clone(),
+        });
+        let detail = parse_error_warning(&h).detail;
+        assert_eq!(detail.len(), 255);
+        assert!(detail.chars().all(|c| c == '\u{20ac}'));
+    }
+
+    #[test]
+    fn short_parse_error_detail_is_kept_as_is() {
+        let mut h = H::new();
+        let exact = "y".repeat(256);
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: exact.clone(),
+        });
+        h.send(Event::KmsgIssue {
+            code: "parse_error".into(),
+            detail: "short line\n".into(),
+        });
+        let details: Vec<&str> = h
+            .engine
+            .warnings()
+            .iter()
+            .filter(|w| w.code == "parse_error")
+            .map(|w| w.detail.as_str())
+            .collect();
+        assert_eq!(details, vec![exact.as_str(), "short line\n"]);
+    }
+
+    #[test]
+    fn other_kmsg_issue_details_are_not_cut() {
+        let mut h = H::new();
+        let long = "z".repeat(600);
+        h.send(Event::KmsgIssue {
+            code: "read_error".into(),
+            detail: long.clone(),
+        });
+        let kept = h
+            .engine
+            .warnings()
+            .iter()
+            .find(|w| w.code == "read_error")
+            .unwrap();
+        assert_eq!(kept.detail, long);
+    }
+
+    #[test]
+    fn other_kmsg_issues_do_not_enter_the_tail() {
+        let mut h = H::new();
+        h.send(Event::KmsgIssue {
+            code: "kmsg_gap".into(),
+            detail: "expected 2 got 4".into(),
+        });
+        h.xid(NV_XID, 79);
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        assert_eq!(tail.lines().count(), 1, "{tail}");
     }
 
     #[test]

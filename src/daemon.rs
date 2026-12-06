@@ -1,0 +1,643 @@
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::actors::supervisor::{Supervisor, join_bounded, record_stall, run_supervised};
+use crate::actors::{ActorCtx, ActorKind, Heartbeat, SharedTables, write_lock};
+use crate::bundle::{BundleWriter, Sweep};
+use crate::clock::{Clock, RealClock};
+use crate::config::{Config, ConfigError};
+use crate::core::engine::Engine;
+use crate::core::redact::Redactor;
+use crate::event::{Envelope, Event};
+use crate::fs::{FixtureFs, RealFs, RootFs};
+use crate::quarantine::{InFlight, Quarantine};
+use crate::scan::devices::{Majors, parse_proc_devices};
+use crate::scan::node::{build_environment, read_node};
+use crate::scan::nvidia::{NvidiaTable, read_nvidia};
+
+pub const ACCESS_LOG_ENV: &str = "GBB_ACCESS_LOG";
+
+const STARTUP_NVIDIA_WAIT_MS: u64 = 3000;
+const STOP_POLL_MS: u64 = 100;
+const SUPERVISOR_JOIN_MS: u64 = 2000;
+const JOIN_POLL_MS: u64 = 10;
+const STARTUP_NVIDIA_ACTOR: &str = "startup-nvidia";
+const SHUTDOWN_DRAIN_LIMIT: usize = 10_000;
+
+const ACTORS: [ActorKind; 7] = [
+    ActorKind::Kmsg,
+    ActorKind::ProcScan,
+    ActorKind::NvidiaProc,
+    ActorKind::Ras,
+    ActorKind::Devcd,
+    ActorKind::Nvml,
+    ActorKind::Pmsg,
+];
+
+pub struct RunOpts {
+    pub root: PathBuf,
+    pub state_dir: PathBuf,
+    pub config: Option<PathBuf>,
+    pub fixture: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("redaction rules: {0}")]
+    Redact(regex::Error),
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot start supervisor thread: {0}")]
+    Spawn(io::Error),
+}
+
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> DaemonError + '_ {
+    move |source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn open_fs(opts: &RunOpts, access_log: Option<&Path>) -> Result<Arc<dyn RootFs>, DaemonError> {
+    if !opts.fixture {
+        return Ok(Arc::new(RealFs::new(opts.root.clone())));
+    }
+    match access_log {
+        Some(path) => {
+            let fs = FixtureFs::with_access_log(opts.root.clone(), path).map_err(io_err(path))?;
+            Ok(Arc::new(fs))
+        }
+        None => Ok(Arc::new(FixtureFs::new(opts.root.clone()))),
+    }
+}
+
+fn log_startup_sweep(sweep: io::Result<Sweep>) {
+    match sweep {
+        Ok(sweep) => {
+            for id in &sweep.ids {
+                tracing::info!(incident = %id, "marked open incident as interrupted");
+            }
+            for failure in &sweep.failures {
+                tracing::warn!(incident = %failure.id, error = %failure.error, "cannot mark incident interrupted");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "startup sweep of incidents failed"),
+    }
+}
+
+fn read_majors(fs: &dyn RootFs, cfg: &Config) -> Majors {
+    let cap = usize::try_from(cfg.read_cap_bytes).unwrap_or(usize::MAX);
+    fs.read_to_string("/proc/devices", cap)
+        .map(|text| parse_proc_devices(&text))
+        .unwrap_or_default()
+}
+
+fn read_startup_nvidia(
+    fs: &Arc<dyn RootFs>,
+    quarantine: &Quarantine,
+    clock: &dyn Clock,
+    events: &Sender<Envelope>,
+    wait: Duration,
+) -> Option<NvidiaTable> {
+    let inflight = InFlight::new();
+    let (done_tx, done_rx) = mpsc::channel();
+    let spawned = {
+        let fs = fs.clone();
+        let quarantine = quarantine.clone();
+        let inflight = inflight.clone();
+        thread::Builder::new()
+            .name("gbb-startup-nvidia".to_string())
+            .spawn(move || {
+                let table = read_nvidia(&*fs, &quarantine, &inflight, None);
+                let _ = done_tx.send(table);
+            })
+    };
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "cannot start the NVIDIA startup read, environment lists no GPUs");
+        return None;
+    }
+    match done_rx.recv_timeout(wait) {
+        Ok(table) => table,
+        Err(RecvTimeoutError::Disconnected) => {
+            tracing::warn!("NVIDIA startup read panicked, environment lists no GPUs");
+            None
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let since = clock.now();
+            let record = record_stall(quarantine, STARTUP_NVIDIA_ACTOR, &inflight, since, false);
+            tracing::warn!(
+                stalled_target = record.target.as_deref().unwrap_or("none"),
+                "NVIDIA GPU table did not load at startup, environment lists no GPUs"
+            );
+            let _ = events.send(Envelope {
+                at: since,
+                event: Event::Stall(record),
+            });
+            None
+        }
+    }
+}
+
+fn tick(engine: &mut Engine, clock: &dyn Clock, shared: &SharedTables) {
+    let at = clock.now();
+    engine.handle(Envelope {
+        at,
+        event: Event::Tick,
+    });
+    shared.set_pmsg(engine.pmsg_state(at));
+}
+
+fn engine_loop(
+    engine: &mut Engine,
+    rx: &Receiver<Envelope>,
+    clock: &dyn Clock,
+    shared: &SharedTables,
+    period: Duration,
+    stop: &AtomicBool,
+) {
+    let mut next_tick = Instant::now() + period;
+    let mut disconnected = false;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_tick {
+            tick(engine, clock, shared);
+            next_tick += period;
+            let after = Instant::now();
+            if next_tick <= after {
+                next_tick = after + period;
+            }
+            continue;
+        }
+        let wait = (next_tick - now).min(Duration::from_millis(STOP_POLL_MS));
+        match rx.recv_timeout(wait) {
+            Ok(envelope) => engine.handle(envelope),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if !disconnected {
+                    disconnected = true;
+                    tracing::error!("actor channel closed, no more events will arrive");
+                }
+                thread::sleep(wait);
+            }
+        }
+    }
+}
+
+fn drain_pending(engine: &mut Engine, rx: &Receiver<Envelope>) {
+    for _ in 0..SHUTDOWN_DRAIN_LIMIT {
+        match rx.try_recv() {
+            Ok(envelope) => engine.handle(envelope),
+            Err(_) => return,
+        }
+    }
+}
+
+fn wind_down(
+    engine: &mut Engine,
+    rx: &Receiver<Envelope>,
+    clock: &dyn Clock,
+    actor_stop: &AtomicBool,
+    supervisor_thread: JoinHandle<()>,
+    within: Duration,
+) {
+    actor_stop.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + within;
+    while !supervisor_thread.is_finished() && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(JOIN_POLL_MS)) {
+            Ok(envelope) => engine.handle(envelope),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if join_bounded(vec![supervisor_thread], left) > 0 {
+        tracing::warn!("supervisor did not stop in time, leaving it behind");
+    }
+    drain_pending(engine, rx);
+    engine.shutdown(clock.now());
+}
+
+pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
+    let cfg = Config::load(opts.config.as_deref())?;
+    let access_log = std::env::var_os(ACCESS_LOG_ENV).map(PathBuf::from);
+    let fs = open_fs(&opts, access_log.as_deref())?;
+    let clock: Arc<dyn Clock> = Arc::new(RealClock);
+
+    let node = read_node(&*fs);
+    let writer =
+        BundleWriter::new(opts.state_dir.clone(), &cfg).map_err(io_err(&opts.state_dir))?;
+    log_startup_sweep(writer.mark_interrupted_on_startup());
+
+    let quarantine = Quarantine::new();
+    let (tx, rx) = mpsc::channel::<Envelope>();
+    let table = read_startup_nvidia(
+        &fs,
+        &quarantine,
+        &*clock,
+        &tx,
+        Duration::from_millis(STARTUP_NVIDIA_WAIT_MS),
+    );
+    let environment = build_environment(&*fs, table.as_ref(), &cfg, crate::VERSION);
+    let redactor = Redactor::new(&cfg).map_err(DaemonError::Redact)?;
+    let mut engine = Engine::new(
+        cfg.clone(),
+        node.clone(),
+        environment,
+        writer,
+        quarantine.clone(),
+        redactor,
+    );
+
+    let shared = Arc::new(SharedTables::new(
+        read_majors(&*fs, &cfg),
+        node.boot_id.clone(),
+        Some(opts.state_dir.clone()),
+    ));
+    if let Some(table) = &table {
+        *write_lock(&shared.nvidia_minors) = table.minors();
+    }
+
+    let period = Duration::from_millis(cfg.period_ms);
+    let supervisor = Supervisor::new(&cfg, quarantine.clone(), clock.clone());
+    let actor_stop = Arc::new(AtomicBool::new(false));
+    let cfg = Arc::new(cfg);
+    let factory = {
+        let fs = fs.clone();
+        let clock = clock.clone();
+        let cfg = cfg.clone();
+        let quarantine = quarantine.clone();
+        let tx = tx.clone();
+        let actor_stop = actor_stop.clone();
+        let shared = shared.clone();
+        move |_kind: ActorKind, heartbeat: Heartbeat, inflight: InFlight| ActorCtx {
+            fs: fs.clone(),
+            clock: clock.clone(),
+            cfg: cfg.clone(),
+            quarantine: quarantine.clone(),
+            inflight,
+            heartbeat,
+            tx: tx.clone(),
+            stop: actor_stop.clone(),
+            shared: shared.clone(),
+        }
+    };
+    let supervisor_thread = {
+        let actor_stop = actor_stop.clone();
+        thread::Builder::new()
+            .name("gbb-supervisor".to_string())
+            .spawn(move || run_supervised(factory, &ACTORS, supervisor, tx, actor_stop))
+            .map_err(DaemonError::Spawn)?
+    };
+    tracing::info!(
+        version = crate::VERSION,
+        state_dir = %opts.state_dir.display(),
+        period_ms = cfg.period_ms,
+        "gpu-blackbox running"
+    );
+
+    engine_loop(&mut engine, &rx, &*clock, &shared, period, &stop);
+
+    wind_down(
+        &mut engine,
+        &rx,
+        &*clock,
+        &actor_stop,
+        supervisor_thread,
+        Duration::from_millis(SUPERVISOR_JOIN_MS),
+    );
+    tracing::info!("gpu-blackbox stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::quarantine::Target;
+
+    fn basic_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/scenarios/_shared/roots/basic")
+    }
+
+    fn opts(root: PathBuf, state: PathBuf) -> RunOpts {
+        RunOpts {
+            root,
+            state_dir: state,
+            config: None,
+            fixture: true,
+        }
+    }
+
+    #[test]
+    fn missing_explicit_config_is_reported() {
+        let state = TempDir::new().unwrap();
+        let mut o = opts(basic_root(), state.path().to_path_buf());
+        o.config = Some(state.path().join("absent.toml"));
+        let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
+        assert!(matches!(err, DaemonError::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn state_dir_under_a_file_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let o = opts(basic_root(), blocker.join("state"));
+        let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
+        assert!(matches!(err, DaemonError::Io { .. }), "{err}");
+        assert!(err.to_string().contains("blocker"), "{err}");
+    }
+
+    #[test]
+    fn bad_redaction_regex_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("c.toml");
+        fs::write(&config, "redact_extra = [\"(\"]\n").unwrap();
+        let mut o = opts(basic_root(), dir.path().join("state"));
+        o.config = Some(config);
+        let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
+        assert!(matches!(err, DaemonError::Redact(_)), "{err}");
+    }
+
+    #[test]
+    fn stop_flag_set_before_start_shuts_down_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let config = dir.path().join("c.toml");
+        fs::write(&config, "nvml_lib = \"/nonexistent.so\"\n").unwrap();
+        let mut o = opts(basic_root(), state.clone());
+        o.config = Some(config);
+        let started = Instant::now();
+        run(o, Arc::new(AtomicBool::new(true))).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(state.join("incidents").is_dir());
+    }
+
+    fn test_engine(state: &Path) -> Engine {
+        let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(basic_root()));
+        let cfg = Config::default();
+        let node = read_node(&*fs);
+        let environment = build_environment(&*fs, None, &cfg, crate::VERSION);
+        let writer = BundleWriter::new(state.to_path_buf(), &cfg).unwrap();
+        let redactor = Redactor::new(&cfg).unwrap();
+        Engine::new(cfg, node, environment, writer, Quarantine::new(), redactor)
+    }
+
+    fn xid79_envelope(seq: u64) -> Envelope {
+        let at = RealClock.now();
+        let raw = format!(
+            "4,{seq},{},-;NVRM: Xid (PCI:0000:03:00): 79, pid=100, name=python3, GPU has fallen off the bus.",
+            at.mono_us
+        );
+        Envelope {
+            at,
+            event: Event::Kmsg(crate::kmsg::parse_record(&raw).unwrap()),
+        }
+    }
+
+    fn incident_files(state: &Path) -> Vec<serde_json::Value> {
+        let Ok(entries) = fs::read_dir(state.join("incidents")) else {
+            return Vec::new();
+        };
+        let mut found: Vec<serde_json::Value> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| fs::read(e.path().join("incident.json")).ok())
+            .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+            .collect();
+        found.sort_by_key(|v| v["incident_id"].as_str().map(str::to_string));
+        found
+    }
+
+    #[test]
+    fn a_trigger_sent_while_actors_wind_down_is_bundled() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let mut engine = test_engine(&state);
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let actor_stop = Arc::new(AtomicBool::new(false));
+        let late_actor = {
+            let actor_stop = actor_stop.clone();
+            thread::spawn(move || {
+                while !actor_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                thread::sleep(Duration::from_millis(80));
+                tx.send(xid79_envelope(7)).unwrap();
+            })
+        };
+        wind_down(
+            &mut engine,
+            &rx,
+            &RealClock,
+            &actor_stop,
+            late_actor,
+            Duration::from_secs(5),
+        );
+        let incidents = incident_files(&state);
+        assert_eq!(incidents.len(), 1, "{incidents:?}");
+        assert_eq!(incidents[0]["triggers"][0]["code"], 79);
+        assert_eq!(incidents[0]["status"], "closed");
+    }
+
+    #[test]
+    fn events_arriving_while_waiting_for_a_stuck_supervisor_are_bundled_and_the_wait_is_bounded() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let mut engine = test_engine(&state);
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let actor_stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let stuck = {
+            let actor_stop = actor_stop.clone();
+            let release = release.clone();
+            thread::spawn(move || {
+                while !actor_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                tx.send(xid79_envelope(9)).unwrap();
+                while !release.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let started = Instant::now();
+        let (_, log) = crate::testlog::capture(|| {
+            wind_down(
+                &mut engine,
+                &rx,
+                &RealClock,
+                &actor_stop,
+                stuck,
+                Duration::from_millis(300),
+            )
+        });
+        release.store(true, Ordering::Relaxed);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(log.contains("did not stop in time"), "{log}");
+        let incidents = incident_files(&state);
+        assert_eq!(incidents.len(), 1, "{incidents:?}");
+        assert_eq!(incidents[0]["status"], "closed");
+    }
+
+    #[test]
+    fn wind_down_returns_at_once_when_the_supervisor_is_already_done() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = test_engine(&dir.path().join("state"));
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let done = thread::spawn(move || drop(tx));
+        let started = Instant::now();
+        wind_down(
+            &mut engine,
+            &rx,
+            &RealClock,
+            &AtomicBool::new(false),
+            done,
+            Duration::from_secs(10),
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn nvidia_root(dir: &Path) {
+        crate::scan::testfs::put(
+            dir,
+            "proc/driver/nvidia/gpus/0000%3A03%3A00.0/information",
+            "Model: \t NVIDIA H100\nDevice Minor: \t 0\n",
+        );
+    }
+
+    #[test]
+    fn healthy_startup_nvidia_read_returns_the_table_without_a_stall() {
+        let dir = TempDir::new().unwrap();
+        nvidia_root(dir.path());
+        let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(dir.path().to_path_buf()));
+        let quarantine = Quarantine::new();
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let table = read_startup_nvidia(&fs, &quarantine, &RealClock, &tx, Duration::from_secs(5));
+        assert_eq!(table.unwrap().gpus.len(), 1);
+        assert!(quarantine.snapshot().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn hung_startup_nvidia_read_is_quarantined_and_reported_to_the_engine() {
+        let dir = TempDir::new().unwrap();
+        let info = dir
+            .path()
+            .join("proc/driver/nvidia/gpus/0000%3A03%3A00.0/information");
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        nix::unistd::mkfifo(&info, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(dir.path().to_path_buf()));
+        let quarantine = Quarantine::new();
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let started = Instant::now();
+        let table = read_startup_nvidia(
+            &fs,
+            &quarantine,
+            &RealClock,
+            &tx,
+            Duration::from_millis(500),
+        );
+        assert!(table.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let gpu = Target::Gpu(crate::classify::Bdf::parse("0000:03:00.0").unwrap());
+        assert!(quarantine.contains(&gpu));
+        let envelope = rx.try_recv().expect("a stall envelope");
+        let Event::Stall(record) = envelope.event else {
+            panic!("{:?}", envelope.event);
+        };
+        assert_eq!(record.actor, "startup-nvidia");
+        assert_eq!(record.target.as_deref(), Some("gpu:0000:03:00.0"));
+        assert!(!record.replaced);
+        let release = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&info);
+        drop(release);
+    }
+
+    fn live_engine_loop(
+        engine: &mut Engine,
+        rx: &Receiver<Envelope>,
+        period: Duration,
+        run_for: Duration,
+    ) {
+        let shared = SharedTables::new(Majors::default(), "boot".to_string(), None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                thread::sleep(run_for);
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        engine_loop(engine, rx, &RealClock, &shared, period, &stop);
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn engine_loop_logs_once_when_the_actor_channel_disconnects_and_keeps_ticking() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = test_engine(&dir.path().join("state"));
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        drop(tx);
+        let (_, log) = crate::testlog::capture(|| {
+            live_engine_loop(
+                &mut engine,
+                &rx,
+                Duration::from_millis(100),
+                Duration::from_millis(600),
+            )
+        });
+        assert_eq!(log.matches("actor channel").count(), 1, "{log}");
+        assert!(
+            engine.pmsg_state(RealClock.now()).seq >= 3,
+            "engine stopped ticking"
+        );
+    }
+
+    #[test]
+    fn engine_loop_is_silent_while_the_channel_is_connected() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = test_engine(&dir.path().join("state"));
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        let (_, log) = crate::testlog::capture(|| {
+            live_engine_loop(
+                &mut engine,
+                &rx,
+                Duration::from_millis(100),
+                Duration::from_millis(300),
+            )
+        });
+        drop(tx);
+        assert!(!log.contains("actor channel"), "{log}");
+    }
+
+    #[test]
+    fn access_log_path_that_cannot_be_created_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("missing-dir/access.log");
+        let o = opts(basic_root(), dir.path().join("state"));
+        assert!(matches!(
+            open_fs(&o, Some(&log)),
+            Err(DaemonError::Io { .. })
+        ));
+        assert!(open_fs(&o, None).is_ok());
+    }
+}
