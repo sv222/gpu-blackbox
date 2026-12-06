@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::fs::RootFs;
 use crate::scan::nvidia::NvidiaTable;
 use crate::schema::v1::NodeInfo;
@@ -51,6 +52,25 @@ pub fn read_environment(fs: &dyn RootFs, nvidia: Option<&NvidiaTable>) -> serde_
         "nvidia_version": version_line,
         "gpus": gpus,
     })
+}
+
+pub fn with_build_info(
+    mut environment: serde_json::Value,
+    daemon_version: &str,
+    cfg: &Config,
+) -> serde_json::Value {
+    environment["daemon_version"] = serde_json::Value::String(daemon_version.to_string());
+    environment["config_hash"] = serde_json::Value::String(cfg.hash());
+    environment
+}
+
+pub fn build_environment(
+    fs: &dyn RootFs,
+    nvidia: Option<&NvidiaTable>,
+    cfg: &Config,
+    daemon_version: &str,
+) -> serde_json::Value {
+    with_build_info(read_environment(fs, nvidia), daemon_version, cfg)
 }
 
 #[cfg(test)]
@@ -152,6 +172,17 @@ mod tests {
                 "gpus": [{"bdf": "0000:3b:00.0", "minor": 3, "model": "NVIDIA H100", "skipped": null}],
             })
         );
+    }
+
+    #[test]
+    fn build_environment_adds_version_and_config_hash() {
+        let dir = node_root();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let cfg = Config::default();
+        let env = build_environment(&fs, None, &cfg, "9.9.9");
+        assert_eq!(env["daemon_version"], "9.9.9");
+        assert_eq!(env["config_hash"], cfg.hash());
+        assert_eq!(env["kernel"], "6.8.0-45-generic");
     }
 
     #[test]

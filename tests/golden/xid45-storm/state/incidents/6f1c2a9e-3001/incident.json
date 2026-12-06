@@ -1,0 +1,1097 @@
+{
+  "schema_version": 1,
+  "incident_id": "6f1c2a9e-3001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:74",
+      "until": "incident"
+    },
+    {
+      "target": "gpu:0000:5e:00.0",
+      "reason": "nvidia_xid:74",
+      "until": "incident"
+    },
+    {
+      "target": "gpu:0000:bb:00.0",
+      "reason": "nvidia_xid:74",
+      "until": "incident"
+    },
+    {
+      "target": "gpu:0000:db:00.0",
+      "reason": "nvidia_xid:74",
+      "until": "incident"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 15000000,
+    "wall_ms": 1765180815000
+  },
+  "closed_at": {
+    "mono_us": 25000000,
+    "wall_ms": 1765180825000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "6f1c2a9e-0000-4000-8000-000000000001",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:19:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3001,
+      "kmsg_ts_usec": 12000000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12000000,
+      "backfilled": false,
+      "raw": [
+        "4,3001,12000000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3002,
+      "kmsg_ts_usec": 12073500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12073500,
+      "backfilled": false,
+      "raw": [
+        "4,3002,12073500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:4c:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3003,
+      "kmsg_ts_usec": 12147000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12147000,
+      "backfilled": false,
+      "raw": [
+        "4,3003,12147000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3004,
+      "kmsg_ts_usec": 12220500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12220500,
+      "backfilled": false,
+      "raw": [
+        "4,3004,12220500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:9b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3005,
+      "kmsg_ts_usec": 12294000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12294000,
+      "backfilled": false,
+      "raw": [
+        "4,3005,12294000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:bb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3006,
+      "kmsg_ts_usec": 12367500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12367500,
+      "backfilled": false,
+      "raw": [
+        "4,3006,12367500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000f"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:cb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3007,
+      "kmsg_ts_usec": 12441000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12441000,
+      "backfilled": false,
+      "raw": [
+        "4,3007,12441000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:db:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3008,
+      "kmsg_ts_usec": 12514500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12514500,
+      "backfilled": false,
+      "raw": [
+        "4,3008,12514500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:19:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3009,
+      "kmsg_ts_usec": 12588000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12588000,
+      "backfilled": false,
+      "raw": [
+        "4,3009,12588000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 74,
+        "pid": null,
+        "name": null
+      },
+      "code": 74,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3010,
+      "kmsg_ts_usec": 12661500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12661500,
+      "backfilled": false,
+      "raw": [
+        "4,3010,12661500,-;NVRM: Xid (PCI:0000:3b:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 1(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:4c:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3011,
+      "kmsg_ts_usec": 12735000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12735000,
+      "backfilled": false,
+      "raw": [
+        "4,3011,12735000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3012,
+      "kmsg_ts_usec": 12808500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12808500,
+      "backfilled": false,
+      "raw": [
+        "4,3012,12808500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000f"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:9b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3013,
+      "kmsg_ts_usec": 12882000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12882000,
+      "backfilled": false,
+      "raw": [
+        "4,3013,12882000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:bb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3014,
+      "kmsg_ts_usec": 12955500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 12955500,
+      "backfilled": false,
+      "raw": [
+        "4,3014,12955500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:cb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3015,
+      "kmsg_ts_usec": 13029000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13029000,
+      "backfilled": false,
+      "raw": [
+        "4,3015,13029000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:db:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3016,
+      "kmsg_ts_usec": 13102500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13102500,
+      "backfilled": false,
+      "raw": [
+        "4,3016,13102500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000d"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:19:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3017,
+      "kmsg_ts_usec": 13176000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13176000,
+      "backfilled": false,
+      "raw": [
+        "4,3017,13176000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3018,
+      "kmsg_ts_usec": 13249500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13249500,
+      "backfilled": false,
+      "raw": [
+        "4,3018,13249500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000f"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:4c:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3019,
+      "kmsg_ts_usec": 13323000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13323000,
+      "backfilled": false,
+      "raw": [
+        "4,3019,13323000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 74,
+        "pid": null,
+        "name": null
+      },
+      "code": 74,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3020,
+      "kmsg_ts_usec": 13396500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13396500,
+      "backfilled": false,
+      "raw": [
+        "4,3020,13396500,-;NVRM: Xid (PCI:0000:5e:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 3(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:9b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3021,
+      "kmsg_ts_usec": 13470000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13470000,
+      "backfilled": false,
+      "raw": [
+        "4,3021,13470000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:bb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3022,
+      "kmsg_ts_usec": 13543500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13543500,
+      "backfilled": false,
+      "raw": [
+        "4,3022,13543500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000d"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:cb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3023,
+      "kmsg_ts_usec": 13617000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13617000,
+      "backfilled": false,
+      "raw": [
+        "4,3023,13617000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:db:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3024,
+      "kmsg_ts_usec": 13690500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13690500,
+      "backfilled": false,
+      "raw": [
+        "4,3024,13690500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000f"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:19:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3025,
+      "kmsg_ts_usec": 13764000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13764000,
+      "backfilled": false,
+      "raw": [
+        "4,3025,13764000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3026,
+      "kmsg_ts_usec": 13837500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13837500,
+      "backfilled": false,
+      "raw": [
+        "4,3026,13837500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:4c:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3027,
+      "kmsg_ts_usec": 13911000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13911000,
+      "backfilled": false,
+      "raw": [
+        "4,3027,13911000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3028,
+      "kmsg_ts_usec": 13984500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 13984500,
+      "backfilled": false,
+      "raw": [
+        "4,3028,13984500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:9b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3029,
+      "kmsg_ts_usec": 14058000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14058000,
+      "backfilled": false,
+      "raw": [
+        "4,3029,14058000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 74,
+        "pid": null,
+        "name": null
+      },
+      "code": 74,
+      "gpu_bdf": "0000:bb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3030,
+      "kmsg_ts_usec": 14131500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14131500,
+      "backfilled": false,
+      "raw": [
+        "4,3030,14131500,-;NVRM: Xid (PCI:0000:bb:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 1(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:cb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3031,
+      "kmsg_ts_usec": 14205000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14205000,
+      "backfilled": false,
+      "raw": [
+        "4,3031,14205000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:db:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3032,
+      "kmsg_ts_usec": 14278500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14278500,
+      "backfilled": false,
+      "raw": [
+        "4,3032,14278500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:19:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3033,
+      "kmsg_ts_usec": 14352000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14352000,
+      "backfilled": false,
+      "raw": [
+        "4,3033,14352000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3034,
+      "kmsg_ts_usec": 14425500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14425500,
+      "backfilled": false,
+      "raw": [
+        "4,3034,14425500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000d"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:4c:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3035,
+      "kmsg_ts_usec": 14499000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14499000,
+      "backfilled": false,
+      "raw": [
+        "4,3035,14499000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000e"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4100,
+        "name": "python"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3036,
+      "kmsg_ts_usec": 14572500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14572500,
+      "backfilled": false,
+      "raw": [
+        "4,3036,14572500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000f"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:9b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3037,
+      "kmsg_ts_usec": 14646000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14646000,
+      "backfilled": false,
+      "raw": [
+        "4,3037,14646000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:bb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3038,
+      "kmsg_ts_usec": 14719500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14719500,
+      "backfilled": false,
+      "raw": [
+        "4,3038,14719500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:cb:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3039,
+      "kmsg_ts_usec": 14793000,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14793000,
+      "backfilled": false,
+      "raw": [
+        "4,3039,14793000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 74,
+        "pid": null,
+        "name": null
+      },
+      "code": 74,
+      "gpu_bdf": "0000:db:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 3040,
+      "kmsg_ts_usec": 14866500,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 14866500,
+      "backfilled": false,
+      "raw": [
+        "4,3040,14866500,-;NVRM: Xid (PCI:0000:db:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 3(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 3,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 25000000,
+      "wall_ms": 1765180825000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:19:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4200,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:9b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 7
+      }
+    ],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 1258
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 3984
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 19231
+    }
+  ]
+}
