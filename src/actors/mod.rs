@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::classify::Bdf;
 use crate::clock::Clock;
 use crate::config::Config;
-use crate::core::engine::PmsgState;
+use crate::core::engine::{PmsgState, boot8_of};
 use crate::event::{Envelope, Event};
 use crate::fs::RootFs;
 use crate::quarantine::{InFlight, Quarantine};
@@ -104,7 +104,7 @@ pub struct SharedTables {
 impl SharedTables {
     pub fn new(majors: Majors, boot_id: String, state_dir: Option<PathBuf>) -> Self {
         let pmsg = PmsgState {
-            boot8: boot_id.chars().take(8).collect(),
+            boot8: boot8_of(&boot_id),
             seq: 0,
             unix_s: 0,
             gpus: Vec::new(),
