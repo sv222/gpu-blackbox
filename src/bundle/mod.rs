@@ -419,7 +419,12 @@ impl BundleWriter {
                         fs::create_dir(&sub_dir)?;
                         fsync_dir(&dir)?;
                     }
-                    write_atomic(&sub_dir, file, data)?;
+                    let unchanged = sub == ATTACHMENTS_DIR
+                        && fs::metadata(sub_dir.join(file))
+                            .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64);
+                    if !unchanged {
+                        write_atomic(&sub_dir, file, data)?;
+                    }
                 }
                 None => write_atomic(&dir, name, data)?,
             }
@@ -452,6 +457,34 @@ impl BundleWriter {
         }
         append_json_line(&path, line)?;
         Ok(true)
+    }
+
+    pub fn read_incident(&self, id: &str) -> io::Result<Incident> {
+        let dir = self.incident_dir(id)?;
+        let bytes = fs::read(dir.join(INCIDENT_FILE))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn rewrite_incident(&self, incident: &Incident) -> io::Result<()> {
+        let dir = self.incident_dir(&incident.incident_id)?;
+        let _guard = WriteGuard::new(&self.writing, &incident.incident_id);
+        if !dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no bundle for incident {}", incident.incident_id),
+            ));
+        }
+        write_atomic(&dir, INCIDENT_FILE, &pretty(incident)?)
+    }
+
+    pub fn pinned_for_boot(&self, boot_id: &str) -> bool {
+        self.scan().is_ok_and(|found| {
+            found.iter().any(|f| {
+                f.incident
+                    .as_ref()
+                    .is_some_and(|i| i.pinned && i.node.boot_id == boot_id)
+            })
+        })
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -1260,6 +1293,27 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_attachment_is_not_rewritten() {
+        use std::os::unix::fs::MetadataExt;
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+        parts.attachments = vec![dump("devcd1", 100)];
+        w.write(&parts.update()).unwrap();
+        let path = bundle_dir(state.path(), "aa-1")
+            .join("attachments")
+            .join("devcd-devcd1.bin");
+        let first = fs::metadata(&path).unwrap().ino();
+        w.write(&parts.update()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+        parts.attachments = vec![dump("devcd1", 120)];
+        w.write(&parts.update()).unwrap();
+        let grown = fs::metadata(&path).unwrap();
+        assert_ne!(grown.ino(), first);
+        assert_eq!(grown.len(), 120);
+    }
+
+    #[test]
     fn leftover_dir_is_not_an_incident() {
         let state = tempfile::tempdir().unwrap();
         let w = writer(state.path(), Config::default());
@@ -1422,5 +1476,68 @@ mod tests {
         let nested = state.path().join("var").join("state");
         let _ = writer(&nested, Config::default());
         assert!(nested.join("incidents").is_dir());
+    }
+
+    #[test]
+    fn read_incident_roundtrips_and_reports_missing() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+        w.write(&parts.update()).unwrap();
+        let got = w.read_incident("aa-1").unwrap();
+        assert_eq!(got.incident_id, "aa-1");
+        assert_eq!(got.status, IncidentStatus::Open);
+        assert_eq!(
+            w.read_incident("aa-2").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            w.read_incident("../x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn rewrite_incident_touches_only_incident_json() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
+        w.write(&parts.update()).unwrap();
+        let dir = bundle_dir(state.path(), "aa-1");
+        let ring_before = fs::read(dir.join("ring.jsonl")).unwrap();
+        let kmsg_before = fs::read(dir.join("kmsg-tail.txt")).unwrap();
+        let mut got = w.read_incident("aa-1").unwrap();
+        got.followup_count = 7;
+        w.rewrite_incident(&got).unwrap();
+        assert_eq!(w.read_incident("aa-1").unwrap().followup_count, 7);
+        assert_eq!(fs::read(dir.join("ring.jsonl")).unwrap(), ring_before);
+        assert_eq!(fs::read(dir.join("kmsg-tail.txt")).unwrap(), kmsg_before);
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        let missing = incident("aa-9", IncidentStatus::Closed, 1, false);
+        assert_eq!(
+            w.rewrite_incident(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn pinned_for_boot_matches_only_pinned_incidents_of_that_boot() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        assert!(!w.pinned_for_boot("a1b2c3d4-0000"));
+        let plain = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
+        w.write(&plain.update()).unwrap();
+        assert!(!w.pinned_for_boot("a1b2c3d4-0000"));
+        let pinned = Parts::new(incident("aa-2", IncidentStatus::Closed, 2, true));
+        w.write(&pinned.update()).unwrap();
+        assert!(w.pinned_for_boot("a1b2c3d4-0000"));
+        assert!(!w.pinned_for_boot("ffffffff-0000"));
     }
 }
