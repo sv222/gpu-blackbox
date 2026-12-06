@@ -1,18 +1,20 @@
 pub mod kmsg;
 pub mod nvml;
 pub mod periodic;
+pub mod pmsg;
 pub mod supervisor;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::classify::Bdf;
 use crate::clock::Clock;
 use crate::config::Config;
+use crate::core::engine::{PmsgState, boot8_of};
 use crate::event::{Envelope, Event};
 use crate::fs::RootFs;
 use crate::quarantine::{InFlight, Quarantine};
@@ -94,18 +96,39 @@ impl ActorKind {
 pub struct SharedTables {
     pub nvidia_minors: RwLock<BTreeMap<u32, Bdf>>,
     pub majors: RwLock<Majors>,
+    pub pmsg: Mutex<PmsgState>,
     pub boot_id: String,
     pub state_dir: Option<PathBuf>,
 }
 
 impl SharedTables {
     pub fn new(majors: Majors, boot_id: String, state_dir: Option<PathBuf>) -> Self {
+        let pmsg = PmsgState {
+            boot8: boot8_of(&boot_id),
+            seq: 0,
+            unix_s: 0,
+            gpus: Vec::new(),
+            open_incident: String::new(),
+            warnings: 0,
+        };
         SharedTables {
             nvidia_minors: RwLock::new(BTreeMap::new()),
             majors: RwLock::new(majors),
+            pmsg: Mutex::new(pmsg),
             boot_id,
             state_dir,
         }
+    }
+
+    pub fn set_pmsg(&self, state: PmsgState) {
+        *self.pmsg.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    pub fn pmsg_snapshot(&self) -> PmsgState {
+        self.pmsg
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -180,22 +203,11 @@ pub fn spawn_actor(kind: ActorKind, ctx: ActorCtx) -> JoinHandle<()> {
                 ActorKind::Ras => periodic::run_ras(&ctx),
                 ActorKind::Devcd => periodic::run_devcd(&ctx),
                 ActorKind::Nvml => nvml::run_nvml(&ctx),
-                ActorKind::Pmsg => run_pmsg(&ctx),
+                ActorKind::Pmsg => pmsg::run_pmsg(&ctx),
             }
             ctx.heartbeat.close();
         })
         .expect("actor thread spawns")
-}
-
-fn run_pmsg(ctx: &ActorCtx) {
-    idle_until_stopped(ctx);
-}
-
-fn idle_until_stopped(ctx: &ActorCtx) {
-    while !ctx.should_exit() {
-        ctx.beat();
-        thread::sleep(Duration::from_millis(SLICE_MS));
-    }
 }
 
 #[cfg(test)]
@@ -328,8 +340,9 @@ mod tests {
     }
 
     #[test]
-    fn stub_actors_beat_until_stopped_with_named_generations() {
+    fn pmsg_actors_beat_until_stopped_with_named_generations() {
         let dir = TempDir::new().unwrap();
+        crate::scan::testfs::put(dir.path(), "dev/pmsg0.rdev", "249:0\n");
         let clock = test_clock();
         let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(dir.path().to_path_buf()));
         let (ctx, _rx) = test_ctx(fs, clock.clone(), Config::default(), None);

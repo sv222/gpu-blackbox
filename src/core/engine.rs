@@ -1194,7 +1194,7 @@ fn gpus_from_environment(environment: &serde_json::Value) -> BTreeMap<Bdf, Vendo
         .unwrap_or_default()
 }
 
-fn boot8_of(boot_id: &str) -> String {
+pub(crate) fn boot8_of(boot_id: &str) -> String {
     let id: String = boot_id
         .chars()
         .filter(char::is_ascii_alphanumeric)
