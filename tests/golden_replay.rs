@@ -68,6 +68,30 @@ fn write_golden(name: &str, produced: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
+fn first_difference(golden: &[u8], produced: &[u8]) -> String {
+    let golden = String::from_utf8_lossy(golden);
+    let produced = String::from_utf8_lossy(produced);
+    let mut want = golden.lines();
+    let mut got = produced.lines();
+    let mut number = 1;
+    loop {
+        let (w, g) = (want.next(), got.next());
+        if w != g {
+            return format!(
+                "first difference at line {number}
+  golden:   {}
+  produced: {}",
+                w.unwrap_or("<end of file>"),
+                g.unwrap_or("<end of file>")
+            );
+        }
+        if w.is_none() {
+            return "files differ only in line endings or a final newline".to_string();
+        }
+        number += 1;
+    }
+}
+
 fn check_golden(name: &str) {
     let out = replay(name);
     let produced = collect(out.path());
@@ -80,10 +104,13 @@ fn check_golden(name: &str) {
     let golden_names: Vec<&String> = golden.keys().collect();
     assert_eq!(produced_names, golden_names, "{name}: file lists differ");
     for (rel, bytes) in &produced {
-        assert!(
-            bytes == &golden[rel],
-            "{name}: {rel} differs from golden (run with BLESS=1 to update)"
-        );
+        if bytes != &golden[rel] {
+            panic!(
+                "{name}: {rel} differs from golden (run with BLESS=1 to update)
+{}",
+                first_difference(&golden[rel], bytes)
+            );
+        }
     }
 }
 
@@ -212,6 +239,11 @@ fn xid79_single_has_one_closed_incident_with_pod_candidate() {
             .join("state/incidents/6f1c2a9e-2001/environment.json"),
     );
     assert_eq!(environment["daemon_version"], "replay");
+    assert!(
+        environment["config_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 16)
+    );
     assert_no_gpu_access_after(out.path(), "0000:3b:00.0", 1);
 }
 
@@ -222,6 +254,10 @@ fn xid45_storm_is_one_incident_dir() {
     let incident = only_incident(out.path());
     assert_eq!(incident["status"], "closed");
     assert_eq!(triggers(&incident).len(), 40);
+    let quarantine = incident["quarantine"].as_array().unwrap();
+    assert_eq!(quarantine.len(), 4, "{quarantine:?}");
+    assert!(quarantine.iter().all(|q| q["until"] == "incident"));
+    assert!(quarantine.iter().all(|q| q["reason"] == "nvidia_xid:74"));
 }
 
 #[test]
@@ -296,4 +332,38 @@ fn state_seed_is_copied_before_the_run() {
     let out = TempDir::new().unwrap();
     run_scenario(dir.path(), out.path()).unwrap();
     assert!(out.path().join("state/marker/file").is_file());
+}
+
+#[test]
+fn existing_output_without_marker_is_not_deleted() {
+    let toml = format!("{HEAD}[[step]]\nat_ms = 0\nend = true\n");
+    let dir = write_scenario(&toml, XID79_LINE);
+    let out = TempDir::new().unwrap();
+    fs::create_dir_all(out.path().join("state")).unwrap();
+    fs::write(out.path().join("state/precious"), "keep").unwrap();
+    assert!(run_scenario(dir.path(), out.path()).is_err());
+    assert_eq!(
+        fs::read_to_string(out.path().join("state/precious")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn rerun_over_its_own_output_replaces_it() {
+    let toml = format!("{HEAD}[[step]]\nat_ms = 1000\nkmsg = \"kmsg/x.txt\"\n");
+    let dir = write_scenario(&toml, XID79_LINE);
+    let out = TempDir::new().unwrap();
+    run_scenario(dir.path(), out.path()).unwrap();
+    fs::write(out.path().join("state/stale"), "x").unwrap();
+    run_scenario(dir.path(), out.path()).unwrap();
+    assert!(!out.path().join("state/stale").exists());
+    assert_eq!(incident_ids(out.path()).len(), 1);
+}
+
+#[test]
+fn mismatch_message_names_line_and_both_texts() {
+    let message = first_difference(b"a\nb\nc\n", b"a\nX\nc\n");
+    assert!(message.contains("line 2"), "{message}");
+    assert!(message.contains("golden:   b"), "{message}");
+    assert!(message.contains("produced: X"), "{message}");
 }

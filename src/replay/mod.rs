@@ -18,7 +18,7 @@ use crate::kmsg::{LineFramer, parse_record};
 use crate::quarantine::{InFlight, Quarantine};
 use crate::scan::devcd::{DevcdDump, failing_bdf, list_devcd, read_devcd_guarded};
 use crate::scan::devices::{Majors, parse_proc_devices};
-use crate::scan::node::{read_environment, read_node};
+use crate::scan::node::{build_environment, read_node, with_build_info};
 use crate::scan::nvidia::{NvidiaTable, read_nvidia};
 use crate::scan::proc::{ScanCtx, scan_processes};
 use crate::scan::ras::read_ras;
@@ -28,6 +28,9 @@ use scenario::{Action, NvmlStep, Scenario, Step};
 const SHARED_DIR: &str = "_shared";
 const STATE_DIR: &str = "state";
 const ACCESS_LOG: &str = "access.log";
+const MARKER_FILE: &str = ".replay-output";
+const MARKER_BODY: &str = "gpu-blackbox replay output
+";
 const REPLAY_VERSION: &str = "replay";
 const DEFAULT_HOSTNAME: &str = "replay";
 const UNKNOWN_KERNEL: &str = "unknown";
@@ -162,6 +165,7 @@ fn bootstrap(
     dir: &Path,
     scenario: &Scenario,
     steps: &[Step],
+    cfg: &Config,
 ) -> Result<(NodeInfo, serde_json::Value), ReplayError> {
     let first_root = steps.iter().find_map(|s| match &s.action {
         Action::Snapshot(root) => Some(root),
@@ -171,7 +175,10 @@ fn bootstrap(
         Some(root) => {
             let fs = FixtureFs::new(resolve(dir, root)?);
             let table = read_nvidia(&fs, &Quarantine::new(), &InFlight::new(), None);
-            (read_node(&fs), read_environment(&fs, table.as_ref()))
+            (
+                read_node(&fs),
+                build_environment(&fs, table.as_ref(), cfg, REPLAY_VERSION),
+            )
         }
         None => (
             NodeInfo {
@@ -179,12 +186,15 @@ fn bootstrap(
                 boot_id: String::new(),
                 kernel: UNKNOWN_KERNEL.to_string(),
             },
-            serde_json::json!({ "kernel": UNKNOWN_KERNEL, "gpus": [] }),
+            with_build_info(
+                serde_json::json!({ "kernel": UNKNOWN_KERNEL, "gpus": [] }),
+                REPLAY_VERSION,
+                cfg,
+            ),
         ),
     };
     node.boot_id = scenario.boot_id.clone();
     environment["boot_id"] = serde_json::Value::String(scenario.boot_id.clone());
-    environment["daemon_version"] = serde_json::Value::String(REPLAY_VERSION.to_string());
     Ok((node, environment))
 }
 
@@ -326,6 +336,25 @@ impl Runner<'_> {
     }
 }
 
+fn prepare_out(out: &Path, state_dir: &Path, access_path: &Path) -> Result<(), ReplayError> {
+    let marker = out.join(MARKER_FILE);
+    let existing = state_dir.exists() || access_path.exists();
+    if existing && !marker.is_file() {
+        return Err(ReplayError::Invalid(format!(
+            "{} has earlier output that this runner did not create (no {MARKER_FILE}), refusing to delete it",
+            out.display()
+        )));
+    }
+    if state_dir.exists() {
+        fs::remove_dir_all(state_dir).map_err(io_err(state_dir))?;
+    }
+    if access_path.exists() {
+        fs::remove_file(access_path).map_err(io_err(access_path))?;
+    }
+    fs::create_dir_all(state_dir).map_err(io_err(state_dir))?;
+    fs::write(&marker, MARKER_BODY).map_err(io_err(&marker))
+}
+
 pub fn run_scenario(dir: &Path, out: &Path) -> Result<(), ReplayError> {
     let scenario = Scenario::load(dir)?;
     let steps = scenario.steps()?;
@@ -339,20 +368,14 @@ pub fn run_scenario(dir: &Path, out: &Path) -> Result<(), ReplayError> {
     };
     cfg.period_ms = scenario.period_ms;
 
+    let (node, environment) = bootstrap(dir, &scenario, &steps, &cfg)?;
     let state_dir = out.join(STATE_DIR);
     let access_path = out.join(ACCESS_LOG);
-    if state_dir.exists() {
-        fs::remove_dir_all(&state_dir).map_err(io_err(&state_dir))?;
-    }
-    if access_path.exists() {
-        fs::remove_file(&access_path).map_err(io_err(&access_path))?;
-    }
-    fs::create_dir_all(&state_dir).map_err(io_err(&state_dir))?;
+    prepare_out(out, &state_dir, &access_path)?;
     if let Some(seed) = &scenario.state_seed {
         copy_tree(&resolve(dir, seed)?, &state_dir)?;
     }
 
-    let (node, environment) = bootstrap(dir, &scenario, &steps)?;
     let writer = BundleWriter::new(state_dir.clone(), &cfg).map_err(io_err(&state_dir))?;
     writer
         .mark_interrupted_on_startup()
