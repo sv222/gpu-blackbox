@@ -17,4 +17,5 @@ pub trait RootFs: Send + Sync {
     fn open_read(&self, path: &str) -> io::Result<std::fs::File>;
     fn open_rw(&self, path: &str) -> io::Result<std::fs::File>;
     fn open_append(&self, path: &str) -> io::Result<std::fs::File>;
+    fn open_write_existing(&self, path: &str) -> io::Result<std::fs::File>;
 }

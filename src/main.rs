@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use gpu_blackbox::clock::{Clock, RealClock};
 use gpu_blackbox::config::Config;
@@ -129,7 +129,11 @@ fn main() -> ExitCode {
             print!("{}", schema_json());
             Ok(ExitCode::SUCCESS)
         }
-        None => Ok(ExitCode::SUCCESS),
+        None => {
+            let _ = Cli::command().print_help();
+            println!();
+            Ok(ExitCode::from(2))
+        }
     };
     result.unwrap_or_else(|message| {
         eprintln!("error: {message}");

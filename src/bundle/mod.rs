@@ -75,6 +75,18 @@ pub struct WriteOutcome {
     pub truncated: Vec<String>,
 }
 
+#[derive(Debug)]
+pub struct BundleFailure {
+    pub id: String,
+    pub error: io::Error,
+}
+
+#[derive(Debug, Default)]
+pub struct Sweep {
+    pub ids: Vec<String>,
+    pub failures: Vec<BundleFailure>,
+}
+
 struct Found {
     id: String,
     dir: PathBuf,
@@ -473,9 +485,9 @@ impl BundleWriter {
         Ok(found)
     }
 
-    pub fn mark_interrupted_on_startup(&self) -> io::Result<Vec<String>> {
+    pub fn mark_interrupted_on_startup(&self) -> io::Result<Sweep> {
         self.cleanup_leftovers();
-        let mut changed = Vec::new();
+        let mut sweep = Sweep::default();
         for f in self.scan()? {
             let Some(mut incident) = f.incident else {
                 continue;
@@ -484,10 +496,14 @@ impl BundleWriter {
                 continue;
             }
             incident.status = IncidentStatus::Interrupted;
-            write_atomic(&f.dir, INCIDENT_FILE, &pretty(&incident)?)?;
-            changed.push(f.id);
+            let written =
+                pretty(&incident).and_then(|body| write_atomic(&f.dir, INCIDENT_FILE, &body));
+            match written {
+                Ok(()) => sweep.ids.push(f.id),
+                Err(error) => sweep.failures.push(BundleFailure { id: f.id, error }),
+            }
         }
-        Ok(changed)
+        Ok(sweep)
     }
 
     pub fn unreadable_incidents(&self) -> io::Result<Vec<String>> {
@@ -499,7 +515,7 @@ impl BundleWriter {
             .collect())
     }
 
-    pub fn rotate(&self) -> io::Result<Vec<String>> {
+    pub fn rotate(&self) -> io::Result<Sweep> {
         struct Entry {
             id: String,
             dir: PathBuf,
@@ -541,8 +557,7 @@ impl BundleWriter {
         }
         incidents.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
 
-        let mut removed = Vec::new();
-        let mut first_err = None;
+        let mut sweep = Sweep::default();
         let leftover_count = leftovers.len();
         for (idx, e) in leftovers.into_iter().chain(incidents).enumerate() {
             if count <= self.cfg_limits.max_incidents && total <= self.cfg_limits.max_total_bytes {
@@ -554,17 +569,12 @@ impl BundleWriter {
                         count -= 1;
                     }
                     total = total.saturating_sub(e.bytes);
-                    removed.push(e.id);
+                    sweep.ids.push(e.id);
                 }
-                Err(err) => {
-                    first_err.get_or_insert(err);
-                }
+                Err(error) => sweep.failures.push(BundleFailure { id: e.id, error }),
             }
         }
-        match first_err {
-            Some(err) if removed.is_empty() => Err(err),
-            _ => Ok(removed),
-        }
+        Ok(sweep)
     }
 
     pub fn append_suppressed(&self, line: &serde_json::Value) -> io::Result<()> {
@@ -1025,7 +1035,7 @@ mod tests {
         let ring_before = fs::read(bundle_dir(state.path(), "aa-1").join("ring.jsonl")).unwrap();
         let closed_before =
             fs::read(bundle_dir(state.path(), "aa-2").join("incident.json")).unwrap();
-        let changed = w.mark_interrupted_on_startup().unwrap();
+        let changed = w.mark_interrupted_on_startup().unwrap().ids;
         assert_eq!(changed, ["aa-1"]);
         assert_eq!(
             read_incident(state.path(), "aa-1").status,
@@ -1036,7 +1046,64 @@ mod tests {
         let closed_after =
             fs::read(bundle_dir(state.path(), "aa-2").join("incident.json")).unwrap();
         assert_eq!(closed_before, closed_after);
-        assert!(w.mark_interrupted_on_startup().unwrap().is_empty());
+        assert!(w.mark_interrupted_on_startup().unwrap().ids.is_empty());
+    }
+
+    #[test]
+    fn interrupted_marking_continues_after_a_failed_write() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        for id in ["aa-1", "aa-2"] {
+            let parts = Parts::new(incident(id, IncidentStatus::Open, 1, false));
+            w.write(&parts.update()).unwrap();
+        }
+        let locked = bundle_dir(state.path(), "aa-1");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let sweep = w.mark_interrupted_on_startup().unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sweep.ids, ["aa-2"]);
+        assert_eq!(sweep.failures.len(), 1);
+        assert_eq!(sweep.failures[0].id, "aa-1");
+        assert_eq!(
+            read_incident(state.path(), "aa-2").status,
+            IncidentStatus::Interrupted
+        );
+        assert_eq!(
+            read_incident(state.path(), "aa-1").status,
+            IncidentStatus::Open
+        );
+    }
+
+    #[test]
+    fn rotation_reports_failures_next_to_removed_ids() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_incidents: 1,
+                ..Config::default()
+            },
+        );
+        for (id, opened) in [("aa-1", 1), ("aa-2", 2), ("aa-3", 3)] {
+            let parts = Parts::new(incident(id, IncidentStatus::Closed, opened, false));
+            w.write(&parts.update()).unwrap();
+        }
+        let blocker = state.path().join("incidents/aa-1.removing/inner");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("file"), "x").unwrap();
+        fs::set_permissions(&blocker, fs::Permissions::from_mode(0o555)).unwrap();
+        let sweep = w.rotate().unwrap();
+        fs::set_permissions(&blocker, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sweep.ids, ["aa-2", "aa-3"]);
+        assert_eq!(sweep.failures.len(), 1);
+        assert_eq!(sweep.failures[0].id, "aa-1");
+        assert!(w.exists("aa-1"));
     }
 
     #[test]
@@ -1059,13 +1126,13 @@ mod tests {
             let parts = Parts::new(incident(id, status, opened, pinned));
             w.write(&parts.update()).unwrap();
         }
-        let removed = w.rotate().unwrap();
+        let removed = w.rotate().unwrap().ids;
         assert_eq!(removed, ["aa-3", "aa-4"]);
         assert!(w.exists("aa-1"));
         assert!(w.exists("aa-2"));
         assert!(!w.exists("aa-3"));
         assert!(!bundle_dir(state.path(), "aa-3").exists());
-        assert!(w.rotate().unwrap().is_empty());
+        assert!(w.rotate().unwrap().ids.is_empty());
     }
 
     #[test]
@@ -1082,7 +1149,7 @@ mod tests {
             let parts = Parts::new(incident(id, IncidentStatus::Closed, opened, false));
             w.write(&parts.update()).unwrap();
         }
-        assert_eq!(w.rotate().unwrap(), ["aa-1", "aa-3"]);
+        assert_eq!(w.rotate().unwrap().ids, ["aa-1", "aa-3"]);
     }
 
     #[test]
@@ -1106,7 +1173,7 @@ mod tests {
             p.attachments = vec![dump("devcd1", 5000)];
             w.write(&p.update()).unwrap();
         }
-        assert_eq!(w.rotate().unwrap(), ["aa-1"]);
+        assert_eq!(w.rotate().unwrap().ids, ["aa-1"]);
     }
 
     #[test]
@@ -1126,7 +1193,7 @@ mod tests {
             let parts = Parts::new(incident(id, status, 1, pinned));
             w.write(&parts.update()).unwrap();
         }
-        assert!(w.rotate().unwrap().is_empty());
+        assert!(w.rotate().unwrap().ids.is_empty());
         assert!(w.exists("aa-1") && w.exists("aa-2"));
     }
 
@@ -1152,7 +1219,7 @@ mod tests {
             w.write(&parts.update()).unwrap();
         }
         assert_eq!(w.unreadable_incidents().unwrap(), ["bb-1", "bb-2"]);
-        assert!(w.mark_interrupted_on_startup().unwrap().is_empty());
+        assert!(w.mark_interrupted_on_startup().unwrap().ids.is_empty());
         assert!(missing.join("ring.jsonl").exists());
         assert_eq!(
             fs::read(garbage.join("incident.json")).unwrap(),
@@ -1226,7 +1293,7 @@ mod tests {
             vec![0u8; 60_000],
         )
         .unwrap();
-        assert_eq!(w.rotate().unwrap(), ["bb-1"]);
+        assert_eq!(w.rotate().unwrap().ids, ["bb-1"]);
         assert!(!leftover.exists());
         assert!(w.exists("aa-1"));
     }
@@ -1246,7 +1313,7 @@ mod tests {
             w.write(&parts.update()).unwrap();
         }
         fs::create_dir_all(bundle_dir(state.path(), "bb-1")).unwrap();
-        assert_eq!(w.rotate().unwrap(), ["bb-1", "aa-1"]);
+        assert_eq!(w.rotate().unwrap().ids, ["bb-1", "aa-1"]);
     }
 
     #[test]
@@ -1262,10 +1329,10 @@ mod tests {
         fs::create_dir_all(bundle_dir(state.path(), "bb-1")).unwrap();
         fs::write(bundle_dir(state.path(), "bb-1").join("ring.jsonl"), "x\n").unwrap();
         let guard = WriteGuard::new(&w.writing, "bb-1");
-        assert!(w.rotate().unwrap().is_empty());
+        assert!(w.rotate().unwrap().ids.is_empty());
         assert!(bundle_dir(state.path(), "bb-1").exists());
         drop(guard);
-        assert_eq!(w.rotate().unwrap(), ["bb-1"]);
+        assert_eq!(w.rotate().unwrap().ids, ["bb-1"]);
     }
 
     #[test]
@@ -1282,7 +1349,7 @@ mod tests {
             let parts = Parts::new(incident(id, IncidentStatus::Closed, opened, false));
             w.write(&parts.update()).unwrap();
         }
-        assert_eq!(w.rotate().unwrap(), ["aa-1"]);
+        assert_eq!(w.rotate().unwrap().ids, ["aa-1"]);
         let names: Vec<String> = fs::read_dir(state.path().join("incidents"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -1327,7 +1394,7 @@ mod tests {
         let w = writer_with_bundle(state.path());
         let (removing, tmp, att_tmp) = plant_crash_leftovers(state.path());
         assert!(w.unreadable_incidents().unwrap().is_empty());
-        assert!(w.rotate().unwrap().is_empty());
+        assert!(w.rotate().unwrap().ids.is_empty());
         assert!(removing.exists());
         w.mark_interrupted_on_startup().unwrap();
         assert!(!removing.exists() && !tmp.exists() && !att_tmp.exists());
