@@ -13,6 +13,7 @@ use crate::quarantine::{InFlight, QEntry, Quarantine, Target};
 
 const CHECK_EVERY_MS: u64 = 1000;
 const STOP_POLL_MS: u64 = 100;
+const NVML_OPEN_GRACE_MS: u64 = 120_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SupervisorAction {
@@ -51,6 +52,9 @@ impl Supervisor {
     }
 
     pub fn register(&mut self, kind: ActorKind, hb: Heartbeat, inflight: InFlight) {
+        if kind == ActorKind::Nvml {
+            hb.begin_grace();
+        }
         hb.beat(self.clock.now().mono_us / 1000);
         self.actors.push(Watched {
             kind,
@@ -72,7 +76,12 @@ impl Supervisor {
             if w.heartbeat.is_closed() {
                 continue;
             }
-            if now_ms.saturating_sub(last) <= self.threshold_ms {
+            let threshold = if w.heartbeat.in_grace() {
+                self.threshold_ms.max(NVML_OPEN_GRACE_MS)
+            } else {
+                self.threshold_ms
+            };
+            if now_ms.saturating_sub(last) <= threshold {
                 self.actors.push(w);
                 continue;
             }
@@ -332,6 +341,61 @@ mod tests {
         clock.advance_ms(60_000);
         assert!(sup.check().is_empty());
         assert_eq!(sup.leaked(), 0);
+    }
+
+    #[test]
+    fn nvml_actor_in_open_grace_is_not_stalled_before_120s() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
+        assert!(hb.in_grace());
+        clock.advance_ms(119_000);
+        assert!(sup.check().is_empty());
+        assert!(!hb.is_closed());
+        clock.advance_ms(2_000);
+        let actions = sup.check();
+        assert_eq!(actions.len(), 1);
+        assert!(hb.is_closed());
+    }
+
+    #[test]
+    fn nvml_grace_never_shortens_a_longer_threshold() {
+        let cfg = Config {
+            stall_min_ms: 200_000,
+            ..period_5s(4)
+        };
+        let (clock, _q, mut sup) = setup(cfg);
+        sup.register(ActorKind::Nvml, Heartbeat::default(), InFlight::new());
+        clock.advance_ms(199_000);
+        assert!(sup.check().is_empty());
+        clock.advance_ms(2_000);
+        assert_eq!(sup.check().len(), 1);
+    }
+
+    #[test]
+    fn nvml_after_open_uses_normal_threshold() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
+        clock.advance_ms(60_000);
+        assert!(sup.check().is_empty());
+        hb.beat(clock.now().mono_us / 1000);
+        hb.end_grace();
+        assert!(!hb.in_grace());
+        clock.advance_ms(14_000);
+        assert!(sup.check().is_empty());
+        clock.advance_ms(2_000);
+        assert_eq!(sup.check().len(), 1);
+    }
+
+    #[test]
+    fn other_actors_get_no_open_grace() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Kmsg, hb.clone(), InFlight::new());
+        assert!(!hb.in_grace());
+        clock.advance_ms(16_000);
+        assert_eq!(sup.check().len(), 1);
     }
 
     #[test]
