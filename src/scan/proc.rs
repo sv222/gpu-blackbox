@@ -752,6 +752,10 @@ mod tests {
         fn open_append(&self, path: &str) -> io::Result<std::fs::File> {
             self.inner.open_append(path)
         }
+
+        fn open_write_existing(&self, path: &str) -> io::Result<std::fs::File> {
+            self.inner.open_write_existing(path)
+        }
     }
 
     #[test]
