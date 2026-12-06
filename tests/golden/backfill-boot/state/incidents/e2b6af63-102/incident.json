@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "incident_id": "e2b6af63-102",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 0,
+    "wall_ms": 1765180800000
+  },
+  "closed_at": {
+    "mono_us": 0,
+    "wall_ms": 1765180800000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "e2b6af63-0000-4000-8000-000000000008",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
+      "code": 79,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 102,
+      "kmsg_ts_usec": 3200000,
+      "received_at": {
+        "mono_us": 0,
+        "wall_ms": 1765180800000
+      },
+      "event_time_us": 3200000,
+      "backfilled": true,
+      "raw": [
+        "4,102,3200000,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 0,
+    "post_count": 0,
+    "period_ms": 5000,
+    "first_at": null,
+    "last_at": null
+  },
+  "attribution": {
+    "candidates": [],
+    "unattributed": [
+      {
+        "gpu": "0000:3b:00.0",
+        "reason": "no process held this GPU in the pre-fault window"
+      }
+    ]
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 1258
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 248
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 0
+    }
+  ]
+}

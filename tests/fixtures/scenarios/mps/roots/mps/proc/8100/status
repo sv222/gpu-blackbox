@@ -1,0 +1,9 @@
+Name:	nvidia-cuda-mps
+Umask:	0022
+State:	S (sleeping)
+Tgid:	8100
+Ngid:	0
+Pid:	8100
+PPid:	1
+TracerPid:	0
+NSpid:	8100

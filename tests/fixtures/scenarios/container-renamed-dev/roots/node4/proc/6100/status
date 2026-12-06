@@ -1,0 +1,9 @@
+Name:	cuda-app
+Umask:	0022
+State:	S (sleeping)
+Tgid:	6100
+Ngid:	0
+Pid:	6100
+PPid:	1
+TracerPid:	0
+NSpid:	6100	12

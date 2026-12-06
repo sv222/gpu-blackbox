@@ -1,0 +1,9 @@
+Name:	bash
+Umask:	0022
+State:	S (sleeping)
+Tgid:	7300
+Ngid:	0
+Pid:	7300
+PPid:	1
+TracerPid:	0
+NSpid:	7300

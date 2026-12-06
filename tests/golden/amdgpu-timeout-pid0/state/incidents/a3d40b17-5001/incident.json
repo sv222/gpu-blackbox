@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "incident_id": "a3d40b17-5001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:c1:00.0",
+      "reason": "amd_ring_timeout",
+      "until": "until_recovery"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 17000000,
+    "wall_ms": 1765180817000
+  },
+  "closed_at": {
+    "mono_us": 30000000,
+    "wall_ms": 1765180830000
+  },
+  "node": {
+    "hostname": "amd-node-01",
+    "boot_id": "a3d40b17-0000-4000-8000-000000000004",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "amd_ring_timeout",
+        "ring": "sdma0"
+      },
+      "code": null,
+      "gpu_bdf": "0000:c1:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 5001,
+      "kmsg_ts_usec": 16998039,
+      "received_at": {
+        "mono_us": 17000000,
+        "wall_ms": 1765180817000
+      },
+      "event_time_us": 16998039,
+      "backfilled": false,
+      "raw": [
+        "3,5001,16998039,-;amdgpu 0000:c1:00.0: [drm:amdgpu_job_timedout [amdgpu]] *ERROR* ring sdma0 timeout, signaled seq=23, emitted seq=25\n SUBSYSTEM=pci\n DEVICE=+pci:0000:c1:00.0",
+        "3,5002,16998482,-;[drm:amdgpu_job_timedout [amdgpu]] *ERROR* Process information: process  pid 0 thread  pid 0"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "amd_reset_begin"
+      },
+      "code": null,
+      "gpu_bdf": "0000:c1:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 5003,
+      "kmsg_ts_usec": 16998820,
+      "received_at": {
+        "mono_us": 17000000,
+        "wall_ms": 1765180817000
+      },
+      "event_time_us": 16998820,
+      "backfilled": false,
+      "raw": [
+        "6,5003,16998820,-;amdgpu 0000:c1:00.0: amdgpu: GPU reset begin!\n SUBSYSTEM=pci\n DEVICE=+pci:0000:c1:00.0"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 4,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 30000000,
+      "wall_ms": 1765180830000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 7100,
+        "comm": "python3",
+        "cmdline": [
+          "python3"
+        ],
+        "container_id": "aaaa456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "7a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d",
+        "gpu_bdf": "0000:c1:00.0",
+        "vram_bytes": 2147483648,
+        "engines": {
+          "gfx": 9000000000
+        },
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 15000000,
+          "wall_ms": 1765180815000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 7200,
+        "comm": "Xorg",
+        "cmdline": [
+          "/usr/lib/xorg/Xorg"
+        ],
+        "container_id": null,
+        "pod_uid": null,
+        "gpu_bdf": "0000:c1:00.0",
+        "vram_bytes": 134217728,
+        "engines": {
+          "gfx": 400000000
+        },
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 15000000,
+          "wall_ms": 1765180815000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 195
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 391
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 10151
+    }
+  ]
+}

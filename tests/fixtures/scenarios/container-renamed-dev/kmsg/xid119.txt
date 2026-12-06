@@ -1,0 +1,2 @@
+# source: https://docs.nvidia.com/deploy/xid-errors/index.html (Xid 119 text), line shape as in the other Xid fixtures, timestamp and seq made up
+4,7001,16998120,-;NVRM: Xid (PCI:0000:5e:00): 119, Timeout waiting for RPC from GPU3 GSP! Expected function 76 (GSP_RM_CONTROL) (0x20800a4c 0x4).

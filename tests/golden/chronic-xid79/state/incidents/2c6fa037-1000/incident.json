@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "incident_id": "2c6fa037-1000",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 359,
+  "last_followup_at": {
+    "mono_us": 7221998000,
+    "wall_ms": 1765188021998
+  },
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 42000000,
+    "wall_ms": 1765180842000
+  },
+  "closed_at": {
+    "mono_us": 60000000,
+    "wall_ms": 1765180860000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "2c6fa037-0000-4000-8000-000000000010",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
+      "code": 79,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 1000,
+      "kmsg_ts_usec": 41998120,
+      "received_at": {
+        "mono_us": 42000000,
+        "wall_ms": 1765180842000
+      },
+      "event_time_us": 41998120,
+      "backfilled": false,
+      "raw": [
+        "4,1000,41998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 3,
+    "post_count": 1,
+    "period_ms": 20000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 60000000,
+      "wall_ms": 1765180860000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 40000000,
+          "wall_ms": 1765180840000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 5
+      }
+    ],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 78
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 7351
+    }
+  ]
+}

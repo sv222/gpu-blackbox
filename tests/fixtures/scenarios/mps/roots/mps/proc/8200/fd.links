@@ -1,0 +1,3 @@
+3 195:255 /dev/nvidiactl
+4 235:0 /dev/nvidia-uvm
+5 0:0 socket:[80001]
