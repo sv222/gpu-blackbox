@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::bundle::{BundleUpdate, BundleWriter};
 use crate::classify::{
@@ -32,7 +32,13 @@ const US: u64 = 1_000_000;
 const SOURCE_KMSG: &str = "kmsg";
 const SOURCE_NVML: &str = "nvml";
 
-type Placement = Option<(String, usize)>;
+#[derive(Clone, Debug)]
+enum Placement {
+    Incident(String, usize),
+    Followup(String),
+    Suppressed(Option<String>),
+    Dropped,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PmsgState {
@@ -72,6 +78,8 @@ struct OpenState {
     ring: Vec<RingEntry>,
     ring_redactions: BTreeMap<String, u64>,
     attachments: Vec<DevcdDump>,
+    backfilled: bool,
+    dirty: bool,
 }
 
 impl OpenState {
@@ -105,6 +113,7 @@ pub struct Engine {
     redactor: Redactor,
     coalescer: Coalescer,
     ring: Ring,
+    post_cap: usize,
     tick_seq: u64,
     kmsg_tail: VecDeque<String>,
     kmsg_counter: u64,
@@ -123,6 +132,10 @@ pub struct Engine {
     open: Option<OpenState>,
     skipped_open: Option<String>,
     last_stamp: Stamp,
+    #[cfg(test)]
+    bundle_writes: u64,
+    #[cfg(test)]
+    fail_next_persist: bool,
 }
 
 impl Engine {
@@ -139,7 +152,8 @@ impl Engine {
         if writer.pinned_for_boot(&node.boot_id) {
             coalescer.pin_taken();
         }
-        let ring = Ring::new(Ring::capacity_for(cfg.ring_seconds, cfg.period_ms));
+        let post_cap = Ring::capacity_for(cfg.ring_seconds, cfg.period_ms);
+        let ring = Ring::new(post_cap);
         let known = gpus_from_environment(&environment);
         Engine {
             cfg,
@@ -151,6 +165,7 @@ impl Engine {
             redactor,
             coalescer,
             ring,
+            post_cap,
             tick_seq: 0,
             kmsg_tail: VecDeque::new(),
             kmsg_counter: 0,
@@ -172,6 +187,10 @@ impl Engine {
                 mono_us: 0,
                 wall_ms: 0,
             },
+            #[cfg(test)]
+            bundle_writes: 0,
+            #[cfg(test)]
+            fail_next_persist: false,
         }
     }
 
@@ -393,7 +412,7 @@ impl Engine {
         } else if let Some(timeout) = state.incident.triggers.get_mut(pending.index) {
             timeout.raw.push(line);
         }
-        self.write_open();
+        state.dirty = true;
     }
 
     fn on_nvml(&mut self, at: Stamp, event: NvmlEvent) {
@@ -517,7 +536,9 @@ impl Engine {
             },
             !stall.replaced,
         );
-        self.write_open();
+        if let Some(state) = &mut self.open {
+            state.dirty = true;
+        }
     }
 
     fn on_tick(&mut self, at: Stamp) {
@@ -531,7 +552,10 @@ impl Engine {
             nvidia: part_of(&self.nvidia, at, period_ms),
             ras: part_of(&self.ras, at, period_ms),
         };
-        if let Some(state) = &mut self.open {
+        if let Some(state) = &mut self.open
+            && !state.backfilled
+            && state.ring.len() - state.pre.len() < self.post_cap
+        {
             let post = RingEntry {
                 phase: Phase::Post,
                 ..entry.clone()
@@ -542,6 +566,9 @@ impl Engine {
         self.ring.push(entry);
         let actions = self.coalescer.on_time(at.mono_us, false);
         self.apply(at, actions, None);
+        if self.open.as_ref().is_some_and(|s| s.dirty) {
+            self.write_open();
+        }
     }
 
     fn dispatch_trigger(
@@ -566,12 +593,15 @@ impl Engine {
         );
         self.remember(at, &rec, &placement);
         if matches!(rec.kind, TriggerKind::AmdRingTimeout { .. }) {
-            self.pending_timeout = placement.map(|(id, index)| PendingTimeout {
-                counter: self.kmsg_counter,
-                gpu: rec.gpu_bdf.clone(),
-                id,
-                index,
-            });
+            self.pending_timeout = match placement {
+                Placement::Incident(id, index) => Some(PendingTimeout {
+                    counter: self.kmsg_counter,
+                    gpu: rec.gpu_bdf.clone(),
+                    id,
+                    index,
+                }),
+                _ => None,
+            };
         }
     }
 
@@ -592,22 +622,33 @@ impl Engine {
         found.sources.push(source.to_string());
         found.sources.sort();
         let sources = found.sources.clone();
-        let Some((id, index)) = found.placement.clone() else {
-            return true;
-        };
-        let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) else {
-            return true;
-        };
-        if let Some(existing) = state.incident.triggers.get_mut(index) {
-            existing.source = sources;
-            existing.raw.extend(rec.raw.iter().cloned());
-            if source == SOURCE_KMSG {
-                existing.kind = rec.kind.clone();
-                existing.kmsg_seq = rec.kmsg_seq;
-                existing.kmsg_ts_usec = rec.kmsg_ts_usec;
+        let placement = found.placement.clone();
+        match placement {
+            Placement::Incident(id, index) => {
+                let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id)
+                else {
+                    self.followup(at, &id, rec, None);
+                    return true;
+                };
+                if let Some(existing) = state.incident.triggers.get_mut(index) {
+                    existing.source = sources;
+                    existing.raw.extend(rec.raw.iter().cloned());
+                    if source == SOURCE_KMSG {
+                        existing.kind = rec.kind.clone();
+                        existing.kmsg_seq = rec.kmsg_seq;
+                        existing.kmsg_ts_usec = rec.kmsg_ts_usec;
+                    }
+                }
+                state.dirty = true;
             }
+            Placement::Followup(id) => {
+                self.followup(at, &id, rec, None);
+            }
+            Placement::Suppressed(joined) => {
+                self.suppress(at, joined, rec, None);
+            }
+            Placement::Dropped => {}
         }
-        self.write_open();
         true
     }
 
@@ -643,16 +684,15 @@ impl Engine {
             seq_hint,
         };
         let actions = self.coalescer.on_trigger(&incoming);
-        self.add_quarantine(at, &sub, &actions);
         self.apply(at, actions, Some(sub))
     }
 
-    fn add_quarantine(&self, at: Stamp, sub: &Submission, actions: &[Action]) {
+    fn add_quarantine(&self, at: Stamp, sub: &Submission, action: &Action) {
         if sub.scope == QuarantineScope::None {
             return;
         }
-        let joined = match actions.last() {
-            Some(Action::Open { id, .. } | Action::Append { id })
+        let joined = match action {
+            Action::Open { id, .. } | Action::Append { id }
                 if self.coalescer.open_id() == Some(id.as_str()) =>
             {
                 Some(id.clone())
@@ -691,9 +731,14 @@ impl Engine {
     }
 
     fn apply(&mut self, at: Stamp, actions: Vec<Action>, mut sub: Option<Submission>) -> Placement {
-        let mut placement = None;
+        let mut placement = Placement::Dropped;
         let mut closed = false;
         for action in actions {
+            if !matches!(action, Action::Close { .. })
+                && let Some(s) = &sub
+            {
+                self.add_quarantine(at, s, &action);
+            }
             match action {
                 Action::Close { id } => {
                     self.close_incident(&id, at);
@@ -716,12 +761,12 @@ impl Engine {
                 }
                 Action::Followup { id } => {
                     if let Some(s) = sub.take() {
-                        self.followup(at, &id, s);
+                        placement = self.followup(at, &id, &s.rec, s.attachment.as_ref());
                     }
                 }
                 Action::Suppress => {
                     if let Some(s) = sub.take() {
-                        self.suppress(at, None, s);
+                        placement = self.suppress(at, None, &s.rec, s.attachment.as_ref());
                     }
                 }
             }
@@ -749,8 +794,9 @@ impl Engine {
             );
             self.skipped_open = Some(id);
             self.note_dropped_attachment(at, sub.attachment.as_ref());
-            return None;
+            return Placement::Dropped;
         }
+        let backfilled = sub.rec.backfilled;
         let pre = self.ring.entries();
         let mut ring_redactions = BTreeMap::new();
         let ring: Vec<RingEntry> = pre
@@ -791,45 +837,48 @@ impl Engine {
             ring,
             ring_redactions,
             attachments: Vec::new(),
+            backfilled,
+            dirty: false,
         };
         if let Some(dump) = sub.attachment {
             state.absorb(dump);
         }
         self.open = Some(state);
         self.write_open();
-        Some((id, 0))
+        Placement::Incident(id, 0)
     }
 
     fn append(&mut self, at: Stamp, id: String, sub: Submission) -> Placement {
         if self.skipped_open.as_deref() == Some(id.as_str()) {
             self.note_dropped_attachment(at, sub.attachment.as_ref());
-            return None;
+            return Placement::Dropped;
         }
-        let is_open = self
-            .open
-            .as_ref()
-            .is_some_and(|s| s.incident.incident_id == id);
-        if !is_open {
-            self.suppress(at, Some(id), sub);
-            return None;
-        }
-        let state = self.open.as_mut()?;
+        let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) else {
+            return self.suppress(at, Some(id), &sub.rec, sub.attachment.as_ref());
+        };
         state.incident.triggers.push(sub.rec);
         let index = state.incident.triggers.len() - 1;
         if let Some(dump) = sub.attachment {
             state.absorb(dump);
         }
-        self.write_open();
-        Some((id, index))
+        state.dirty = true;
+        Placement::Incident(id, index)
     }
 
-    fn followup(&mut self, at: Stamp, id: &str, sub: Submission) {
-        self.note_dropped_attachment(at, sub.attachment.as_ref());
-        let line = serde_json::json!({ "at": at, "trigger": sub.rec });
+    fn followup(
+        &mut self,
+        at: Stamp,
+        id: &str,
+        rec: &TriggerRec,
+        attachment: Option<&DevcdDump>,
+    ) -> Placement {
+        self.note_dropped_attachment(at, attachment);
+        let placement = Placement::Followup(id.to_string());
+        let line = serde_json::json!({ "at": at, "trigger": rec });
         let max = usize::try_from(self.cfg.max_followups).unwrap_or(usize::MAX);
         if let Err(e) = self.writer.append_followup(id, &line, max) {
             self.warn("followup_write_failed", format!("{id}: {e}"), at);
-            return;
+            return placement;
         }
         let updated = self.writer.read_incident(id).and_then(|mut incident| {
             incident.followup_count += 1;
@@ -839,14 +888,22 @@ impl Engine {
         if let Err(e) = updated {
             self.warn("followup_counter_failed", format!("{id}: {e}"), at);
         }
+        placement
     }
 
-    fn suppress(&mut self, at: Stamp, joined: Option<String>, sub: Submission) {
-        self.note_dropped_attachment(at, sub.attachment.as_ref());
-        let line = serde_json::json!({ "at": at, "incident": joined, "trigger": sub.rec });
+    fn suppress(
+        &mut self,
+        at: Stamp,
+        joined: Option<String>,
+        rec: &TriggerRec,
+        attachment: Option<&DevcdDump>,
+    ) -> Placement {
+        self.note_dropped_attachment(at, attachment);
+        let line = serde_json::json!({ "at": at, "incident": joined, "trigger": rec });
         if let Err(e) = self.writer.append_suppressed(&line) {
             self.warn("suppressed_write_failed", e.to_string(), at);
         }
+        Placement::Suppressed(joined)
     }
 
     fn close_incident(&mut self, id: &str, at: Stamp) {
@@ -857,8 +914,13 @@ impl Engine {
         if let Some(mut state) = taken {
             state.incident.status = IncidentStatus::Closed;
             state.incident.closed_at = Some(at);
-            self.refresh(&mut state);
-            self.persist(&mut state);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.refresh(&mut state);
+                self.persist(&mut state);
+            }));
+            if outcome.is_err() {
+                self.warn("engine_panic", format!("{id}: close write panicked"), at);
+            }
         }
         self.quarantine.lift_incident(id);
     }
@@ -867,9 +929,20 @@ impl Engine {
         let Some(mut state) = self.open.take() else {
             return;
         };
-        self.refresh(&mut state);
-        self.persist(&mut state);
-        self.open = Some(state);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.refresh(&mut state);
+            self.persist(&mut state);
+        }));
+        match outcome {
+            Ok(()) => {
+                state.dirty = false;
+                self.open = Some(state);
+            }
+            Err(payload) => {
+                self.open = Some(state);
+                resume_unwind(payload);
+            }
+        }
     }
 
     fn refresh(&self, state: &mut OpenState) {
@@ -900,6 +973,13 @@ impl Engine {
     }
 
     fn persist(&mut self, state: &mut OpenState) {
+        #[cfg(test)]
+        {
+            if std::mem::take(&mut self.fail_next_persist) {
+                panic!("injected persist panic");
+            }
+            self.bundle_writes += 1;
+        }
         let tail: Vec<String> = self.kmsg_tail.iter().cloned().collect();
         let written = self.writer.write(&BundleUpdate {
             incident: &state.incident,
@@ -926,8 +1006,17 @@ impl Engine {
     }
 
     fn rotate(&mut self, at: Stamp) {
-        if let Err(e) = self.writer.rotate() {
-            self.warn("rotate_failed", e.to_string(), at);
+        match self.writer.rotate() {
+            Ok(sweep) => {
+                for failure in sweep.failures {
+                    self.warn(
+                        "rotate_failed",
+                        format!("{}: {}", failure.id, failure.error),
+                        at,
+                    );
+                }
+            }
+            Err(e) => self.warn("rotate_failed", e.to_string(), at),
         }
     }
 
@@ -1528,6 +1617,7 @@ mod tests {
         h.nvml_xid(NV, 79);
         h.clock.advance_ms(1000);
         h.xid(NV_XID, 79);
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.incident_id, "a1b2c3d4-x100000");
         assert_eq!(inc.triggers.len(), 1);
@@ -1544,6 +1634,7 @@ mod tests {
         h.xid(NV_XID, 79);
         h.clock.advance_ms(1000);
         h.nvml_xid(NV, 79);
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.incident_id, "a1b2c3d4-1001");
         assert_eq!(inc.triggers.len(), 1);
@@ -1557,6 +1648,7 @@ mod tests {
         h.clock.advance_ms(1000);
         h.xid(NV2_XID, 79);
         h.xid(NV_XID, 45);
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.triggers.len(), 3);
         assert_eq!(inc.triggers[0].source, vec!["nvml"]);
@@ -1569,6 +1661,7 @@ mod tests {
         let mut h = amd_with_process();
         h.kmsg(TIMEOUT, &AMD_DEV);
         h.kmsg(PROC_PID0, &[]);
+        h.tick();
         let inc = h.only();
         assert!(
             !inc.triggers
@@ -1591,6 +1684,7 @@ mod tests {
         let mut h = amd_with_process();
         h.kmsg(TIMEOUT, &AMD_DEV);
         h.kmsg(PROC_PID, &[]);
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.triggers.len(), 2);
         assert_eq!(
@@ -1614,6 +1708,7 @@ mod tests {
         near.kmsg("unrelated one", &[]);
         near.kmsg("unrelated two", &[]);
         near.kmsg(PROC_PID, &[]);
+        near.tick();
         assert_eq!(near.only().triggers.len(), 2);
 
         let mut far = amd_with_process();
@@ -1622,6 +1717,7 @@ mod tests {
         far.kmsg("unrelated two", &[]);
         far.kmsg("unrelated three", &[]);
         far.kmsg(PROC_PID, &[]);
+        far.tick();
         assert_eq!(far.only().triggers.len(), 1);
     }
 
@@ -1722,6 +1818,7 @@ mod tests {
             since,
             replaced: true,
         }));
+        h.tick();
         let open = h.engine.open_incident().unwrap();
         let w = open
             .collection
@@ -1964,6 +2061,7 @@ mod tests {
             h.clock.advance_ms(200);
         }
         assert_eq!(h.ids().len(), 1);
+        h.tick();
         assert_eq!(h.only().triggers.len(), 40);
         assert!(!h.quarantine.snapshot().is_empty());
         h.ticks(3);
@@ -1997,6 +2095,7 @@ mod tests {
         let mut broken = dump("devcd2", 0);
         broken.error = Some("read failed".into());
         h.send(Event::Devcd(broken));
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.triggers.len(), 2);
         assert!(
@@ -2204,5 +2303,277 @@ mod tests {
         for candidate in &inc.attribution.candidates {
             assert_eq!(candidate.cmdline, vec!["/home/<redacted>/venv/bin/python"]);
         }
+    }
+
+    fn json_lines(text: &str) -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn appends_between_ticks_write_once() {
+        let mut h = H::new();
+        h.ticks(2);
+        h.xid(NV_XID, 79);
+        assert_eq!(h.engine.bundle_writes, 1);
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, 1);
+        for i in 0..50u32 {
+            let gpu = format!("0000:{:02x}:00", 0x10 + i % 8);
+            h.xid(&gpu, if i % 2 == 0 { 45 } else { 74 });
+        }
+        assert_eq!(h.engine.bundle_writes, 1);
+        assert_eq!(h.only().triggers.len(), 1);
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, 2);
+        assert_eq!(h.only().triggers.len(), 51);
+        assert_eq!(h.engine.open_incident().unwrap().triggers.len(), 51);
+    }
+
+    #[test]
+    fn merge_and_stall_wait_for_the_tick() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        assert_eq!(h.engine.bundle_writes, 1);
+        h.clock.advance_ms(1000);
+        h.nvml_xid(NV, 79);
+        let since = h.now();
+        h.send(Event::Stall(StallRecord {
+            actor: "proc-scan".into(),
+            target: None,
+            since,
+            replaced: true,
+        }));
+        assert_eq!(h.engine.bundle_writes, 1);
+        assert_eq!(h.only().triggers[0].source, vec!["kmsg"]);
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, 2);
+        let inc = h.only();
+        assert_eq!(inc.triggers[0].source, vec!["kmsg", "nvml"]);
+        assert!(
+            inc.collection
+                .warnings
+                .iter()
+                .any(|w| w.code == "snapshot_worker_stalled")
+        );
+    }
+
+    #[test]
+    fn enrichment_waits_for_the_tick() {
+        let mut h = amd_with_process();
+        h.kmsg(TIMEOUT, &AMD_DEV);
+        let base = h.engine.bundle_writes;
+        h.kmsg(PROC_PID, &[]);
+        assert_eq!(h.engine.bundle_writes, base);
+        assert_eq!(h.only().triggers.len(), 1);
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, base + 1);
+        assert_eq!(h.only().triggers.len(), 2);
+    }
+
+    #[test]
+    fn shutdown_flushes_pending_appends() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.xid(NV2_XID, 45);
+        assert_eq!(h.only().triggers.len(), 1);
+        h.engine.shutdown(h.now());
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert_eq!(inc.triggers.len(), 2);
+    }
+
+    #[test]
+    fn unchanged_attachment_keeps_its_file_across_writes() {
+        use std::os::unix::fs::MetadataExt;
+        let mut h = H::new();
+        h.send(Event::Devcd(dump("devcd1", 64)));
+        let id = h.only().incident_id;
+        let path = h
+            .dir()
+            .join("incidents")
+            .join(&id)
+            .join("attachments")
+            .join("devcd-devcd1.bin");
+        let first = fs::metadata(&path).unwrap().ino();
+        h.xid(NV_XID, 45);
+        h.tick();
+        assert_eq!(h.only().triggers.len(), 2);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+    }
+
+    #[test]
+    fn merge_partner_that_was_a_followup_is_recorded() {
+        let mut h = H::new();
+        h.tick();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        let id = h.only().incident_id;
+        h.clock.advance_ms(20_000);
+        h.xid(NV_XID, 79);
+        h.clock.advance_ms(1000);
+        h.nvml_xid(NV, 79);
+        assert_eq!(h.ids(), vec![id.clone()]);
+        assert_eq!(h.incident(&id).followup_count, 2);
+        let lines = json_lines(&h.file(&id, "followups.jsonl"));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["trigger"]["source"], json!(["kmsg"]));
+        assert_eq!(lines[1]["trigger"]["source"], json!(["nvml"]));
+    }
+
+    #[test]
+    fn merge_partner_in_a_closed_incident_is_recorded_as_followup() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        assert_eq!(h.only().status, IncidentStatus::Closed);
+        h.nvml_xid(NV, 79);
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1);
+        assert_eq!(inc.followup_count, 1);
+        let lines = json_lines(&h.file(&inc.incident_id, "followups.jsonl"));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["trigger"]["source"], json!(["nvml"]));
+    }
+
+    #[test]
+    fn merge_partner_that_was_suppressed_is_recorded() {
+        let cfg = Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(20_000);
+        h.xid(NV2_XID, 79);
+        h.clock.advance_ms(1000);
+        h.nvml_xid(NV2, 79);
+        assert_eq!(h.ids().len(), 1);
+        let lines = json_lines(&fs::read_to_string(h.dir().join("suppressed.jsonl")).unwrap());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["trigger"]["source"], json!(["kmsg"]));
+        assert_eq!(lines[1]["trigger"]["source"], json!(["nvml"]));
+        assert_eq!(lines[1]["trigger"]["gpu_bdf"], NV2);
+    }
+
+    #[test]
+    fn closed_bundle_does_not_list_the_next_triggers_quarantine() {
+        let mut h = H::new();
+        h.xid(NV_XID, 45);
+        h.clock.advance_ms(30_000);
+        h.xid(NV2_XID, 79);
+        let old = h.incident("a1b2c3d4-1001");
+        assert_eq!(old.status, IncidentStatus::Closed);
+        assert!(old.quarantine.is_empty(), "{:?}", old.quarantine);
+        let new = h.incident("a1b2c3d4-1002");
+        assert_eq!(new.status, IncidentStatus::Open);
+        let rec = new
+            .quarantine
+            .iter()
+            .find(|q| q.target == format!("gpu:{NV2}"))
+            .expect("new bundle lists its own quarantine");
+        assert_eq!(rec.until, "boot");
+    }
+
+    #[test]
+    fn backfilled_incident_gets_no_post_entries() {
+        let mut h = H::new();
+        h.ticks(2);
+        let mut rec = h.record(
+            &format!("NVRM: Xid (PCI:{NV_XID}): 79, GPU has fallen off the bus."),
+            &[],
+        );
+        rec.backfilled = true;
+        h.send(Event::Kmsg(rec));
+        h.ticks(3);
+        h.send(Event::KmsgDrainComplete);
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert_eq!(inc.windows.pre_count, 2);
+        assert_eq!(inc.windows.post_count, 0);
+        assert!(h.ring(&inc.incident_id).iter().all(|l| l["phase"] == "pre"));
+    }
+
+    #[test]
+    fn post_entries_are_bounded() {
+        let cfg = Config {
+            ring_seconds: 10,
+            quiet_seconds: 100,
+            max_incident_seconds: 100,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.tick();
+        h.xid(NV_XID, 79);
+        h.ticks(6);
+        h.engine.shutdown(h.now());
+        let inc = h.only();
+        assert_eq!(inc.windows.pre_count, 1);
+        assert_eq!(inc.windows.post_count, 2);
+        let ring = h.ring(&inc.incident_id);
+        assert_eq!(ring.iter().filter(|l| l["phase"] == "post").count(), 2);
+    }
+
+    #[test]
+    fn panic_while_writing_keeps_the_open_incident() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.xid(NV2_XID, 45);
+        h.engine.fail_next_persist = true;
+        h.tick();
+        assert!(h.has_warning("engine_panic"));
+        let open = h
+            .engine
+            .open_incident()
+            .expect("incident survives the panic");
+        assert_eq!(open.triggers.len(), 2);
+        h.engine.shutdown(h.now());
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert_eq!(inc.triggers.len(), 2);
+    }
+
+    #[test]
+    fn panic_while_closing_still_lifts_the_incident_quarantine() {
+        let mut h = H::new();
+        h.xid(NV_XID, 74);
+        assert!(!h.quarantine.snapshot().is_empty());
+        h.engine.fail_next_persist = true;
+        h.ticks(2);
+        assert!(h.has_warning("engine_panic"));
+        assert!(h.engine.open_incident().is_none());
+        assert!(h.quarantine.snapshot().is_empty());
+    }
+
+    #[test]
+    fn rotation_failures_become_warnings() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let cfg = Config {
+            max_incidents: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        let blocker = h.dir().join("incidents/a1b2c3d4-1002.removing/inner");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("file"), "x").unwrap();
+        fs::set_permissions(&blocker, fs::Permissions::from_mode(0o555)).unwrap();
+        h.xid(NV2_XID, 79);
+        h.ticks(2);
+        fs::set_permissions(&blocker, fs::Permissions::from_mode(0o755)).unwrap();
+        let warning = h
+            .engine
+            .warnings()
+            .iter()
+            .find(|w| w.code == "rotate_failed")
+            .expect("rotation failure is reported");
+        assert!(warning.detail.contains("a1b2c3d4-1002"));
     }
 }
