@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod event;
 pub mod fs;
 pub mod kmsg;
+pub mod nvml;
 pub mod quarantine;
 pub mod scan;
 pub mod schema;

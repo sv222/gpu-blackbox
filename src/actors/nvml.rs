@@ -1,0 +1,175 @@
+use crate::actors::ActorCtx;
+use crate::event::Event;
+use crate::nvml::{NvmlEvents, open_nvml};
+use crate::schema::v1::SourceState;
+
+const WAIT_MS: u32 = 1000;
+
+pub fn run_nvml(ctx: &ActorCtx) {
+    run_with(ctx, || open_nvml(ctx.cfg.nvml_lib.as_deref()));
+}
+
+fn unavailable(ctx: &ActorCtx, reason: String) {
+    ctx.send(Event::SourceState(SourceState {
+        name: "nvml".into(),
+        state: "unavailable".into(),
+        detail: Some(reason),
+    }));
+}
+
+fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, String>) {
+    if ctx.should_exit() {
+        return;
+    }
+    let mut events = match open() {
+        Ok(events) => events,
+        Err(reason) => {
+            unavailable(ctx, reason);
+            return;
+        }
+    };
+    while !ctx.should_exit() {
+        let outcome = events.wait(WAIT_MS);
+        if ctx.heartbeat.is_closed() {
+            return;
+        }
+        ctx.beat();
+        match outcome {
+            Ok(Some(event)) => {
+                if !ctx.send(Event::Nvml(event)) {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                unavailable(ctx, reason);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::actors::{test_clock, test_ctx};
+    use crate::classify::TriggerKind;
+    use crate::config::Config;
+    use crate::event::NvmlEvent;
+    use crate::fs::{FixtureFs, RootFs};
+
+    struct Script {
+        steps: VecDeque<Result<Option<NvmlEvent>, String>>,
+        on_empty: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl NvmlEvents for Script {
+        fn wait(&mut self, _timeout_ms: u32) -> Result<Option<NvmlEvent>, String> {
+            match self.steps.pop_front() {
+                Some(step) => step,
+                None => {
+                    if let Some(f) = self.on_empty.as_mut() {
+                        f();
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn xid(code: u32) -> NvmlEvent {
+        NvmlEvent {
+            bdf: None,
+            kind: TriggerKind::NvmlXid { code },
+        }
+    }
+
+    fn ctx() -> (
+        ActorCtx,
+        std::sync::mpsc::Receiver<crate::event::Envelope>,
+        TempDir,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(dir.path().to_path_buf()));
+        let (ctx, rx) = test_ctx(fs, test_clock(), Config::default(), None);
+        (ctx, rx, dir)
+    }
+
+    #[test]
+    fn forwards_events_and_stops() {
+        let (ctx, rx, _dir) = ctx();
+        let stop = ctx.stop.clone();
+        let script = Script {
+            steps: VecDeque::from([Ok(Some(xid(79))), Ok(Some(xid(45)))]),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+        };
+        run_with(&ctx, || Ok(Box::new(script)));
+        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert_eq!(got, vec![Event::Nvml(xid(79)), Event::Nvml(xid(45))]);
+        assert!(ctx.heartbeat.last() > 0);
+    }
+
+    #[test]
+    fn open_failure_sends_unavailable_once() {
+        let (ctx, rx, _dir) = ctx();
+        run_with(&ctx, || Err("no library".to_string()));
+        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert_eq!(
+            got,
+            vec![Event::SourceState(SourceState {
+                name: "nvml".into(),
+                state: "unavailable".into(),
+                detail: Some("no library".into()),
+            })]
+        );
+    }
+
+    #[test]
+    fn wait_error_sends_unavailable_and_exits() {
+        let (ctx, rx, _dir) = ctx();
+        let script = Script {
+            steps: VecDeque::from([Err("gpu lost".to_string())]),
+            on_empty: None,
+        };
+        run_with(&ctx, || Ok(Box::new(script)));
+        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert_eq!(got.len(), 1);
+        assert!(
+            matches!(&got[0], Event::SourceState(s) if s.detail.as_deref() == Some("gpu lost"))
+        );
+    }
+
+    #[test]
+    fn replaced_actor_sends_nothing_after_close() {
+        let (ctx, rx, _dir) = ctx();
+        let hb = ctx.heartbeat.clone();
+        let script = Script {
+            steps: VecDeque::from([Ok(Some(xid(79)))]),
+            on_empty: None,
+        };
+        struct CloseOnWait(Script, crate::actors::Heartbeat);
+        impl NvmlEvents for CloseOnWait {
+            fn wait(&mut self, t: u32) -> Result<Option<NvmlEvent>, String> {
+                let r = self.0.wait(t);
+                self.1.close();
+                r
+            }
+        }
+        run_with(&ctx, || Ok(Box::new(CloseOnWait(script, hb))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_before_open_does_not_open() {
+        let (ctx, rx, _dir) = ctx();
+        ctx.heartbeat.close();
+        run_with(&ctx, || panic!("must not open"));
+        assert!(rx.try_recv().is_err());
+    }
+}

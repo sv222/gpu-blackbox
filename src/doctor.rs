@@ -6,6 +6,7 @@ use nix::unistd::{AccessFlags, access};
 use crate::config::Config;
 use crate::fs::RootFs;
 use crate::kmsg::device::open_source;
+use crate::nvml::nvml_device_count;
 
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/gpu-blackbox";
 
@@ -83,12 +84,15 @@ fn check_proc_fd(fs: &dyn RootFs) -> Check {
     }
 }
 
-fn check_nvml() -> Check {
-    Check::fail(
-        "nvml",
-        "NVML support not built in this version",
-        "NVIDIA metrics are skipped; kmsg and /proc sources still work",
-    )
+fn check_nvml(cfg: &Config) -> Check {
+    match nvml_device_count(cfg.nvml_lib.as_deref()) {
+        Ok(count) => Check::pass("nvml", format!("loaded, {count} device(s)")),
+        Err(reason) => Check::fail(
+            "nvml",
+            reason,
+            "NVIDIA metrics are skipped; kmsg and /proc sources still work; set nvml_lib in the config if the library is not on the default search path",
+        ),
+    }
 }
 
 fn card_number(name: &str) -> Option<u32> {
@@ -199,7 +203,7 @@ pub fn doctor_with_state_dir(fs: &dyn RootFs, cfg: &Config, state_dir: &Path) ->
     vec![
         check_kmsg(fs, cfg),
         check_proc_fd(fs),
-        check_nvml(),
+        check_nvml(cfg),
         check_drm(&cards),
         check_amdgpu_ras(fs, &cards),
         check_devcoredump(fs),
@@ -304,6 +308,18 @@ mod tests {
         assert!(!nvml.ok);
         assert!(!nvml.detail.is_empty());
         assert!(!by_name(&checks, "pmsg").ok);
+    }
+
+    #[test]
+    fn nvml_check_reports_load_failure_reason() {
+        let cfg = Config {
+            nvml_lib: Some(std::path::PathBuf::from("/nonexistent/libnvidia-ml.so")),
+            ..Config::default()
+        };
+        let check = check_nvml(&cfg);
+        assert!(!check.ok);
+        assert!(check.detail.contains("NVML init failed"));
+        assert!(check.fix.is_some());
     }
 
     #[test]

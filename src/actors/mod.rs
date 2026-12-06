@@ -1,4 +1,5 @@
 pub mod kmsg;
+pub mod nvml;
 pub mod periodic;
 pub mod supervisor;
 
@@ -162,16 +163,12 @@ pub fn spawn_actor(kind: ActorKind, ctx: ActorCtx) -> JoinHandle<()> {
                 ActorKind::NvidiaProc => periodic::run_nvidia_proc(&ctx),
                 ActorKind::Ras => periodic::run_ras(&ctx),
                 ActorKind::Devcd => periodic::run_devcd(&ctx),
-                ActorKind::Nvml => run_nvml(&ctx),
+                ActorKind::Nvml => nvml::run_nvml(&ctx),
                 ActorKind::Pmsg => run_pmsg(&ctx),
             }
             ctx.heartbeat.close();
         })
         .expect("actor thread spawns")
-}
-
-fn run_nvml(ctx: &ActorCtx) {
-    idle_until_stopped(ctx);
 }
 
 fn run_pmsg(ctx: &ActorCtx) {
@@ -342,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn nvml_stub_exits_when_heartbeat_closed() {
+    fn nvml_actor_exits_when_heartbeat_closed() {
         let dir = TempDir::new().unwrap();
         let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(dir.path().to_path_buf()));
         let (ctx, _rx) = test_ctx(fs, test_clock(), Config::default(), None);
