@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use regex::{NoExpand, Regex};
+use regex::{Captures, NoExpand, Regex};
 
 use crate::config::{CmdlinePolicy, Config};
+use crate::core::ring::RingEntry;
+use crate::event::Part;
 use crate::schema::v1::RedactionCount;
 
 const MASK: &str = "<redacted>";
@@ -16,8 +19,58 @@ static HOME: LazyLock<Regex> = LazyLock::new(|| {
 static SECRET_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(token|secret|password|passwd|key|credential)").unwrap());
 
-static ENV_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+static SECRET_FLAG_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?P<flag>--?[\w.-]*(?:token|secret|password|passwd|key|credential)[\w.-]*)(?P<sep>=|\s+)(?P<val>"[^"]*"|'[^']*'|\S+)"#,
+    )
+    .unwrap()
+});
+
+static SECRET_NAME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?P<name>[A-Za-z0-9_]*(?:token|secret|password|passwd|key|credential)[A-Za-z0-9_]*)=(?P<val>"[^"]*"|'[^']*'|\S+)"#,
+    )
+    .unwrap()
+});
+
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/\s:@]*):(?P<val>\S+)@").unwrap()
+});
+
+fn mask_matches(
+    re: &Regex,
+    text: &str,
+    secrets: &mut u64,
+    rewrite: impl Fn(&Captures<'_>) -> String,
+) -> String {
+    re.replace_all(text, |caps: &Captures<'_>| {
+        if &caps["val"] == MASK {
+            return caps[0].to_string();
+        }
+        *secrets += 1;
+        rewrite(caps)
+    })
+    .into_owned()
+}
+
+fn mask_secrets(text: &str, secrets: &mut u64) -> String {
+    let text = mask_matches(&SECRET_FLAG_VALUE, text, secrets, |c| {
+        format!("{}{}{MASK}", &c["flag"], &c["sep"])
+    });
+    let text = mask_matches(&SECRET_NAME_VALUE, &text, secrets, |c| {
+        format!("{}={MASK}", &c["name"])
+    });
+    mask_matches(&URL_USERINFO, &text, secrets, |c| {
+        format!("{}{}:{MASK}@", &c["scheme"], &c["user"])
+    })
+}
+
+fn takes_separate_secret(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|flag| {
+        let flag = flag.trim_start_matches('-');
+        !flag.contains('=') && !flag.contains(char::is_whitespace) && SECRET_NAME.is_match(flag)
+    })
+}
 
 #[derive(Default)]
 struct Counts {
@@ -69,12 +122,29 @@ impl Redactor {
             CmdlinePolicy::None => Vec::new(),
             CmdlinePolicy::Argv0 => argv
                 .first()
-                .map(|a| self.scrub(a, &mut counts))
+                .map(|a| self.clean(a, &mut counts))
                 .into_iter()
                 .collect(),
             CmdlinePolicy::Full => self.redact_full(argv, &mut counts),
         };
         (out, counts.into_records())
+    }
+
+    pub fn redact_entry(&self, entry: &RingEntry, totals: &mut BTreeMap<String, u64>) -> RingEntry {
+        let mut out = entry.clone();
+        if let Part::Fresh { data, .. } = &mut out.procs {
+            for process in &mut data.processes {
+                let Some(argv) = &process.cmdline else {
+                    continue;
+                };
+                let (argv, counts) = self.redact_cmdline(argv);
+                process.cmdline = Some(argv);
+                for r in counts {
+                    *totals.entry(r.rule).or_insert(0) += r.count;
+                }
+            }
+        }
+        out
     }
 
     pub fn redact_path(&self, s: &str) -> (String, usize) {
@@ -93,33 +163,15 @@ impl Redactor {
                 out.push(MASK.to_string());
                 continue;
             }
-            mask_next = false;
-            let masked = if let Some(flag) = arg.strip_prefix('-') {
-                let flag = flag.trim_start_matches('-');
-                match flag.split_once('=') {
-                    Some((name, _)) if SECRET_NAME.is_match(name) => {
-                        let prefix = &arg[..arg.len() - flag.len() + name.len()];
-                        counts.secret += 1;
-                        Some(format!("{prefix}={MASK}"))
-                    }
-                    None if SECRET_NAME.is_match(flag) => {
-                        mask_next = true;
-                        None
-                    }
-                    _ => None,
-                }
-            } else {
-                match arg.split_once('=') {
-                    Some((name, _)) if ENV_NAME.is_match(name) && SECRET_NAME.is_match(name) => {
-                        counts.secret += 1;
-                        Some(format!("{name}={MASK}"))
-                    }
-                    _ => None,
-                }
-            };
-            out.push(self.scrub(masked.as_deref().unwrap_or(arg), counts));
+            mask_next = takes_separate_secret(arg);
+            out.push(self.clean(arg, counts));
         }
         out
+    }
+
+    fn clean(&self, s: &str, counts: &mut Counts) -> String {
+        let masked = mask_secrets(s, &mut counts.secret);
+        self.scrub(&masked, counts)
     }
 
     fn scrub(&self, s: &str, counts: &mut Counts) -> String {
@@ -363,6 +415,202 @@ mod tests {
             r.redact_path("copy s3://bucket/key now"),
             ("copy <redacted> now".to_string(), 1)
         );
+    }
+
+    struct Row {
+        name: &'static str,
+        policy: CmdlinePolicy,
+        input: &'static [&'static str],
+        expected: &'static [&'static str],
+    }
+
+    const SECRET_SHAPES: &[Row] = &[
+        Row {
+            name: "sh -c holds a whole command with a secret flag",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "python train.py --token abc --epochs 3"],
+            expected: &["sh", "-c", "python train.py --token <redacted> --epochs 3"],
+        },
+        Row {
+            name: "sh -c holds a secret flag with an equals sign",
+            policy: CmdlinePolicy::Full,
+            input: &["bash", "-c", "run --api-key=abc && next"],
+            expected: &["bash", "-c", "run --api-key=<redacted> && next"],
+        },
+        Row {
+            name: "sh -c holds a quoted secret value",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "x --token 'a b' --lr 3"],
+            expected: &["sh", "-c", "x --token <redacted> --lr 3"],
+        },
+        Row {
+            name: "sh -c holds an env assignment prefix",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "HF_TOKEN=abc python train.py"],
+            expected: &["sh", "-c", "HF_TOKEN=<redacted> python train.py"],
+        },
+        Row {
+            name: "argv0 holds a whole command line",
+            policy: CmdlinePolicy::Argv0,
+            input: &["python train.py --token abc --lr 3", "ignored"],
+            expected: &["python train.py --token <redacted> --lr 3"],
+        },
+        Row {
+            name: "argv0 holds an env assignment",
+            policy: CmdlinePolicy::Argv0,
+            input: &["HF_TOKEN=abc python train.py"],
+            expected: &["HF_TOKEN=<redacted> python train.py"],
+        },
+        Row {
+            name: "argv0 holds a url with a password",
+            policy: CmdlinePolicy::Argv0,
+            input: &["/usr/bin/x postgres://u:pw@db/app"],
+            expected: &["/usr/bin/x postgres://u:<redacted>@db/app"],
+        },
+        Row {
+            name: "nested pair after an equals flag",
+            policy: CmdlinePolicy::Full,
+            input: &["docker", "run", "--env=HF_TOKEN=abc", "img"],
+            expected: &["docker", "run", "--env=HF_TOKEN=<redacted>", "img"],
+        },
+        Row {
+            name: "nested pair in the next argument",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "docker",
+                "run",
+                "-e",
+                "HF_TOKEN=abc",
+                "--env",
+                "DB_PASSWORD=p",
+                "img",
+            ],
+            expected: &[
+                "docker",
+                "run",
+                "-e",
+                "HF_TOKEN=<redacted>",
+                "--env",
+                "DB_PASSWORD=<redacted>",
+                "img",
+            ],
+        },
+        Row {
+            name: "nested pair glued to a short flag",
+            policy: CmdlinePolicy::Full,
+            input: &["docker", "run", "-eAWS_SECRET_ACCESS_KEY=abc", "img"],
+            expected: &["docker", "run", "-eAWS_SECRET_ACCESS_KEY=<redacted>", "img"],
+        },
+        Row {
+            name: "url userinfo password",
+            policy: CmdlinePolicy::Full,
+            input: &["psql", "postgres://user:s3cret@db.local:5432/app"],
+            expected: &["psql", "postgres://user:<redacted>@db.local:5432/app"],
+        },
+        Row {
+            name: "url with empty user",
+            policy: CmdlinePolicy::Full,
+            input: &["redis-cli", "-u", "redis://:pass@host:6379/0"],
+            expected: &["redis-cli", "-u", "redis://:<redacted>@host:6379/0"],
+        },
+        Row {
+            name: "url password containing an at sign",
+            policy: CmdlinePolicy::Full,
+            input: &["x", "https://u:p@ss@host/path"],
+            expected: &["x", "https://u:<redacted>@host/path"],
+        },
+        Row {
+            name: "url inside a whole command",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "curl https://u:pw@host/x -o out"],
+            expected: &["sh", "-c", "curl https://u:<redacted>@host/x -o out"],
+        },
+        Row {
+            name: "plain arguments stay as they are",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "python",
+                "train.py",
+                "--epochs",
+                "10",
+                "--lr=3",
+                "--batch-size",
+                "32",
+            ],
+            expected: &[
+                "python",
+                "train.py",
+                "--epochs",
+                "10",
+                "--lr=3",
+                "--batch-size",
+                "32",
+            ],
+        },
+        Row {
+            name: "plain whole command stays as it is",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "python train.py --epochs 10 --lr 3"],
+            expected: &["sh", "-c", "python train.py --epochs 10 --lr 3"],
+        },
+        Row {
+            name: "urls without a password stay as they are",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "git",
+                "clone",
+                "ssh://git@host/repo.git",
+                "http://example.com:8080/a",
+            ],
+            expected: &[
+                "git",
+                "clone",
+                "ssh://git@host/repo.git",
+                "http://example.com:8080/a",
+            ],
+        },
+        Row {
+            name: "a non-secret flag that contains key is masked on purpose",
+            policy: CmdlinePolicy::Full,
+            input: &["x", "--keyboard-layout", "us"],
+            expected: &["x", "--keyboard-layout", "<redacted>"],
+        },
+        Row {
+            name: "a non-secret flag that contains key is masked inside a command",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "x --keyboard-layout us --lr 3"],
+            expected: &["sh", "-c", "x --keyboard-layout <redacted> --lr 3"],
+        },
+    ];
+
+    #[test]
+    fn secret_shapes_table() {
+        let failures: Vec<String> = SECRET_SHAPES
+            .iter()
+            .filter_map(|row| {
+                let (out, _) = redactor(row.policy).redact_cmdline(&argv(row.input));
+                (out != argv(row.expected))
+                    .then(|| format!("{}: got {out:?}, want {:?}", row.name, row.expected))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn masking_a_value_twice_counts_it_once() {
+        let r = redactor(CmdlinePolicy::Full);
+        let (_, counts) = r.redact_cmdline(&argv(&["x", "--api-key=q", "HF_TOKEN=z"]));
+        assert_eq!(count_of(&counts, "secret_arg"), 2);
+        let (_, counts) = r.redact_cmdline(&argv(&["sh", "-c", "x --token a --password=b"]));
+        assert_eq!(count_of(&counts, "secret_arg"), 2);
+    }
+
+    #[test]
+    fn secret_value_with_home_path_is_masked_before_home_rule() {
+        let r = redactor(CmdlinePolicy::Full);
+        let (out, counts) = r.redact_cmdline(&argv(&["x", "--token-file=/home/bob/t"]));
+        assert_eq!(out, argv(&["x", "--token-file=<redacted>"]));
+        assert_eq!(count_of(&counts, "home_path"), 0);
     }
 
     #[test]
