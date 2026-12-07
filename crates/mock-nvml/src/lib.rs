@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 const SUCCESS: c_int = 0;
 const UNINITIALIZED: c_int = 1;
 const INVALID_ARGUMENT: c_int = 2;
+const NOT_SUPPORTED: c_int = 3;
 const INSUFFICIENT_SIZE: c_int = 7;
 const TIMEOUT: c_int = 10;
 const LIBRARY_NOT_FOUND: c_int = 12;
+const GPU_IS_LOST: c_int = 15;
 const UNKNOWN: c_int = 999;
 
 const EVENT_DOUBLE_BIT_ECC: u64 = 2;
@@ -21,6 +23,24 @@ const EVENT_XID: u64 = 8;
 struct DeviceSpec {
     bdf: String,
     uuid: String,
+    #[serde(default)]
+    supported: Option<Vec<String>>,
+    #[serde(default)]
+    register_error: Option<c_int>,
+    #[serde(default)]
+    lost_after_event: bool,
+}
+
+impl DeviceSpec {
+    fn supported_bits(&self) -> u64 {
+        match &self.supported {
+            None => EVENT_XID | EVENT_DOUBLE_BIT_ECC,
+            Some(kinds) => kinds
+                .iter()
+                .filter_map(|k| event_bits(k))
+                .fold(0, |a, b| a | b),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,6 +72,7 @@ struct State {
     refs: u32,
     started: Instant,
     devices: Vec<DeviceSpec>,
+    lost: Vec<bool>,
     events: Vec<PendingEvent>,
     sets: HashMap<usize, HashMap<usize, u64>>,
     next_set: usize,
@@ -93,6 +114,7 @@ fn load_scenario() -> Result<State, c_int> {
     Ok(State {
         refs: 1,
         started: Instant::now(),
+        lost: vec![false; scenario.devices.len()],
         devices: scenario.devices,
         events,
         sets: HashMap::new(),
@@ -254,6 +276,9 @@ pub unsafe extern "C" fn nvmlDeviceGetPciInfo_v3(device: *mut c_void, pci: *mut 
         let Some(idx) = device_index(state, device) else {
             return INVALID_ARGUMENT;
         };
+        if state.lost[idx] {
+            return GPU_IS_LOST;
+        }
         let bdf = &state.devices[idx].bdf;
         let (domain, bus, dev) = parse_bdf(bdf);
         let mut info = PciInfo {
@@ -325,6 +350,12 @@ pub extern "C" fn nvmlDeviceRegisterEvents(
         let Some(idx) = device_index(state, device) else {
             return INVALID_ARGUMENT;
         };
+        if let Some(code) = state.devices[idx].register_error {
+            return code;
+        }
+        if event_types & !state.devices[idx].supported_bits() != 0 {
+            return NOT_SUPPORTED;
+        }
         match state.sets.get_mut(&(set as usize)) {
             None => INVALID_ARGUMENT,
             Some(masks) => {
@@ -332,6 +363,27 @@ pub extern "C" fn nvmlDeviceRegisterEvents(
                 SUCCESS
             }
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetSupportedEventTypes(
+    device: *mut c_void,
+    event_types: *mut c_ulonglong,
+) -> c_int {
+    guarded(|| {
+        if event_types.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let guard = lock();
+        let Some(state) = guard.as_ref() else {
+            return UNINITIALIZED;
+        };
+        let Some(idx) = device_index(state, device) else {
+            return INVALID_ARGUMENT;
+        };
+        unsafe { *event_types = state.devices[idx].supported_bits() };
+        SUCCESS
     })
 }
 
@@ -375,6 +427,9 @@ fn try_take(state: &mut State, set: usize) -> Result<Option<EventData>, c_int> {
             continue;
         }
         ev.delivered = true;
+        if state.devices[ev.device].lost_after_event {
+            state.lost[ev.device] = true;
+        }
         return Ok(Some(EventData {
             device: (ev.device + 1) as *mut c_void,
             event_type: ev.bits,

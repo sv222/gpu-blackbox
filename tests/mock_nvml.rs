@@ -82,6 +82,83 @@ fn mock_delivers_xid_once() {
     assert_eq!(events.wait(200).unwrap(), None);
 }
 
+fn first_event(events: &mut Box<dyn gpu_blackbox::nvml::NvmlEvents>) -> NvmlEvent {
+    let started = Instant::now();
+    loop {
+        if let Some(ev) = events.wait(200).unwrap() {
+            return ev;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no event in 2 s"
+        );
+    }
+}
+
+#[test]
+fn event_of_a_gpu_lost_at_the_fault_keeps_the_bdf_mapped_at_open() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","lost_after_event":true}],
+"events":[{"after_ms":100,"device":0,"type":"xid","data":79}]}"#,
+    );
+    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    assert_eq!(
+        first_event(&mut events),
+        NvmlEvent {
+            bdf: bdf("0000:3b:00.0"),
+            kind: TriggerKind::NvmlXid { code: 79 }
+        }
+    );
+}
+
+#[test]
+fn a_gpu_without_dbe_support_still_reports_xids() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","supported":["xid"]}],
+"events":[{"after_ms":100,"device":0,"type":"xid","data":13}]}"#,
+    );
+    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    assert_eq!(
+        first_event(&mut events),
+        NvmlEvent {
+            bdf: bdf("0000:3b:00.0"),
+            kind: TriggerKind::NvmlXid { code: 13 }
+        }
+    );
+}
+
+#[test]
+fn a_gpu_that_fails_registration_is_skipped_and_the_others_still_report() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","register_error":15},
+{"bdf":"0000:af:00.0","uuid":"GPU-2"}],
+"events":[
+{"after_ms":100,"device":0,"type":"xid","data":79},
+{"after_ms":150,"device":1,"type":"xid","data":48}]}"#,
+    );
+    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    assert_eq!(
+        first_event(&mut events),
+        NvmlEvent {
+            bdf: bdf("0000:af:00.0"),
+            kind: TriggerKind::NvmlXid { code: 48 }
+        }
+    );
+    assert_eq!(events.wait(300).unwrap(), None);
+}
+
 #[test]
 fn missing_library_is_err() {
     let _guard = serial();
