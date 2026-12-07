@@ -4,7 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde_json::Value;
 use tempfile::TempDir;
+
+const NO_NVML: &str = "nvml_lib = \"/nonexistent/libnvidia-ml.so.1\"\n";
+const SECRET: &str = "SEKRET";
 
 fn basic_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenarios/_shared/roots/basic")
@@ -31,7 +35,31 @@ fn root_with_kmsg() -> TempDir {
     dir
 }
 
+fn root_with_cmdline(argv: &[&str]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    copy_tree(&basic_root(), dir.path());
+    let mut raw = Vec::new();
+    for arg in argv {
+        raw.extend_from_slice(arg.as_bytes());
+        raw.push(0);
+    }
+    fs::write(dir.path().join("proc/100/cmdline"), raw).unwrap();
+    dir
+}
+
+fn config_file(dir: &Path, extra: &str) -> PathBuf {
+    let path = dir.join("config.toml");
+    fs::write(&path, format!("{NO_NVML}{extra}")).unwrap();
+    path
+}
+
 fn run(args: &[&str]) -> Output {
+    if matches!(args.first(), Some(&("doctor" | "snapshot" | "run"))) {
+        assert!(
+            args.contains(&"--config"),
+            "{args:?} would read the host config, pass --config"
+        );
+    }
     Command::new(env!("CARGO_BIN_EXE_gpu-blackbox"))
         .args(args)
         .output()
@@ -42,23 +70,93 @@ fn path_arg(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+fn snapshot(root: &Path, config: &Path) -> Output {
+    run(&[
+        "snapshot",
+        "--root",
+        path_arg(root),
+        "--fixture-fs",
+        "--config",
+        path_arg(config),
+    ])
+}
+
+fn cmdline_of_pid_100(out: &Output) -> Vec<String> {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let procs = json["procs"]["data"]["processes"].as_array().unwrap();
+    let process = procs.iter().find(|p| p["pid"] == 100).unwrap();
+    process["cmdline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
 fn doctor_exit_code() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
     let with_kmsg = root_with_kmsg();
     let ok = run(&[
         "doctor",
         "--root",
         path_arg(with_kmsg.path()),
         "--fixture-fs",
+        "--config",
+        path_arg(&config),
     ]);
     assert_eq!(ok.status.code(), Some(0));
     let table = String::from_utf8(ok.stdout).unwrap();
     assert!(table.starts_with("NAME"));
     assert!(table.lines().any(|l| l.starts_with("kmsg")));
 
-    let missing = run(&["doctor", "--root", path_arg(&basic_root()), "--fixture-fs"]);
+    let missing = run(&[
+        "doctor",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+    ]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8(missing.stdout).unwrap().contains("kmsg"));
+}
+
+#[test]
+fn doctor_probes_the_configured_nvml_lib() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let with_kmsg = root_with_kmsg();
+    let out = run(&[
+        "doctor",
+        "--root",
+        path_arg(with_kmsg.path()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+    ]);
+    let table = String::from_utf8(out.stdout).unwrap();
+    let nvml = table.lines().find(|l| l.starts_with("nvml")).unwrap();
+    assert!(nvml.contains("no"), "{nvml}");
+    assert!(nvml.contains("/nonexistent/libnvidia-ml.so.1"), "{nvml}");
+}
+
+#[test]
+fn doctor_with_a_bad_config_exits_2() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = cfg_dir.path().join("config.toml");
+    fs::write(&config, "perod_ms = 1\n").unwrap();
+    let out = run(&[
+        "doctor",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
@@ -72,19 +170,123 @@ fn no_subcommand_prints_help_and_exits_2() {
 
 #[test]
 fn snapshot_cli_json() {
-    let out = run(&[
-        "snapshot",
-        "--root",
-        path_arg(&basic_root()),
-        "--fixture-fs",
-    ]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = snapshot(&basic_root(), &config);
     assert_eq!(out.status.code(), Some(0));
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["procs"]["state"], "fresh");
     assert_eq!(
         json["procs"]["data"]["processes"].as_array().unwrap().len(),
         3
     );
+}
+
+#[test]
+fn snapshot_default_policy_prints_only_argv0() {
+    let root = root_with_cmdline(&[
+        "/home/alice/venv/bin/python3",
+        "train.py",
+        "--token",
+        SECRET,
+        "HF_TOKEN=SEKRET",
+    ]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = snapshot(root.path(), &config);
+    assert_eq!(
+        cmdline_of_pid_100(&out),
+        ["/home/<redacted>/venv/bin/python3"]
+    );
+    assert!(!String::from_utf8(out.stdout).unwrap().contains(SECRET));
+}
+
+#[test]
+fn snapshot_full_policy_masks_secrets_and_home() {
+    let root = root_with_cmdline(&[
+        "python3",
+        "train.py",
+        "--token",
+        SECRET,
+        "--api-key=SEKRET",
+        "HF_TOKEN=SEKRET",
+        "--data=/home/alice/d",
+        "postgres://u:SEKRET@db/app",
+        "--epochs",
+        "10",
+    ]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "cmdline_policy = \"full\"\n");
+    let out = snapshot(root.path(), &config);
+    let cmdline = cmdline_of_pid_100(&out);
+    assert_eq!(
+        cmdline,
+        [
+            "python3",
+            "train.py",
+            "--token",
+            "<redacted>",
+            "--api-key=<redacted>",
+            "HF_TOKEN=<redacted>",
+            "--data=/home/<redacted>/d",
+            "postgres://u:<redacted>@db/app",
+            "--epochs",
+            "10",
+        ]
+    );
+    assert!(!String::from_utf8(out.stdout).unwrap().contains(SECRET));
+}
+
+#[test]
+fn snapshot_none_policy_prints_no_cmdline() {
+    let root = root_with_cmdline(&["python3", "--token", SECRET]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "cmdline_policy = \"none\"\n");
+    let out = snapshot(root.path(), &config);
+    assert!(cmdline_of_pid_100(&out).is_empty());
+    assert!(!String::from_utf8(out.stdout).unwrap().contains(SECRET));
+}
+
+#[test]
+fn snapshot_masks_a_secret_inside_a_rewritten_argv0() {
+    let root = root_with_cmdline(&["python3 train.py --token SEKRET --lr 3"]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = snapshot(root.path(), &config);
+    assert_eq!(
+        cmdline_of_pid_100(&out),
+        ["python3 train.py --token <redacted> --lr 3"]
+    );
+}
+
+#[test]
+fn snapshot_applies_redact_extra() {
+    let root = root_with_cmdline(&["python3", "s3://bucket/key-SEKRET"]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(
+        cfg_dir.path(),
+        "cmdline_policy = \"full\"\nredact_extra = [\"s3://\\\\S+\"]\n",
+    );
+    let out = snapshot(root.path(), &config);
+    assert_eq!(cmdline_of_pid_100(&out), ["python3", "<redacted>"]);
+}
+
+#[test]
+fn snapshot_keeps_home_when_redact_home_is_off() {
+    let root = root_with_cmdline(&["/home/alice/bin/python3"]);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "redact_home = false\n");
+    let out = snapshot(root.path(), &config);
+    assert_eq!(cmdline_of_pid_100(&out), ["/home/alice/bin/python3"]);
+}
+
+#[test]
+fn snapshot_with_a_bad_redact_extra_regex_exits_2() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "redact_extra = [\"(\"]\n");
+    let out = snapshot(&basic_root(), &config);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
