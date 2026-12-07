@@ -14,7 +14,8 @@ use crate::core::engine::Engine;
 use crate::core::redact::Redactor;
 use crate::event::{Envelope, Event, NvmlEvent};
 use crate::fs::{FixtureFs, RootFs};
-use crate::kmsg::{LineFramer, parse_record};
+use crate::kmsg::cursor::{KmsgCursor, should_skip};
+use crate::kmsg::{KmsgRecord, LineFramer, parse_record};
 use crate::quarantine::{InFlight, Quarantine};
 use crate::scan::devcd::{DevcdDump, failing_bdf, list_devcd, read_devcd_guarded};
 use crate::scan::devices::{Majors, parse_proc_devices};
@@ -238,6 +239,7 @@ struct Runner<'a> {
     current_root: Option<PathBuf>,
     scan: ScanState,
     drained: bool,
+    cursor: Option<KmsgCursor>,
     index: usize,
     access: String,
 }
@@ -302,7 +304,11 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn kmsg(&mut self, file: &str) -> Result<(), ReplayError> {
+    fn skipped_by_cursor(&self, rec: &KmsgRecord) -> bool {
+        should_skip(self.cursor.as_ref(), &self.scenario.boot_id, rec.seq)
+    }
+
+    fn kmsg(&mut self, file: &str, paced: bool) -> Result<(), ReplayError> {
         let path = resolve(self.dir, file)?;
         let bytes = fs::read(&path).map_err(io_err(&path))?;
         let framer = LineFramer::new(Cursor::new(strip_comments(&bytes)));
@@ -312,6 +318,12 @@ impl Runner<'_> {
                 path: path.clone(),
                 detail: format!("{e}: {}", raw.trim_end()),
             })?;
+            if self.skipped_by_cursor(&rec) {
+                continue;
+            }
+            if paced {
+                self.advance_to(rec.ts_usec / 1000);
+            }
             rec.backfilled = !self.drained;
             self.send(Event::Kmsg(rec));
         }
@@ -321,7 +333,8 @@ impl Runner<'_> {
     fn execute(&mut self, step: &Step) -> Result<bool, ReplayError> {
         match &step.action {
             Action::Snapshot(root) => self.snapshot(root)?,
-            Action::Kmsg(file) => self.kmsg(file)?,
+            Action::Kmsg(file) => self.kmsg(file, false)?,
+            Action::KmsgPaced(file) => self.kmsg(file, true)?,
             Action::Nvml(nvml) => {
                 let event = nvml_event(nvml)?;
                 self.send(Event::Nvml(event));
@@ -375,6 +388,7 @@ pub fn run_scenario(dir: &Path, out: &Path) -> Result<(), ReplayError> {
     if let Some(seed) = &scenario.state_seed {
         copy_tree(&resolve(dir, seed)?, &state_dir)?;
     }
+    let cursor = KmsgCursor::load(&state_dir);
 
     let writer = BundleWriter::new(state_dir.clone(), &cfg).map_err(io_err(&state_dir))?;
     writer
@@ -409,6 +423,7 @@ pub fn run_scenario(dir: &Path, out: &Path) -> Result<(), ReplayError> {
         current_root: None,
         scan: ScanState::default(),
         drained,
+        cursor,
         index: 0,
         access: String::new(),
     };

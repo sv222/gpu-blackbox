@@ -1,0 +1,2 @@
+# source: https://github.com/vllm-project/vllm/issues/40652 (line shape), Xid 31 text from the NVIDIA Xid catalog, pid and timestamp made up
+4,8001,16998120,-;NVRM: Xid (PCI:0000:3b:00): 31, pid=9100, name=python, Ch 00000008, intr 10000000. MMU Fault: ENGINE GRAPHICS GPCCLIENT_T1_0 faulted @ 0x7f2a_00000000. Fault is of type FAULT_PDE ACCESS_TYPE_READ

@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "incident_id": "0a4d8e15-7001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:5e:00.0",
+      "reason": "nvidia_xid:119",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 17000000,
+    "wall_ms": 1765180817000
+  },
+  "closed_at": {
+    "mono_us": 30000000,
+    "wall_ms": 1765180830000
+  },
+  "node": {
+    "hostname": "gpu-node-05",
+    "boot_id": "0a4d8e15-0000-4000-8000-000000000012",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 119,
+        "pid": null,
+        "name": null
+      },
+      "code": 119,
+      "gpu_bdf": "0000:5e:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 7001,
+      "kmsg_ts_usec": 16998120,
+      "received_at": {
+        "mono_us": 17000000,
+        "wall_ms": 1765180817000
+      },
+      "event_time_us": 16998120,
+      "backfilled": false,
+      "raw": [
+        "4,7001,16998120,-;NVRM: Xid (PCI:0000:5e:00): 119, Timeout waiting for RPC from GPU3 GSP! Expected function 76 (GSP_RM_CONTROL) (0x20800a4c 0x4)."
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 4,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 30000000,
+      "wall_ms": 1765180830000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 6100,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:5e:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 15000000,
+          "wall_ms": 1765180815000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 770
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 146
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 12930
+    }
+  ]
+}

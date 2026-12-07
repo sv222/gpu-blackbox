@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "incident_id": "6f1c2a9e-2004",
+  "status": "closed",
+  "pinned": false,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [],
+  "opened_at": {
+    "mono_us": 0,
+    "wall_ms": 1765180860000
+  },
+  "closed_at": {
+    "mono_us": 0,
+    "wall_ms": 1765180860000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "6f1c2a9e-0000-4000-8000-000000000001",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:86:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 2004,
+      "kmsg_ts_usec": 31000000,
+      "received_at": {
+        "mono_us": 0,
+        "wall_ms": 1765180860000
+      },
+      "event_time_us": 31000000,
+      "backfilled": true,
+      "raw": [
+        "4,2004,31000000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 45,
+        "pid": 4200,
+        "name": "cuda-app"
+      },
+      "code": 45,
+      "gpu_bdf": "0000:86:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 2005,
+      "kmsg_ts_usec": 31200000,
+      "received_at": {
+        "mono_us": 0,
+        "wall_ms": 1765180860000
+      },
+      "event_time_us": 31200000,
+      "backfilled": true,
+      "raw": [
+        "4,2005,31200000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 0,
+    "post_count": 0,
+    "period_ms": 5000,
+    "first_at": null,
+    "last_at": null
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 4200,
+        "comm": "cuda-app",
+        "cmdline": [],
+        "container_id": null,
+        "pod_uid": null,
+        "gpu_bdf": "0000:86:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180860000
+        },
+        "last_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180860000
+        },
+        "exited_before_trigger": true
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 300
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 0
+    }
+  ]
+}

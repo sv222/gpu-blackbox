@@ -1,0 +1,9 @@
+# source: https://groups.google.com/g/linux.debian.bugs.dist/c/8wB0O_rR-pQ (Debian #1053864)
+# lines as published, wrapped in kmsg headers, ring and reset lines carry the DEVICE= continuation dev_printk adds, timestamps and seq made up
+3,5001,16998039,-;amdgpu 0000:c1:00.0: [drm:amdgpu_job_timedout [amdgpu]] *ERROR* ring sdma0 timeout, signaled seq=23, emitted seq=25
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:c1:00.0
+3,5002,16998482,-;[drm:amdgpu_job_timedout [amdgpu]] *ERROR* Process information: process  pid 0 thread  pid 0
+6,5003,16998820,-;amdgpu 0000:c1:00.0: amdgpu: GPU reset begin!
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:c1:00.0

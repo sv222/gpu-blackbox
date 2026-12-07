@@ -1,0 +1,27 @@
+boot_id = "c4f07d39-0000-4000-8000-000000000006"
+start_wall_ms = 1765180800000
+period_ms = 5000
+
+[[step]]
+at_ms = 0
+snapshot = "roots/i915-before"
+
+[[step]]
+at_ms = 5000
+snapshot = "roots/i915-before"
+
+[[step]]
+at_ms = 10000
+snapshot = "roots/i915-before"
+
+[[step]]
+at_ms = 12000
+kmsg = "kmsg/hang.txt"
+
+[[step]]
+at_ms = 15000
+snapshot = "roots/i915-after"
+
+[[step]]
+at_ms = 120000
+end = true

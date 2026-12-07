@@ -24,6 +24,7 @@ pub struct RawStep {
     pub at_ms: u64,
     pub snapshot: Option<String>,
     pub kmsg: Option<String>,
+    pub paced: Option<bool>,
     pub nvml: Option<NvmlStep>,
     pub drain_complete: Option<bool>,
     pub end: Option<bool>,
@@ -41,6 +42,7 @@ pub struct NvmlStep {
 pub enum Action {
     Snapshot(String),
     Kmsg(String),
+    KmsgPaced(String),
     Nvml(NvmlStep),
     DrainComplete,
     End,
@@ -96,8 +98,17 @@ impl RawStep {
         if let Some(root) = &self.snapshot {
             found.push(Action::Snapshot(root.clone()));
         }
+        if self.paced == Some(true) && self.kmsg.is_none() {
+            return Err(ReplayError::Invalid(format!(
+                "step {index}: paced needs a kmsg file"
+            )));
+        }
         if let Some(file) = &self.kmsg {
-            found.push(Action::Kmsg(file.clone()));
+            found.push(if self.paced == Some(true) {
+                Action::KmsgPaced(file.clone())
+            } else {
+                Action::Kmsg(file.clone())
+            });
         }
         if let Some(nvml) = &self.nvml {
             found.push(Action::Nvml(nvml.clone()));
@@ -158,6 +169,19 @@ end = true
         assert_eq!(steps[3].action, Action::DrainComplete);
         assert_eq!(steps[4].action, Action::End);
         assert!(!s.backfill_until_drain);
+    }
+
+    #[test]
+    fn paced_kmsg_step_is_its_own_action() {
+        let s = parse("[[step]]\nat_ms = 5\nkmsg = \"k.txt\"\npaced = true\n");
+        let steps = s.steps().unwrap();
+        assert_eq!(steps[0].action, Action::KmsgPaced("k.txt".into()));
+    }
+
+    #[test]
+    fn paced_without_kmsg_is_rejected() {
+        let s = parse("[[step]]\nat_ms = 5\nend = true\npaced = true\n");
+        assert!(matches!(s.steps(), Err(ReplayError::Invalid(m)) if m.contains("paced")));
     }
 
     #[test]

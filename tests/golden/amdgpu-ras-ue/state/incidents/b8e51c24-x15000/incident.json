@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "incident_id": "b8e51c24-x15000",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:03:00.0",
+      "reason": "amd_ras_counter",
+      "until": "incident"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 15000000,
+    "wall_ms": 1765180815000
+  },
+  "closed_at": {
+    "mono_us": 25000000,
+    "wall_ms": 1765180825000
+  },
+  "node": {
+    "hostname": "amd-node-02",
+    "boot_id": "b8e51c24-0000-4000-8000-000000000005",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "amd_ras_counter",
+        "block": "umc",
+        "ue_delta": 1
+      },
+      "code": null,
+      "gpu_bdf": "0000:03:00.0",
+      "source": [
+        "ras"
+      ],
+      "kmsg_seq": null,
+      "kmsg_ts_usec": null,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 15000000,
+      "backfilled": false,
+      "raw": [
+        "card0/umc ue +1"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 3,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 25000000,
+      "wall_ms": 1765180825000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 7400,
+        "comm": "rocm-train",
+        "cmdline": [
+          "python3"
+        ],
+        "container_id": null,
+        "pod_uid": null,
+        "gpu_bdf": "0000:03:00.0",
+        "vram_bytes": 4294967296,
+        "engines": {
+          "gfx": 7000000000
+        },
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 195
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 0
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 4985
+    }
+  ]
+}

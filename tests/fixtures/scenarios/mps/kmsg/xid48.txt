@@ -1,0 +1,2 @@
+# source: https://docs.nvidia.com/deploy/xid-errors/index.html (Xid 48 text), line shape as in the other Xid fixtures, timestamp and seq made up
+4,6001,16998120,-;NVRM: Xid (PCI:0000:3b:00): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition 0, subpartition 0.

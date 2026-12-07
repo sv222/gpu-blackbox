@@ -1,0 +1,29 @@
+boot_id = "6f1c2a9e-0000-4000-8000-000000000001"
+start_wall_ms = 1765180860000
+period_ms = 5000
+backfill_until_drain = true
+state_seed = "state"
+
+[[step]]
+at_ms = 0
+kmsg = "kmsg/buffer.txt"
+
+[[step]]
+at_ms = 0
+drain_complete = true
+
+[[step]]
+at_ms = 0
+snapshot = "roots/gpu2"
+
+[[step]]
+at_ms = 5000
+snapshot = "roots/gpu2"
+
+[[step]]
+at_ms = 10000
+snapshot = "roots/gpu2"
+
+[[step]]
+at_ms = 120000
+end = true

@@ -1,0 +1,27 @@
+boot_id = "a3d40b17-0000-4000-8000-000000000004"
+start_wall_ms = 1765180800000
+period_ms = 5000
+
+[[step]]
+at_ms = 0
+snapshot = "roots/amd"
+
+[[step]]
+at_ms = 5000
+snapshot = "roots/amd"
+
+[[step]]
+at_ms = 10000
+snapshot = "roots/amd"
+
+[[step]]
+at_ms = 15000
+snapshot = "roots/amd"
+
+[[step]]
+at_ms = 17000
+kmsg = "kmsg/timeout.txt"
+
+[[step]]
+at_ms = 120000
+end = true

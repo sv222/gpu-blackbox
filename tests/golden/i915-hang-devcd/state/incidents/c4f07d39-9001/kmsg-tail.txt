@@ -1,0 +1,3 @@
+3,9001,11957801,-;i915 0000:00:02.0: [drm] GPU HANG: ecode 7:1:85ddfffd, in Xorg [7500]
+ SUBSYSTEM=pci
+ DEVICE=+pci:0000:00:02.0

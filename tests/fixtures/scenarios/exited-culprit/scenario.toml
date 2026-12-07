@@ -1,0 +1,31 @@
+boot_id = "f3c7b074-0000-4000-8000-000000000009"
+start_wall_ms = 1765180800000
+period_ms = 5000
+
+[[step]]
+at_ms = 0
+snapshot = "roots/with-culprit"
+
+[[step]]
+at_ms = 5000
+snapshot = "roots/with-culprit"
+
+[[step]]
+at_ms = 10000
+snapshot = "roots/after-exit"
+
+[[step]]
+at_ms = 15000
+snapshot = "roots/after-exit"
+
+[[step]]
+at_ms = 20000
+snapshot = "roots/after-exit"
+
+[[step]]
+at_ms = 22000
+kmsg = "kmsg/xid79.txt"
+
+[[step]]
+at_ms = 120000
+end = true

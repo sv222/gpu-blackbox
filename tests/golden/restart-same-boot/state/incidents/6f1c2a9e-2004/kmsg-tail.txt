@@ -1,0 +1,3 @@
+6,2003,30100000,-;nvidia-modeset: Allocated GPU:1 (GPU-00000000-0000-4000-8000-000000000001) @ PCI:0000:86:00.0
+4,2004,31000000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000a
+4,2005,31200000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000b

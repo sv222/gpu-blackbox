@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "incident_id": "1b5e9f26-8001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [],
+  "opened_at": {
+    "mono_us": 17000000,
+    "wall_ms": 1765180817000
+  },
+  "closed_at": {
+    "mono_us": 30000000,
+    "wall_ms": 1765180830000
+  },
+  "node": {
+    "hostname": "gpu-node-06",
+    "boot_id": "1b5e9f26-0000-4000-8000-000000000013",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 31,
+        "pid": 9100,
+        "name": "python"
+      },
+      "code": 31,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 8001,
+      "kmsg_ts_usec": 16998120,
+      "received_at": {
+        "mono_us": 17000000,
+        "wall_ms": 1765180817000
+      },
+      "event_time_us": 16998120,
+      "backfilled": false,
+      "raw": [
+        "4,8001,16998120,-;NVRM: Xid (PCI:0000:3b:00): 31, pid=9100, name=python, Ch 00000008, intr 10000000. MMU Fault: ENGINE GRAPHICS GPCCLIENT_T1_0 faulted @ 0x7f2a_00000000. Fault is of type FAULT_PDE ACCESS_TYPE_READ"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 4,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 30000000,
+      "wall_ms": 1765180830000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 9100,
+        "comm": "python",
+        "cmdline": [
+          "/opt/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 15000000,
+          "wall_ms": 1765180815000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 9200,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 15000000,
+          "wall_ms": 1765180815000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 214
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 12168
+    }
+  ]
+}

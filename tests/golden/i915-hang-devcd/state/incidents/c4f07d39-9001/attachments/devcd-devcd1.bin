@@ -1,0 +1,14 @@
+i915 Error: Intel GPU error state
+Kernel: 6.8.0-45-generic
+Reason: GPU hang
+GPU HANG: ecode 7:1:85ddfffd
+Active process (on ring rcs0): Xorg [7500]
+Reset count: 0
+Suspend count: 0
+PCI ID: 0x9a49
+PCI Revision: 0x01
+IPEU hang state:
+  rcs0 ACTHD: 0x0000000112340000
+  rcs0 RING_HEAD: 0x00000230
+  rcs0 RING_TAIL: 0x00000250
+  rcs0 INSTDONE: 0x00000000

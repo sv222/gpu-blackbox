@@ -1,0 +1,8 @@
+Character devices:
+  1 mem
+195 nvidia
+226 drm
+235 nvidia-uvm
+
+Block devices:
+  8 sd

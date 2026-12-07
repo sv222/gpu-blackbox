@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "incident_id": "c4f07d39-9001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:00:02.0",
+      "reason": "i915_hang",
+      "until": "until_recovery"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 12000000,
+    "wall_ms": 1765180812000
+  },
+  "closed_at": {
+    "mono_us": 25000000,
+    "wall_ms": 1765180825000
+  },
+  "node": {
+    "hostname": "intel-node-01",
+    "boot_id": "c4f07d39-0000-4000-8000-000000000006",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "i915_hang",
+        "ecode": "7:1:85ddfffd"
+      },
+      "code": null,
+      "gpu_bdf": "0000:00:02.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 9001,
+      "kmsg_ts_usec": 11957801,
+      "received_at": {
+        "mono_us": 12000000,
+        "wall_ms": 1765180812000
+      },
+      "event_time_us": 11957801,
+      "backfilled": false,
+      "raw": [
+        "3,9001,11957801,-;i915 0000:00:02.0: [drm] GPU HANG: ecode 7:1:85ddfffd, in Xorg [7500]\n SUBSYSTEM=pci\n DEVICE=+pci:0000:00:02.0"
+      ]
+    },
+    {
+      "kind": {
+        "kind": "devcoredump"
+      },
+      "code": null,
+      "gpu_bdf": "0000:00:02.0",
+      "source": [
+        "devcd"
+      ],
+      "kmsg_seq": null,
+      "kmsg_ts_usec": null,
+      "received_at": {
+        "mono_us": 15000000,
+        "wall_ms": 1765180815000
+      },
+      "event_time_us": 15000000,
+      "backfilled": false,
+      "raw": [
+        "devcoredump devcd1"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 3,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 25000000,
+      "wall_ms": 1765180825000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 7500,
+        "comm": "Xorg",
+        "cmdline": [
+          "/usr/lib/xorg/Xorg"
+        ],
+        "container_id": null,
+        "pod_uid": null,
+        "gpu_bdf": "0000:00:02.0",
+        "vram_bytes": null,
+        "engines": {
+          "render": 123456789
+        },
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 7600,
+        "comm": "chrome",
+        "cmdline": [
+          "/opt/google/chrome/chrome"
+        ],
+        "container_id": null,
+        "pod_uid": null,
+        "gpu_bdf": "0000:00:02.0",
+        "vram_bytes": null,
+        "engines": {
+          "render": 987654321
+        },
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "attachments/devcd-devcd1.bin",
+      "bytes": 350
+    },
+    {
+      "name": "environment.json",
+      "bytes": 195
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 129
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 6859
+    }
+  ]
+}

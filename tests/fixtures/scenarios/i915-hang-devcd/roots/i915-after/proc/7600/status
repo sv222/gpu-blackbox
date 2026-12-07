@@ -1,0 +1,9 @@
+Name:	chrome
+Umask:	0022
+State:	S (sleeping)
+Tgid:	7600
+Ngid:	0
+Pid:	7600
+PPid:	1
+TracerPid:	0
+NSpid:	7600

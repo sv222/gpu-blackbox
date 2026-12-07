@@ -1,0 +1,9 @@
+Name:	rocm-train
+Umask:	0022
+State:	S (sleeping)
+Tgid:	7400
+Ngid:	0
+Pid:	7400
+PPid:	1
+TracerPid:	0
+NSpid:	7400

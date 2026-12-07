@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "incident_id": "f3c7b074-5101",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 22000000,
+    "wall_ms": 1765180822000
+  },
+  "closed_at": {
+    "mono_us": 35000000,
+    "wall_ms": 1765180835000
+  },
+  "node": {
+    "hostname": "gpu-node-04",
+    "boot_id": "f3c7b074-0000-4000-8000-000000000009",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
+      "code": 79,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 5101,
+      "kmsg_ts_usec": 21998120,
+      "received_at": {
+        "mono_us": 22000000,
+        "wall_ms": 1765180822000
+      },
+      "event_time_us": 21998120,
+      "backfilled": false,
+      "raw": [
+        "4,5101,21998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 5,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 35000000,
+      "wall_ms": 1765180835000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 5200,
+        "comm": "inference-srv",
+        "cmdline": [
+          "/opt/srv/inference-srv"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 5100,
+        "comm": "gemm-bench",
+        "cmdline": [
+          "/opt/bench/gemm-bench"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": null,
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 5000000,
+          "wall_ms": 1765180805000
+        },
+        "exited_before_trigger": true
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 78
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 9822
+    }
+  ]
+}
