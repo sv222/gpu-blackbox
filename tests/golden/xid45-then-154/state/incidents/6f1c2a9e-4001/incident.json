@@ -332,6 +332,75 @@
         "exited_before_trigger": false
       },
       {
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:4c:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "gpu_bdf": "0000:5e:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
         "pid": 4200,
         "comm": "cuda-app",
         "cmdline": [
@@ -340,6 +409,75 @@
         "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
         "pod_uid": null,
         "gpu_bdf": "0000:9b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4200,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:bb:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4200,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:cb:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "line_pid",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 20000000,
+          "wall_ms": 1765180820000
+        },
+        "exited_before_trigger": false
+      },
+      {
+        "pid": 4200,
+        "comm": "cuda-app",
+        "cmdline": [
+          "/usr/bin/cuda-app"
+        ],
+        "container_id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "pod_uid": null,
+        "gpu_bdf": "0000:db:00.0",
         "vram_bytes": null,
         "engines": null,
         "confidence": "line_pid",
@@ -364,7 +502,7 @@
     "redacted": [
       {
         "rule": "home_path",
-        "count": 10
+        "count": 13
       }
     ],
     "truncated": []
