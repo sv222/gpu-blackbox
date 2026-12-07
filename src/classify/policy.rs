@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::TriggerKind;
 
@@ -38,9 +38,10 @@ pub struct Policy {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
     pub trigger_xids: BTreeSet<u32>,
+    #[serde(deserialize_with = "merge_xid_quarantine")]
     pub xid_quarantine: BTreeMap<u32, QuarantineScope>,
 }
 
@@ -48,18 +49,33 @@ pub const BOOT_XIDS: [u32; 4] = [79, 119, 120, 154];
 pub const INCIDENT_XIDS: [u32; 8] = [48, 62, 63, 64, 74, 92, 94, 95];
 pub const NONE_XIDS: [u32; 5] = [13, 31, 43, 45, 61];
 
+fn default_xid_quarantine() -> BTreeMap<u32, QuarantineScope> {
+    let mut table = BTreeMap::new();
+    for code in BOOT_XIDS {
+        table.insert(code, QuarantineScope::Boot);
+    }
+    for code in INCIDENT_XIDS {
+        table.insert(code, QuarantineScope::Incident);
+    }
+    for code in NONE_XIDS {
+        table.insert(code, QuarantineScope::None);
+    }
+    table
+}
+
+fn merge_xid_quarantine<'de, D>(deserializer: D) -> Result<BTreeMap<u32, QuarantineScope>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides = BTreeMap::<u32, QuarantineScope>::deserialize(deserializer)?;
+    let mut table = default_xid_quarantine();
+    table.extend(overrides);
+    Ok(table)
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
-        let mut xid_quarantine = BTreeMap::new();
-        for code in BOOT_XIDS {
-            xid_quarantine.insert(code, QuarantineScope::Boot);
-        }
-        for code in INCIDENT_XIDS {
-            xid_quarantine.insert(code, QuarantineScope::Incident);
-        }
-        for code in NONE_XIDS {
-            xid_quarantine.insert(code, QuarantineScope::None);
-        }
+        let xid_quarantine = default_xid_quarantine();
         PolicyConfig {
             trigger_xids: xid_quarantine.keys().copied().collect(),
             xid_quarantine,
