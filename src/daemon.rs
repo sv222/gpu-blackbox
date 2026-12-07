@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::actors::persist::{Persister, Publisher, spawn_persister};
 use crate::actors::supervisor::{Supervisor, join_bounded, record_stall, run_supervised};
 use crate::actors::{ActorCtx, ActorKind, Heartbeat, SharedTables, write_lock};
 use crate::bundle::{BundleWriter, Sweep};
@@ -27,7 +28,9 @@ const STOP_POLL_MS: u64 = 100;
 const SUPERVISOR_JOIN_MS: u64 = 2000;
 const JOIN_POLL_MS: u64 = 10;
 const STARTUP_NVIDIA_ACTOR: &str = "startup-nvidia";
-const SHUTDOWN_DRAIN_LIMIT: usize = 10_000;
+const SHUTDOWN_DRAIN_MS: u64 = 10_000;
+const PERSIST_EVERY_MS: u64 = 1000;
+const PERSISTER_JOIN_MS: u64 = 1000;
 
 const ACTORS: [ActorKind; 7] = [
     ActorKind::Kmsg,
@@ -58,7 +61,7 @@ pub enum DaemonError {
         #[source]
         source: io::Error,
     },
-    #[error("cannot start supervisor thread: {0}")]
+    #[error("cannot start a daemon thread: {0}")]
     Spawn(io::Error),
 }
 
@@ -162,7 +165,7 @@ fn engine_loop(
     engine: &mut Engine,
     rx: &Receiver<Envelope>,
     clock: &dyn Clock,
-    shared: &SharedTables,
+    publisher: Publisher<'_>,
     period: Duration,
     stop: &AtomicBool,
 ) {
@@ -171,7 +174,7 @@ fn engine_loop(
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_tick {
-            tick(engine, clock, shared);
+            tick(engine, clock, publisher.shared);
             next_tick += period;
             let after = Instant::now();
             if next_tick <= after {
@@ -181,7 +184,7 @@ fn engine_loop(
         }
         let wait = (next_tick - now).min(Duration::from_millis(STOP_POLL_MS));
         match rx.recv_timeout(wait) {
-            Ok(envelope) => engine.handle(envelope),
+            Ok(envelope) => publisher.handle(engine, envelope),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if !disconnected {
@@ -194,11 +197,20 @@ fn engine_loop(
     }
 }
 
-fn drain_pending(engine: &mut Engine, rx: &Receiver<Envelope>) {
-    for _ in 0..SHUTDOWN_DRAIN_LIMIT {
+fn drain_pending(
+    engine: &mut Engine,
+    rx: &Receiver<Envelope>,
+    publisher: Publisher<'_>,
+    within: Duration,
+) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
         match rx.try_recv() {
-            Ok(envelope) => engine.handle(envelope),
-            Err(_) => return,
+            Ok(envelope) => publisher.handle(engine, envelope),
+            Err(_) => return true,
+        }
+        if Instant::now() >= deadline {
+            return false;
         }
     }
 }
@@ -207,6 +219,7 @@ fn wind_down(
     engine: &mut Engine,
     rx: &Receiver<Envelope>,
     clock: &dyn Clock,
+    publisher: Publisher<'_>,
     actor_stop: &AtomicBool,
     supervisor_thread: JoinHandle<()>,
     within: Duration,
@@ -215,7 +228,7 @@ fn wind_down(
     let deadline = Instant::now() + within;
     while !supervisor_thread.is_finished() && Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(JOIN_POLL_MS)) {
-            Ok(envelope) => engine.handle(envelope),
+            Ok(envelope) => publisher.handle(engine, envelope),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -224,7 +237,14 @@ fn wind_down(
     if join_bounded(vec![supervisor_thread], left) > 0 {
         tracing::warn!("supervisor did not stop in time, leaving it behind");
     }
-    drain_pending(engine, rx);
+    if !drain_pending(
+        engine,
+        rx,
+        publisher,
+        Duration::from_millis(SHUTDOWN_DRAIN_MS),
+    ) {
+        tracing::warn!("events still queued at stop, the cursor keeps them for the next start");
+    }
     engine.shutdown(clock.now());
 }
 
@@ -267,6 +287,14 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
     if let Some(table) = &table {
         *write_lock(&shared.nvidia_minors) = table.minors();
     }
+    let persister = spawn_persister(Persister {
+        shared: shared.clone(),
+        tx: tx.clone(),
+        clock: clock.clone(),
+        every: Duration::from_millis(PERSIST_EVERY_MS),
+        stop: Arc::new(AtomicBool::new(false)),
+    })
+    .map_err(DaemonError::Spawn)?;
 
     let period = Duration::from_millis(cfg.period_ms);
     let supervisor = Supervisor::new(&cfg, quarantine.clone(), clock.clone());
@@ -306,16 +334,24 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
         "gpu-blackbox running"
     );
 
-    engine_loop(&mut engine, &rx, &*clock, &shared, period, &stop);
+    let publisher = Publisher {
+        shared: &shared,
+        cfg: &cfg,
+    };
+    engine_loop(&mut engine, &rx, &*clock, publisher, period, &stop);
 
     wind_down(
         &mut engine,
         &rx,
         &*clock,
+        publisher,
         &actor_stop,
         supervisor_thread,
         Duration::from_millis(SUPERVISOR_JOIN_MS),
     );
+    if !persister.finish(Duration::from_millis(PERSISTER_JOIN_MS)) {
+        tracing::warn!("state dir writer did not stop in time, leaving it behind");
+    }
     tracing::info!("gpu-blackbox stopped");
     Ok(())
 }
@@ -330,24 +366,51 @@ mod tests {
     use super::*;
     use crate::quarantine::Target;
 
+    fn test_shared() -> SharedTables {
+        SharedTables::new(Majors::default(), "boot".to_string(), None)
+    }
+
+    macro_rules! publisher {
+        () => {
+            Publisher {
+                shared: &test_shared(),
+                cfg: &Config::default(),
+            }
+        };
+    }
+
     fn basic_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/scenarios/_shared/roots/basic")
     }
 
-    fn opts(root: PathBuf, state: PathBuf) -> RunOpts {
+    fn opts(root: PathBuf, state: PathBuf, config_dir: &Path) -> RunOpts {
+        let config = config_dir.join("isolated.toml");
+        fs::write(&config, "nvml_lib = '/nonexistent.so'\n").unwrap();
         RunOpts {
             root,
             state_dir: state,
-            config: None,
+            config: Some(config),
             fixture: true,
         }
     }
 
     #[test]
+    fn test_opts_never_read_the_host_config() {
+        let dir = TempDir::new().unwrap();
+        let o = opts(basic_root(), dir.path().join("state"), dir.path());
+        let config = o.config.as_deref().unwrap();
+        assert!(config.starts_with(dir.path()));
+        assert_eq!(
+            Config::load(Some(config)).unwrap().nvml_lib.as_deref(),
+            Some(Path::new("/nonexistent.so"))
+        );
+    }
+
+    #[test]
     fn missing_explicit_config_is_reported() {
         let state = TempDir::new().unwrap();
-        let mut o = opts(basic_root(), state.path().to_path_buf());
+        let mut o = opts(basic_root(), state.path().to_path_buf(), state.path());
         o.config = Some(state.path().join("absent.toml"));
         let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
         assert!(matches!(err, DaemonError::Config(_)), "{err}");
@@ -358,7 +421,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let blocker = dir.path().join("blocker");
         fs::write(&blocker, "x").unwrap();
-        let o = opts(basic_root(), blocker.join("state"));
+        let o = opts(basic_root(), blocker.join("state"), dir.path());
         let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
         assert!(matches!(err, DaemonError::Io { .. }), "{err}");
         assert!(err.to_string().contains("blocker"), "{err}");
@@ -369,7 +432,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let config = dir.path().join("c.toml");
         fs::write(&config, "redact_extra = [\"(\"]\n").unwrap();
-        let mut o = opts(basic_root(), dir.path().join("state"));
+        let mut o = opts(basic_root(), dir.path().join("state"), dir.path());
         o.config = Some(config);
         let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
         assert!(matches!(err, DaemonError::Redact(_)), "{err}");
@@ -381,7 +444,7 @@ mod tests {
         let state = dir.path().join("state");
         let config = dir.path().join("c.toml");
         fs::write(&config, "nvml_lib = \"/nonexistent.so\"\n").unwrap();
-        let mut o = opts(basic_root(), state.clone());
+        let mut o = opts(basic_root(), state.clone(), dir.path());
         o.config = Some(config);
         let started = Instant::now();
         run(o, Arc::new(AtomicBool::new(true))).unwrap();
@@ -445,6 +508,7 @@ mod tests {
             &mut engine,
             &rx,
             &RealClock,
+            publisher!(),
             &actor_stop,
             late_actor,
             Duration::from_secs(5),
@@ -482,6 +546,7 @@ mod tests {
                 &mut engine,
                 &rx,
                 &RealClock,
+                publisher!(),
                 &actor_stop,
                 stuck,
                 Duration::from_millis(300),
@@ -496,6 +561,96 @@ mod tests {
         assert_eq!(incidents[0]["status"], "closed");
     }
 
+    fn plain_envelope(seq: u64) -> Envelope {
+        let at = RealClock.now();
+        let raw = format!("6,{seq},{},-;plain line {seq}", at.mono_us);
+        Envelope {
+            at,
+            event: Event::Kmsg(crate::kmsg::parse_record(&raw).unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_trigger_queued_behind_more_than_ten_thousand_records_is_bundled_on_stop() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let mut engine = test_engine(&state);
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        for seq in 1..=10_050 {
+            tx.send(plain_envelope(seq)).unwrap();
+        }
+        tx.send(xid79_envelope(10_051)).unwrap();
+        let shared = test_shared();
+        let cfg = Config::default();
+        let publisher = Publisher {
+            shared: &shared,
+            cfg: &cfg,
+        };
+        assert!(drain_pending(
+            &mut engine,
+            &rx,
+            publisher,
+            Duration::from_secs(60)
+        ));
+        engine.shutdown(RealClock.now());
+        let incidents = incident_files(&state);
+        assert_eq!(incidents.len(), 1, "{incidents:?}");
+        assert_eq!(incidents[0]["triggers"][0]["code"], 79);
+        assert_eq!(shared.progress.last_handled(), Some(10_051));
+    }
+
+    #[test]
+    fn drain_pending_stops_at_its_time_cap_and_publishes_only_what_it_handled() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = test_engine(&dir.path().join("state"));
+        let (tx, rx) = mpsc::channel::<Envelope>();
+        for seq in 1..=50 {
+            tx.send(plain_envelope(seq)).unwrap();
+        }
+        let shared = test_shared();
+        let cfg = Config::default();
+        let publisher = Publisher {
+            shared: &shared,
+            cfg: &cfg,
+        };
+        assert!(!drain_pending(&mut engine, &rx, publisher, Duration::ZERO));
+        assert_eq!(shared.progress.last_handled(), Some(1));
+        assert_eq!(rx.try_iter().count(), 49);
+    }
+
+    #[test]
+    fn handled_devcoredumps_and_triggers_are_published_after_the_engine_ran() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = test_engine(&dir.path().join("state"));
+        let shared = test_shared();
+        let cfg = Config::default();
+        let publisher = Publisher {
+            shared: &shared,
+            cfg: &cfg,
+        };
+        publisher.handle(&mut engine, plain_envelope(3));
+        assert_eq!(shared.progress.last_handled(), Some(3));
+        publisher.handle(&mut engine, xid79_envelope(4));
+        assert_eq!(shared.progress.last_handled(), Some(4));
+        publisher.handle(
+            &mut engine,
+            Envelope {
+                at: RealClock.now(),
+                event: Event::Devcd(crate::scan::devcd::DevcdDump {
+                    name: "devcd7".into(),
+                    failing_bdf: None,
+                    data: Vec::new(),
+                    truncated: false,
+                    error: None,
+                }),
+            },
+        );
+        assert_eq!(
+            shared.progress.devcd_names(),
+            std::collections::BTreeSet::from(["devcd7".to_string()])
+        );
+    }
+
     #[test]
     fn wind_down_returns_at_once_when_the_supervisor_is_already_done() {
         let dir = TempDir::new().unwrap();
@@ -507,6 +662,7 @@ mod tests {
             &mut engine,
             &rx,
             &RealClock,
+            publisher!(),
             &AtomicBool::new(false),
             done,
             Duration::from_secs(10),
@@ -587,7 +743,12 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
             })
         };
-        engine_loop(engine, rx, &RealClock, &shared, period, &stop);
+        let cfg = Config::default();
+        let publisher = Publisher {
+            shared: &shared,
+            cfg: &cfg,
+        };
+        engine_loop(engine, rx, &RealClock, publisher, period, &stop);
         stopper.join().unwrap();
     }
 
@@ -633,7 +794,7 @@ mod tests {
     fn access_log_path_that_cannot_be_created_is_reported() {
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("missing-dir/access.log");
-        let o = opts(basic_root(), dir.path().join("state"));
+        let o = opts(basic_root(), dir.path().join("state"), dir.path());
         assert!(matches!(
             open_fs(&o, Some(&log)),
             Err(DaemonError::Io { .. })
