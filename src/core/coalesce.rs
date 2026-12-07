@@ -117,11 +117,19 @@ impl Coalescer {
     }
 
     pub fn on_trigger(&mut self, t: &Incoming) -> Vec<Action> {
+        self.on_trigger_checked(t, &|_| true)
+    }
+
+    pub fn on_trigger_checked(
+        &mut self,
+        t: &Incoming,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
         self.expire(t.event_time_us, t.backfilled, &mut actions);
         self.prune(t.event_time_us);
 
-        if let Some(id) = self.chronic_match(t) {
+        if let Some(id) = self.chronic_match(t, exists) {
             actions.push(Action::Followup { id });
             return actions;
         }
@@ -279,17 +287,30 @@ impl Coalescer {
         self.closed.len()
     }
 
-    fn chronic_match(&mut self, t: &Incoming) -> Option<String> {
+    fn chronic_match(&mut self, t: &Incoming, exists: &dyn Fn(&str) -> bool) -> Option<String> {
         let window = self.cfg.chronic_seconds * US;
-        let found = self
-            .closed
-            .iter_mut()
-            .filter(|c| {
-                c.keys.contains(&t.key) && t.event_time_us.saturating_sub(c.last_event_us) <= window
-            })
-            .max_by_key(|c| c.last_event_us)?;
-        found.last_event_us = found.last_event_us.max(t.event_time_us);
-        Some(found.id.clone())
+        loop {
+            let index = self
+                .closed
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.keys.contains(&t.key)
+                        && t.event_time_us.saturating_sub(c.last_event_us) <= window
+                })
+                .max_by_key(|(_, c)| c.last_event_us)
+                .map(|(i, _)| i)?;
+            if !exists(&self.closed[index].id) {
+                let gone = self.closed.remove(index);
+                if self.last_backfill_id.as_deref() == Some(gone.id.as_str()) {
+                    self.last_backfill_id = None;
+                }
+                continue;
+            }
+            let found = &mut self.closed[index];
+            found.last_event_us = found.last_event_us.max(t.event_time_us);
+            return Some(found.id.clone());
+        }
     }
 }
 
@@ -695,6 +716,25 @@ mod tests {
         assert_eq!(
             CoalesceCfg::from(&Config::default()),
             CoalesceCfg::default()
+        );
+    }
+
+    #[test]
+    fn chronic_target_without_bundle_is_dropped_and_a_new_incident_opens() {
+        let mut c = co();
+        let k = key(G0, "nvidia_xid:79");
+        c.on_trigger(&inc(s(0), &k, false, "1"));
+        c.on_time(s(30), false);
+        let a = c.on_trigger_checked(&inc(s(40), &k, false, "2"), &|id| id != "abcd1234-1");
+        assert_eq!(opens(&a), 1, "{a:?}");
+        assert!(!a.iter().any(|x| matches!(x, Action::Followup { .. })));
+        c.on_time(s(80), false);
+        let again = c.on_trigger_checked(&inc(s(90), &k, false, "3"), &|_| true);
+        assert_eq!(
+            again,
+            vec![Action::Followup {
+                id: "abcd1234-2".into()
+            }]
         );
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::bundle::{BundleUpdate, BundleWriter};
@@ -26,6 +27,9 @@ use crate::schema::v1::{
 };
 
 const MAX_WARNINGS: usize = 1000;
+const MAX_KEPT_WARNINGS: usize = 256;
+const MAX_TRIGGERS_PER_INCIDENT: usize = 1000;
+const DEVCD_WAIT_TICKS: u64 = 2;
 const PARSE_ERROR_DETAIL_MAX: usize = 256;
 const MAX_RECENT_TRIGGERS: usize = 256;
 const ENRICH_WINDOW_RECORDS: u64 = 3;
@@ -71,6 +75,24 @@ struct PendingTimeout {
     gpu: Option<Bdf>,
     id: String,
     index: usize,
+}
+
+struct Noted {
+    seq: u64,
+    warning: Warning,
+    sticky: bool,
+}
+
+struct WaitingDump {
+    at: Stamp,
+    tick: u64,
+    dump: DevcdDump,
+}
+
+struct PendingFollowups {
+    lines: Vec<serde_json::Value>,
+    count: u64,
+    last_at: Stamp,
 }
 
 struct OpenState {
@@ -126,8 +148,17 @@ pub struct Engine {
     known: BTreeMap<Bdf, Vendor>,
     warned: BTreeSet<Bdf>,
     sources: BTreeMap<String, SourceState>,
-    warnings: Vec<Warning>,
-    warnings_capped: bool,
+    warnings: VecDeque<Noted>,
+    kept_warnings: VecDeque<Noted>,
+    warning_seq: u64,
+    warnings_mark: u64,
+    dropped_since_mark: u64,
+    dropped_total: u64,
+    last_dropped_at: Option<Stamp>,
+    pending_followups: BTreeMap<String, PendingFollowups>,
+    pending_suppressed: Vec<serde_json::Value>,
+    followup_lines: BTreeMap<String, u64>,
+    waiting_dumps: Vec<WaitingDump>,
     recent: Vec<RecentTrigger>,
     pending_timeout: Option<PendingTimeout>,
     open: Option<OpenState>,
@@ -178,8 +209,17 @@ impl Engine {
             known,
             warned: BTreeSet::new(),
             sources: BTreeMap::new(),
-            warnings: Vec::new(),
-            warnings_capped: false,
+            warnings: VecDeque::new(),
+            kept_warnings: VecDeque::new(),
+            warning_seq: 0,
+            warnings_mark: 0,
+            dropped_since_mark: 0,
+            dropped_total: 0,
+            last_dropped_at: None,
+            pending_followups: BTreeMap::new(),
+            pending_suppressed: Vec::new(),
+            followup_lines: BTreeMap::new(),
+            waiting_dumps: Vec::new(),
             recent: Vec::new(),
             pending_timeout: None,
             open: None,
@@ -211,13 +251,25 @@ impl Engine {
         self.open.as_ref().map(|s| &s.incident)
     }
 
-    pub fn warnings(&self) -> &[Warning] {
-        &self.warnings
+    pub fn warnings(&self) -> Vec<Warning> {
+        let mut all: Vec<&Noted> = self
+            .kept_warnings
+            .iter()
+            .chain(self.warnings.iter())
+            .collect();
+        all.sort_by_key(|n| n.seq);
+        let mut out = Vec::new();
+        if self.dropped_total > 0 {
+            out.push(self.truncation_warning(self.dropped_total));
+        }
+        out.extend(all.into_iter().map(|n| n.warning.clone()));
+        out
     }
 
     pub fn shutdown(&mut self, at: Stamp) {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.last_stamp = at;
+            self.flush_pending(at);
             let id = self.open.as_ref().map(|s| s.incident.incident_id.clone());
             if let Some(id) = id {
                 self.close_incident(&id, at);
@@ -273,7 +325,8 @@ impl Engine {
                 .as_ref()
                 .map(|s| s.incident.incident_id.clone())
                 .unwrap_or_default(),
-            warnings: u32::try_from(self.warnings.len()).unwrap_or(u32::MAX),
+            warnings: u32::try_from(self.warnings.len() + self.kept_warnings.len())
+                .unwrap_or(u32::MAX),
         }
     }
 
@@ -298,14 +351,19 @@ impl Engine {
             Event::Proc(snapshot) => {
                 self.learn_procs(&snapshot);
                 self.procs = Some((at, snapshot));
+                self.recheck_dumps(at);
             }
             Event::Nvidia(table) => {
                 for gpu in &table.gpus {
                     self.learn_gpu(&gpu.bdf, Vendor::Nvidia);
                 }
                 self.nvidia = Some((at, table));
+                self.recheck_dumps(at);
             }
-            Event::Ras(reading) => self.on_ras(at, reading),
+            Event::Ras(reading) => {
+                self.on_ras(at, reading);
+                self.recheck_dumps(at);
+            }
             Event::Devcd(dump) => self.on_devcd(at, dump),
             Event::Nvml(event) => self.on_nvml(at, event),
             Event::Stall(stall) => self.on_stall(at, stall),
@@ -357,6 +415,17 @@ impl Engine {
         if matches!(classified.kind, TriggerKind::PcieAer { .. }) {
             gpu = self.resolve_aer_gpu(rec, gpu.as_ref());
             if gpu.is_none() {
+                let port = rec
+                    .props
+                    .get("DEVICE")
+                    .map(|d| d.strip_prefix("+pci:").unwrap_or(d).to_string())
+                    .or_else(|| classified.gpu.as_ref().map(|b| b.as_str().to_string()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                self.warn(
+                    "pcie_aer_unmapped",
+                    format!("fatal AER on {port} names no known GPU"),
+                    at,
+                );
                 return;
             }
         }
@@ -405,7 +474,9 @@ impl Engine {
         else {
             return;
         };
-        if pid.is_some() {
+        if pid.is_some() && state.incident.triggers.len() >= MAX_TRIGGERS_PER_INCIDENT {
+            state.incident.collection.triggers_dropped += 1;
+        } else if pid.is_some() {
             state.incident.triggers.push(TriggerRec {
                 kind: classified.kind.clone(),
                 code: None,
@@ -496,10 +567,49 @@ impl Engine {
         }
     }
 
+    fn dump_is_from_gpu(&self, dump: &DevcdDump) -> bool {
+        dump.failing_bdf
+            .as_ref()
+            .is_some_and(|bdf| self.known.contains_key(bdf))
+    }
+
     fn on_devcd(&mut self, at: Stamp, dump: DevcdDump) {
-        if let Some(bdf) = &dump.failing_bdf {
-            self.learn_gpu(bdf, Vendor::Unknown);
+        if self.dump_is_from_gpu(&dump) {
+            self.devcd_trigger(at, dump);
+            return;
         }
+        self.waiting_dumps.push(WaitingDump {
+            at,
+            tick: self.tick_seq,
+            dump,
+        });
+    }
+
+    fn recheck_dumps(&mut self, now: Stamp) {
+        if self.waiting_dumps.is_empty() {
+            return;
+        }
+        for waiting in std::mem::take(&mut self.waiting_dumps) {
+            if self.dump_is_from_gpu(&waiting.dump) {
+                self.devcd_trigger(waiting.at, waiting.dump);
+            } else if self.tick_seq.saturating_sub(waiting.tick) >= DEVCD_WAIT_TICKS {
+                let device = waiting
+                    .dump
+                    .failing_bdf
+                    .as_ref()
+                    .map_or("no PCI device", |b| b.as_str());
+                self.warn(
+                    "devcoredump_ignored",
+                    format!("{} from {device}: not a known GPU", waiting.dump.name),
+                    now,
+                );
+            } else {
+                self.waiting_dumps.push(waiting);
+            }
+        }
+    }
+
+    fn devcd_trigger(&mut self, at: Stamp, dump: DevcdDump) {
         let kind = TriggerKind::Devcoredump;
         let policy = policy_for(&kind, &self.cfg.policy);
         let trigger = TriggerRec {
@@ -537,7 +647,7 @@ impl Engine {
                 "; actor stays down"
             }
         );
-        self.push_warning(
+        self.keep_warning(
             Warning {
                 code: "snapshot_worker_stalled".to_string(),
                 detail,
@@ -552,6 +662,7 @@ impl Engine {
 
     fn on_tick(&mut self, at: Stamp) {
         self.tick_seq += 1;
+        self.recheck_dumps(at);
         let period_ms = self.cfg.period_ms;
         let entry = RingEntry {
             seq: self.tick_seq,
@@ -575,6 +686,7 @@ impl Engine {
         self.ring.push(entry);
         let actions = self.coalescer.on_time(at.mono_us, false);
         self.apply(at, actions, None);
+        self.flush_pending(at);
         if self.open.as_ref().is_some_and(|s| s.dirty) {
             self.write_open();
         }
@@ -692,7 +804,10 @@ impl Engine {
             backfilled: sub.rec.backfilled,
             seq_hint,
         };
-        let actions = self.coalescer.on_trigger(&incoming);
+        let writer = &self.writer;
+        let actions = self
+            .coalescer
+            .on_trigger_checked(&incoming, &|id| writer.has_bundle(id));
         self.apply(at, actions, Some(sub))
     }
 
@@ -837,6 +952,7 @@ impl Engine {
                 errors: Vec::new(),
                 redacted: Vec::new(),
                 truncated: Vec::new(),
+                triggers_dropped: 0,
             },
             files: Vec::new(),
         };
@@ -865,6 +981,14 @@ impl Engine {
         let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) else {
             return self.suppress(at, Some(id), &sub.rec, sub.attachment.as_ref());
         };
+        if state.incident.triggers.len() >= MAX_TRIGGERS_PER_INCIDENT {
+            state.incident.collection.triggers_dropped += 1;
+            if let Some(dump) = sub.attachment {
+                state.absorb(dump);
+            }
+            state.dirty = true;
+            return self.followup(at, &id, &sub.rec, None);
+        }
         state.incident.triggers.push(sub.rec);
         let index = state.incident.triggers.len() - 1;
         if let Some(dump) = sub.attachment {
@@ -882,22 +1006,67 @@ impl Engine {
         attachment: Option<&DevcdDump>,
     ) -> Placement {
         self.note_dropped_attachment(at, attachment);
-        let placement = Placement::Followup(id.to_string());
-        let line = serde_json::json!({ "at": at, "trigger": rec });
-        let max = usize::try_from(self.cfg.max_followups).unwrap_or(usize::MAX);
-        if let Err(e) = self.writer.append_followup(id, &line, max) {
-            self.warn("followup_write_failed", format!("{id}: {e}"), at);
-            return placement;
+        let max = self.cfg.max_followups;
+        let pending = self
+            .pending_followups
+            .entry(id.to_string())
+            .or_insert_with(|| PendingFollowups {
+                lines: Vec::new(),
+                count: 0,
+                last_at: at,
+            });
+        if (pending.lines.len() as u64) < max {
+            pending
+                .lines
+                .push(serde_json::json!({ "at": at, "trigger": rec }));
         }
-        let updated = self.writer.read_incident(id).and_then(|mut incident| {
-            incident.followup_count += 1;
-            incident.last_followup_at = Some(at);
-            self.writer.rewrite_incident(&incident)
-        });
-        if let Err(e) = updated {
-            self.warn("followup_counter_failed", format!("{id}: {e}"), at);
+        pending.count += 1;
+        pending.last_at = at;
+        Placement::Followup(id.to_string())
+    }
+
+    fn flush_pending(&mut self, at: Stamp) {
+        let batches = std::mem::take(&mut self.pending_followups);
+        for (id, batch) in batches {
+            if let Err(e) = self.write_followup_lines(&id, &batch.lines) {
+                self.warn("followup_write_failed", format!("{id}: {e}"), at);
+                continue;
+            }
+            if let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) {
+                state.incident.followup_count += batch.count;
+                state.incident.last_followup_at = Some(batch.last_at);
+                state.dirty = true;
+                continue;
+            }
+            let updated = self.writer.read_incident(&id).and_then(|mut incident| {
+                incident.followup_count += batch.count;
+                incident.last_followup_at = Some(batch.last_at);
+                self.writer.rewrite_incident(&incident)
+            });
+            if let Err(e) = updated {
+                self.warn("followup_counter_failed", format!("{id}: {e}"), at);
+            }
         }
-        placement
+        let lines = std::mem::take(&mut self.pending_suppressed);
+        if let Err(e) = self.writer.append_suppressed(&lines) {
+            self.warn("suppressed_write_failed", e.to_string(), at);
+        }
+    }
+
+    fn write_followup_lines(&mut self, id: &str, lines: &[serde_json::Value]) -> io::Result<()> {
+        let written = match self.followup_lines.get(id) {
+            Some(n) => *n,
+            None => self.writer.count_followups(id)?,
+        };
+        let room =
+            usize::try_from(self.cfg.max_followups.saturating_sub(written)).unwrap_or(usize::MAX);
+        let take = room.min(lines.len());
+        if take > 0 {
+            self.writer.append_followups(id, &lines[..take])?;
+        }
+        self.followup_lines
+            .insert(id.to_string(), written + take as u64);
+        Ok(())
     }
 
     fn suppress(
@@ -908,10 +1077,8 @@ impl Engine {
         attachment: Option<&DevcdDump>,
     ) -> Placement {
         self.note_dropped_attachment(at, attachment);
-        let line = serde_json::json!({ "at": at, "incident": joined, "trigger": rec });
-        if let Err(e) = self.writer.append_suppressed(&line) {
-            self.warn("suppressed_write_failed", e.to_string(), at);
-        }
+        self.pending_suppressed
+            .push(serde_json::json!({ "at": at, "incident": joined, "trigger": rec }));
         Placement::Suppressed(joined)
     }
 
@@ -930,6 +1097,8 @@ impl Engine {
             if outcome.is_err() {
                 self.warn("engine_panic", format!("{id}: close write panicked"), at);
             }
+            self.warnings_mark = self.warning_seq;
+            self.dropped_since_mark = 0;
         }
         self.quarantine.lift_incident(id);
     }
@@ -976,7 +1145,7 @@ impl Engine {
             .into_iter()
             .map(|(rule, count)| RedactionCount { rule, count })
             .collect();
-        incident.collection.warnings = self.warnings.clone();
+        incident.collection.warnings = self.bundle_warnings();
         incident.collection.sources = self.sources.values().cloned().collect();
         incident.windows = windows_of(&state.ring, state.pre.len(), self.cfg.period_ms);
     }
@@ -1017,6 +1186,16 @@ impl Engine {
     fn rotate(&mut self, at: Stamp) {
         match self.writer.rotate() {
             Ok(sweep) => {
+                for id in &sweep.ids {
+                    self.followup_lines.remove(id);
+                }
+                if sweep.pinned_over_budget {
+                    self.warn(
+                        "pinned_over_budget",
+                        "pinned incidents alone fill max_incidents or max_total_bytes".to_string(),
+                        at,
+                    );
+                }
                 for failure in sweep.failures {
                     self.warn(
                         "rotate_failed",
@@ -1051,18 +1230,66 @@ impl Engine {
     }
 
     fn push_warning(&mut self, warning: Warning, sticky: bool) {
-        if !sticky && self.warnings.len() >= MAX_WARNINGS {
-            if !self.warnings_capped {
-                self.warnings_capped = true;
-                self.warnings.push(Warning {
-                    code: "warnings_truncated".to_string(),
-                    detail: format!("more than {MAX_WARNINGS} warnings, later ones dropped"),
-                    at: warning.at,
-                });
+        self.warning_seq += 1;
+        self.warnings.push_back(Noted {
+            seq: self.warning_seq,
+            warning,
+            sticky,
+        });
+        while self.warnings.len() > MAX_WARNINGS {
+            let Some(dropped) = self.warnings.pop_front() else {
+                break;
+            };
+            self.dropped_total += 1;
+            if dropped.seq > self.warnings_mark {
+                self.dropped_since_mark += 1;
             }
-            return;
+            self.last_dropped_at = Some(dropped.warning.at);
         }
-        self.warnings.push(warning);
+    }
+
+    fn keep_warning(&mut self, warning: Warning, sticky: bool) {
+        self.warning_seq += 1;
+        self.kept_warnings.push_back(Noted {
+            seq: self.warning_seq,
+            warning,
+            sticky,
+        });
+        if self.kept_warnings.len() > MAX_KEPT_WARNINGS {
+            match self.kept_warnings.iter().position(|n| !n.sticky) {
+                Some(index) => {
+                    self.kept_warnings.remove(index);
+                }
+                None => {
+                    self.kept_warnings.pop_front();
+                }
+            }
+        }
+    }
+
+    fn truncation_warning(&self, count: u64) -> Warning {
+        Warning {
+            code: "warnings_truncated".to_string(),
+            detail: format!("{count} older warnings dropped, the newest {MAX_WARNINGS} are kept"),
+            at: self.last_dropped_at.unwrap_or(self.last_stamp),
+        }
+    }
+
+    fn bundle_warnings(&self) -> Vec<Warning> {
+        let mark = self.warnings_mark;
+        let mut picked: Vec<&Noted> = self
+            .kept_warnings
+            .iter()
+            .filter(|n| n.sticky || n.seq > mark)
+            .chain(self.warnings.iter().filter(|n| n.seq > mark))
+            .collect();
+        picked.sort_by_key(|n| n.seq);
+        let mut out = Vec::new();
+        if self.dropped_since_mark > 0 {
+            out.push(self.truncation_warning(self.dropped_since_mark));
+        }
+        out.extend(picked.into_iter().map(|n| n.warning.clone()));
+        out
     }
 
     fn note_dropped_attachment(&mut self, at: Stamp, dump: Option<&DevcdDump>) {
@@ -1997,6 +2224,7 @@ mod tests {
         );
         second.backfilled = true;
         h.send(Event::Kmsg(second));
+        h.tick();
 
         let inc = h.only();
         assert_eq!(inc.incident_id, "a1b2c3d4-1001");
@@ -2037,10 +2265,12 @@ mod tests {
         let id = h.only().incident_id;
         h.clock.advance_ms(20_000);
         h.xid(NV_XID, 79);
+        let at = h.now();
+        h.tick();
         assert_eq!(h.ids(), vec![id.clone()]);
         let inc = h.incident(&id);
         assert_eq!(inc.followup_count, 1);
-        assert_eq!(inc.last_followup_at, Some(h.now()));
+        assert_eq!(inc.last_followup_at, Some(at));
         assert_eq!(inc.status, IncidentStatus::Closed);
         let followups = h.file(&id, "followups.jsonl");
         assert_eq!(followups.lines().count(), 1);
@@ -2064,6 +2294,7 @@ mod tests {
             h.clock.advance_ms(20_000);
             h.xid(NV_XID, 79);
         }
+        h.tick();
         let inc = h.incident(&id);
         assert_eq!(inc.followup_count, 3);
         assert_eq!(h.file(&id, "followups.jsonl").lines().count(), 1);
@@ -2094,6 +2325,7 @@ mod tests {
     #[test]
     fn devcd_attaches_and_records_flags() {
         let mut h = H::new();
+        h.send(Event::Ras(ras_reading(0, 0)));
         let mut first = dump("devcd1", 64);
         first.truncated = true;
         h.send(Event::Devcd(first));
@@ -2233,9 +2465,8 @@ mod tests {
             code: "parse_error".into(),
             detail: "short line\n".into(),
         });
-        let details: Vec<&str> = h
-            .engine
-            .warnings()
+        let all = h.engine.warnings();
+        let details: Vec<&str> = all
             .iter()
             .filter(|w| w.code == "parse_error")
             .map(|w| w.detail.as_str())
@@ -2251,12 +2482,8 @@ mod tests {
             code: "read_error".into(),
             detail: long.clone(),
         });
-        let kept = h
-            .engine
-            .warnings()
-            .iter()
-            .find(|w| w.code == "read_error")
-            .unwrap();
+        let all = h.engine.warnings();
+        let kept = all.iter().find(|w| w.code == "read_error").unwrap();
         assert_eq!(kept.detail, long);
     }
 
@@ -2531,6 +2758,7 @@ mod tests {
     fn unchanged_attachment_keeps_its_file_across_writes() {
         use std::os::unix::fs::MetadataExt;
         let mut h = H::new();
+        h.send(Event::Ras(ras_reading(0, 0)));
         h.send(Event::Devcd(dump("devcd1", 64)));
         let id = h.only().incident_id;
         let path = h
@@ -2557,6 +2785,7 @@ mod tests {
         h.xid(NV_XID, 79);
         h.clock.advance_ms(1000);
         h.nvml_xid(NV, 79);
+        h.tick();
         assert_eq!(h.ids(), vec![id.clone()]);
         assert_eq!(h.incident(&id).followup_count, 2);
         let lines = json_lines(&h.file(&id, "followups.jsonl"));
@@ -2572,6 +2801,7 @@ mod tests {
         h.ticks(2);
         assert_eq!(h.only().status, IncidentStatus::Closed);
         h.nvml_xid(NV, 79);
+        h.tick();
         let inc = h.only();
         assert_eq!(inc.triggers.len(), 1);
         assert_eq!(inc.followup_count, 1);
@@ -2593,6 +2823,7 @@ mod tests {
         h.xid(NV2_XID, 79);
         h.clock.advance_ms(1000);
         h.nvml_xid(NV2, 79);
+        h.tick();
         assert_eq!(h.ids().len(), 1);
         let lines = json_lines(&fs::read_to_string(h.dir().join("suppressed.jsonl")).unwrap());
         assert_eq!(lines.len(), 2);
@@ -2697,11 +2928,14 @@ mod tests {
             return;
         }
         let cfg = Config {
-            max_incidents: 1,
+            max_incidents: 2,
             ..Config::default()
         };
         let mut h = H::with(cfg);
         h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid("0000:97:00", 79);
         h.ticks(2);
         h.clock.advance_ms(120_000);
         let blocker = h.dir().join("incidents/a1b2c3d4-1002.removing/inner");
@@ -2711,12 +2945,244 @@ mod tests {
         h.xid(NV2_XID, 79);
         h.ticks(2);
         fs::set_permissions(&blocker, fs::Permissions::from_mode(0o755)).unwrap();
-        let warning = h
-            .engine
-            .warnings()
+        let all = h.engine.warnings();
+        let warning = all
             .iter()
             .find(|w| w.code == "rotate_failed")
             .expect("rotation failure is reported");
         assert!(warning.detail.contains("a1b2c3d4-1002"));
+    }
+
+    fn warning_details(inc: &Incident) -> Vec<String> {
+        inc.collection
+            .warnings
+            .iter()
+            .map(|w| w.detail.clone())
+            .collect()
+    }
+
+    #[test]
+    fn chronic_followup_to_a_removed_bundle_opens_a_new_incident() {
+        let mut h = H::new();
+        h.tick();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        let id = h.only().incident_id;
+        fs::remove_dir_all(h.dir().join("incidents").join(&id)).unwrap();
+        h.clock.advance_ms(20_000);
+        h.xid(NV_XID, 79);
+        h.tick();
+        let ids = h.ids();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        assert_ne!(ids[0], id);
+        assert!(!h.has_warning("followup_write_failed"));
+        h.clock.advance_ms(20_000);
+        h.xid(NV_XID, 79);
+        h.tick();
+        assert_eq!(h.ids(), ids);
+    }
+
+    #[test]
+    fn triggers_past_the_cap_become_followups_of_the_open_incident() {
+        let mut h = H::new();
+        for i in 0..1100u32 {
+            let gpu = format!("0000:{:02x}:00", 0x10 + i % 8);
+            h.xid(&gpu, 45);
+        }
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1000);
+        assert_eq!(inc.collection.triggers_dropped, 100);
+        assert_eq!(inc.followup_count, 100);
+        let lines = h.file(&inc.incident_id, "followups.jsonl");
+        assert_eq!(lines.lines().count(), 100);
+        h.ticks(3);
+        let closed = h.only();
+        assert_eq!(closed.status, IncidentStatus::Closed);
+        assert_eq!(closed.triggers.len(), 1000);
+        assert_eq!(closed.followup_count, 100);
+    }
+
+    #[test]
+    fn chronic_followups_are_written_once_per_tick() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        let id = h.only().incident_id;
+        for _ in 0..5 {
+            h.clock.advance_ms(1000);
+            h.xid(NV_XID, 79);
+        }
+        let at = h.now();
+        let path = h.dir().join("incidents").join(&id).join("followups.jsonl");
+        assert!(!path.exists());
+        assert_eq!(h.incident(&id).followup_count, 0);
+        h.tick();
+        let inc = h.incident(&id);
+        assert_eq!(inc.followup_count, 5);
+        assert_eq!(inc.last_followup_at, Some(at));
+        assert_eq!(h.file(&id, "followups.jsonl").lines().count(), 5);
+    }
+
+    #[test]
+    fn suppressed_triggers_are_written_once_per_tick() {
+        let cfg = Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(20_000);
+        h.xid(NV2_XID, 79);
+        h.xid("0000:97:00", 79);
+        let path = h.dir().join("suppressed.jsonl");
+        assert!(!path.exists());
+        h.tick();
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn shutdown_flushes_pending_followups() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        let id = h.only().incident_id;
+        h.clock.advance_ms(1000);
+        h.xid(NV_XID, 79);
+        h.engine.shutdown(h.now());
+        assert_eq!(h.incident(&id).followup_count, 1);
+        assert_eq!(h.file(&id, "followups.jsonl").lines().count(), 1);
+    }
+
+    #[test]
+    fn replaced_stall_after_many_warnings_reaches_the_bundle() {
+        let mut h = H::new();
+        for i in 0..1500 {
+            h.send(Event::KmsgIssue {
+                code: "kmsg_gap".into(),
+                detail: format!("gap {i}"),
+            });
+        }
+        let since = h.now();
+        h.send(Event::Stall(StallRecord {
+            actor: "proc-scan".into(),
+            target: None,
+            since,
+            replaced: true,
+        }));
+        h.xid(NV_XID, 79);
+        let inc = h.only();
+        let codes: Vec<&str> = inc
+            .collection
+            .warnings
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(codes.contains(&"snapshot_worker_stalled"));
+        assert!(codes.contains(&"warnings_truncated"));
+        assert!(codes.len() <= 1002, "{}", codes.len());
+        let details = warning_details(&inc);
+        assert!(details.contains(&"gap 1499".to_string()));
+        assert!(!details.contains(&"gap 0".to_string()));
+    }
+
+    #[test]
+    fn bundle_has_only_warnings_since_the_previous_close() {
+        let mut h = H::new();
+        h.send(Event::KmsgIssue {
+            code: "kmsg_gap".into(),
+            detail: "before first".into(),
+        });
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.send(Event::KmsgIssue {
+            code: "kmsg_gap".into(),
+            detail: "after first".into(),
+        });
+        h.clock.advance_ms(120_000);
+        h.xid(NV2_XID, 79);
+        let first = warning_details(&h.incident("a1b2c3d4-1001"));
+        let second = warning_details(&h.incident("a1b2c3d4-1002"));
+        assert!(first.contains(&"before first".to_string()), "{first:?}");
+        assert!(!first.contains(&"after first".to_string()), "{first:?}");
+        assert!(second.contains(&"after first".to_string()), "{second:?}");
+        assert!(!second.contains(&"before first".to_string()), "{second:?}");
+    }
+
+    #[test]
+    fn devcoredump_from_a_device_that_is_not_a_known_gpu_is_ignored() {
+        let mut h = H::new();
+        let mut wifi = dump("devcd1", 64);
+        wifi.failing_bdf = Some(bdf("0000:02:00.0"));
+        h.send(Event::Devcd(wifi));
+        let mut orphan = dump("devcd2", 64);
+        orphan.failing_bdf = None;
+        h.send(Event::Devcd(orphan));
+        h.tick();
+        assert!(!h.has_warning("devcoredump_ignored"));
+        h.tick();
+        assert!(h.ids().is_empty());
+        assert!(h.engine.open_incident().is_none());
+        let all = h.engine.warnings();
+        let ignored: Vec<&Warning> = all
+            .iter()
+            .filter(|w| w.code == "devcoredump_ignored")
+            .collect();
+        assert_eq!(ignored.len(), 2);
+        assert!(ignored[0].detail.contains("devcd1"));
+        assert!(ignored[0].detail.contains("0000:02:00.0"));
+        assert!(h.engine.pmsg_state(h.now()).gpus.is_empty());
+        h.xid(NV_XID, 79);
+        assert!(h.only().pinned);
+    }
+
+    #[test]
+    fn fatal_aer_naming_no_known_gpu_is_recorded() {
+        let mut h = H::new();
+        h.send(Event::Nvidia(nvidia_table(&[NV])));
+        h.kmsg(AER, &AER_DEV);
+        assert!(h.ids().is_empty());
+        let all = h.engine.warnings();
+        let w = all
+            .iter()
+            .find(|w| w.code == "pcie_aer_unmapped")
+            .expect("unmapped AER is recorded");
+        assert!(w.detail.contains("0000:00:01.1"), "{}", w.detail);
+    }
+
+    #[test]
+    fn pins_filling_the_budget_do_not_delete_the_new_incident() {
+        let cfg = Config {
+            max_incidents: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid(NV2_XID, 79);
+        h.ticks(2);
+        assert_eq!(h.ids(), vec!["a1b2c3d4-1001", "a1b2c3d4-1002"]);
+        assert!(h.has_warning("pinned_over_budget"));
+    }
+
+    #[test]
+    fn devcoredump_waits_for_the_snapshot_that_names_its_gpu() {
+        let mut h = H::new();
+        h.send(Event::Devcd(dump("devcd1", 64)));
+        assert!(h.ids().is_empty());
+        let mut holder = proc_holding(1234, AMD);
+        holder.handles[0].class = DevClass::Drm;
+        h.send(Event::Proc(snapshot_of(vec![holder])));
+        let inc = h.only();
+        assert!(matches!(inc.triggers[0].kind, TriggerKind::Devcoredump));
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf(AMD)));
+        assert!(
+            inc.files
+                .iter()
+                .any(|f| f.name == "attachments/devcd-devcd1.bin")
+        );
+        assert!(!h.has_warning("devcoredump_ignored"));
     }
 }

@@ -227,6 +227,11 @@
             "$ref": "#/$defs/SourceState"
           }
         },
+        "triggers_dropped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "truncated": {
           "type": "array",
           "items": {

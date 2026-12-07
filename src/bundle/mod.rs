@@ -1,11 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use crate::classify::QuarantineScope;
+use crate::clock::Stamp;
 use crate::config::Config;
 use crate::core::ring::RingEntry;
+use crate::quarantine::{QEntry, Quarantine, Target};
 use crate::scan::devcd::DevcdDump;
 use crate::schema::v1::{FileRec, Incident, IncidentStatus};
 
@@ -21,6 +24,8 @@ const ATTACHMENTS_DIR: &str = "attachments";
 const REMOVING_SUFFIX: &str = ".removing";
 const TMP_SUFFIX: &str = ".tmp";
 const MAX_ID_LEN: usize = 200;
+const PROTECTED_PIN_BOOTS: usize = 4;
+const UNKNOWN_BOOT: &str = "unknown";
 
 #[derive(Clone, Copy, Debug)]
 struct Limits {
@@ -85,6 +90,7 @@ pub struct BundleFailure {
 pub struct Sweep {
     pub ids: Vec<String>,
     pub failures: Vec<BundleFailure>,
+    pub pinned_over_budget: bool,
 }
 
 struct Found {
@@ -162,14 +168,19 @@ fn ends_with_newline(path: &Path) -> io::Result<bool> {
     Ok(last[0] == b'\n')
 }
 
-fn append_json_line(path: &Path, line: &serde_json::Value) -> io::Result<()> {
+fn append_json_lines(path: &Path, lines: &[serde_json::Value]) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
     let created = !path.exists();
     let mut buf = Vec::new();
     if !created && !ends_with_newline(path)? {
         buf.push(b'\n');
     }
-    serde_json::to_writer(&mut buf, line)?;
-    buf.push(b'\n');
+    for line in lines {
+        serde_json::to_writer(&mut buf, line)?;
+        buf.push(b'\n');
+    }
     let mut f = OpenOptions::new().append(true).create(true).open(path)?;
     f.write_all(&buf)?;
     f.sync_all()?;
@@ -203,6 +214,27 @@ fn tree_bytes(dir: &Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
+}
+
+fn newest_pin_boots(found: &[(Found, u64)]) -> BTreeSet<String> {
+    let mut latest: BTreeMap<&str, (i64, u64)> = BTreeMap::new();
+    for incident in found.iter().filter_map(|(f, _)| f.incident.as_ref()) {
+        if !incident.pinned {
+            continue;
+        }
+        let at: Stamp = incident.opened_at;
+        let slot = latest
+            .entry(incident.node.boot_id.as_str())
+            .or_insert((at.wall_ms, at.mono_us));
+        *slot = (*slot).max((at.wall_ms, at.mono_us));
+    }
+    let mut boots: Vec<(&str, (i64, u64))> = latest.into_iter().collect();
+    boots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    boots
+        .into_iter()
+        .take(PROTECTED_PIN_BOOTS)
+        .map(|(boot, _)| boot.to_string())
+        .collect()
 }
 
 fn pretty(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
@@ -433,12 +465,7 @@ impl BundleWriter {
         Ok(plan.outcome)
     }
 
-    pub fn append_followup(
-        &self,
-        id: &str,
-        line: &serde_json::Value,
-        max: usize,
-    ) -> io::Result<bool> {
+    fn existing_dir(&self, id: &str) -> io::Result<PathBuf> {
         let dir = self.incident_dir(id)?;
         if !dir.is_dir() {
             return Err(io::Error::new(
@@ -446,17 +473,26 @@ impl BundleWriter {
                 format!("no bundle for incident {id}"),
             ));
         }
-        let path = dir.join(FOLLOWUPS_FILE);
-        let existing = match fs::read(&path) {
-            Ok(bytes) => bytes.iter().filter(|&&b| b == b'\n').count(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
-        if existing >= max {
-            return Ok(false);
+        Ok(dir)
+    }
+
+    pub fn count_followups(&self, id: &str) -> io::Result<u64> {
+        let path = self.existing_dir(id)?.join(FOLLOWUPS_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes.iter().filter(|&&b| b == b'\n').count() as u64),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
         }
-        append_json_line(&path, line)?;
-        Ok(true)
+    }
+
+    pub fn append_followups(&self, id: &str, lines: &[serde_json::Value]) -> io::Result<()> {
+        let path = self.existing_dir(id)?.join(FOLLOWUPS_FILE);
+        append_json_lines(&path, lines)
+    }
+
+    pub fn has_bundle(&self, id: &str) -> bool {
+        self.incident_dir(id)
+            .is_ok_and(|d| d.join(INCIDENT_FILE).is_file())
     }
 
     pub fn read_incident(&self, id: &str) -> io::Result<Incident> {
@@ -556,12 +592,22 @@ impl BundleWriter {
             order: (i64, u64),
         }
         let writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let found: Vec<(Found, u64)> = self
+            .scan()?
+            .into_iter()
+            .map(|f| {
+                let bytes = tree_bytes(&f.dir);
+                (f, bytes)
+            })
+            .collect();
+        let protected_boots = newest_pin_boots(&found);
         let mut leftovers: Vec<Entry> = Vec::new();
         let mut incidents: Vec<Entry> = Vec::new();
         let mut count = 0usize;
         let mut total = 0u64;
-        for f in self.scan()? {
-            let bytes = tree_bytes(&f.dir);
+        let mut pin_count = 0usize;
+        let mut pin_bytes = 0u64;
+        for (f, bytes) in found {
             total += bytes;
             let busy = writing.contains(&f.id);
             match f.incident {
@@ -577,7 +623,12 @@ impl BundleWriter {
                 }
                 Some(i) => {
                     count += 1;
-                    if i.status != IncidentStatus::Open && !i.pinned && !busy {
+                    let protected_pin = i.pinned && protected_boots.contains(&i.node.boot_id);
+                    if protected_pin {
+                        pin_count += 1;
+                        pin_bytes += bytes;
+                    }
+                    if i.status != IncidentStatus::Open && !protected_pin && !busy {
                         incidents.push(Entry {
                             id: f.id,
                             dir: f.dir,
@@ -589,8 +640,16 @@ impl BundleWriter {
             }
         }
         incidents.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        let pinned_over_budget = pin_count >= self.cfg_limits.max_incidents
+            || pin_bytes >= self.cfg_limits.max_total_bytes;
+        if pinned_over_budget {
+            incidents.pop();
+        }
 
-        let mut sweep = Sweep::default();
+        let mut sweep = Sweep {
+            pinned_over_budget,
+            ..Sweep::default()
+        };
         let leftover_count = leftovers.len();
         for (idx, e) in leftovers.into_iter().chain(incidents).enumerate() {
             if count <= self.cfg_limits.max_incidents && total <= self.cfg_limits.max_total_bytes {
@@ -610,8 +669,44 @@ impl BundleWriter {
         Ok(sweep)
     }
 
-    pub fn append_suppressed(&self, line: &serde_json::Value) -> io::Result<()> {
-        append_json_line(&self.state_dir.join(SUPPRESSED_FILE), line)
+    pub fn restore_quarantine(&self, boot_id: &str, quarantine: &Quarantine) -> usize {
+        if boot_id.is_empty() || boot_id == UNKNOWN_BOOT {
+            return 0;
+        }
+        let Ok(found) = self.scan() else {
+            return 0;
+        };
+        let mut restored = 0;
+        for incident in found.into_iter().filter_map(|f| f.incident) {
+            if incident.node.boot_id != boot_id {
+                continue;
+            }
+            for rec in &incident.quarantine {
+                let scope = match rec.until.as_str() {
+                    "boot" => QuarantineScope::Boot,
+                    "until_recovery" => QuarantineScope::UntilRecovery,
+                    _ => continue,
+                };
+                let Ok(target) = rec.target.parse::<Target>() else {
+                    continue;
+                };
+                quarantine.add(
+                    target,
+                    QEntry {
+                        reason: rec.reason.clone(),
+                        scope,
+                        since: incident.opened_at,
+                        incident: None,
+                    },
+                );
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    pub fn append_suppressed(&self, lines: &[serde_json::Value]) -> io::Result<()> {
+        append_json_lines(&self.state_dir.join(SUPPRESSED_FILE), lines)
     }
 }
 
@@ -690,6 +785,7 @@ mod tests {
                 errors: Vec::new(),
                 redacted: Vec::new(),
                 truncated: Vec::new(),
+                triggers_dropped: 0,
             },
             files: Vec::new(),
         }
@@ -870,7 +966,7 @@ mod tests {
         let w = writer(state.path(), Config::default());
         let mut parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
         w.write(&parts.update()).unwrap();
-        assert!(w.append_followup("aa-1", &json!({"n": 1}), 10).unwrap());
+        w.append_followups("aa-1", &[json!({"n": 1})]).unwrap();
         let before = fs::read(bundle_dir(state.path(), "aa-1").join("followups.jsonl")).unwrap();
         parts.incident.followup_count = 1;
         w.write(&parts.update()).unwrap();
@@ -1007,29 +1103,34 @@ mod tests {
             let err = w.write(&parts.update()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{id:?}");
             assert!(!w.exists(id));
-            assert!(w.append_followup(id, &json!({}), 5).is_err());
+            assert!(w.append_followups(id, &[json!({})]).is_err());
         }
     }
 
     #[test]
-    fn followups_capped() {
+    fn followups_append_in_one_batch_and_are_counted() {
         let state = tempfile::tempdir().unwrap();
         let w = writer(state.path(), Config::default());
         let parts = Parts::new(incident("aa-1", IncidentStatus::Closed, 1, false));
         w.write(&parts.update()).unwrap();
-        assert!(w.append_followup("aa-1", &json!({"n": 1}), 2).unwrap());
-        assert!(w.append_followup("aa-1", &json!({"n": 2}), 2).unwrap());
-        assert!(!w.append_followup("aa-1", &json!({"n": 3}), 2).unwrap());
+        assert_eq!(w.count_followups("aa-1").unwrap(), 0);
+        w.append_followups("aa-1", &[json!({"n": 1}), json!({"n": 2})])
+            .unwrap();
+        w.append_followups("aa-1", &[]).unwrap();
         let text =
             fs::read_to_string(bundle_dir(state.path(), "aa-1").join("followups.jsonl")).unwrap();
         assert_eq!(text, "{\"n\":1}\n{\"n\":2}\n");
+        assert_eq!(w.count_followups("aa-1").unwrap(), 2);
+        assert!(w.has_bundle("aa-1"));
+        assert!(!w.has_bundle("aa-2"));
     }
 
     #[test]
     fn followup_on_missing_bundle_is_error() {
         let state = tempfile::tempdir().unwrap();
         let w = writer(state.path(), Config::default());
-        assert!(w.append_followup("zz-9", &json!({}), 5).is_err());
+        assert!(w.append_followups("zz-9", &[json!({})]).is_err());
+        assert!(w.count_followups("zz-9").is_err());
         assert!(!bundle_dir(state.path(), "zz-9").exists());
     }
 
@@ -1041,7 +1142,7 @@ mod tests {
         w.write(&parts.update()).unwrap();
         let path = bundle_dir(state.path(), "aa-1").join("followups.jsonl");
         fs::write(&path, "{\"n\":1}\n{\"n\":").unwrap();
-        assert!(w.append_followup("aa-1", &json!({"n": 3}), 10).unwrap());
+        w.append_followups("aa-1", &[json!({"n": 3})]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().last().unwrap(), "{\"n\":3}");
         assert!(text.ends_with('\n'));
@@ -1051,8 +1152,8 @@ mod tests {
     fn suppressed_lines_append() {
         let state = tempfile::tempdir().unwrap();
         let w = writer(state.path(), Config::default());
-        w.append_suppressed(&json!({"a": 1})).unwrap();
-        w.append_suppressed(&json!({"a": 2})).unwrap();
+        w.append_suppressed(&[json!({"a": 1})]).unwrap();
+        w.append_suppressed(&[json!({"a": 2})]).unwrap();
         let text = fs::read_to_string(state.path().join("suppressed.jsonl")).unwrap();
         assert_eq!(text, "{\"a\":1}\n{\"a\":2}\n");
     }
@@ -1539,5 +1640,118 @@ mod tests {
         w.write(&pinned.update()).unwrap();
         assert!(w.pinned_for_boot("a1b2c3d4-0000"));
         assert!(!w.pinned_for_boot("ffffffff-0000"));
+    }
+
+    fn boot_incident(id: &str, boot: &str, opened: u64, pinned: bool) -> Incident {
+        let mut i = incident(id, IncidentStatus::Closed, opened, pinned);
+        i.node.boot_id = boot.into();
+        i
+    }
+
+    fn qrec(target: &str, until: &str) -> crate::schema::v1::QuarantineRec {
+        crate::schema::v1::QuarantineRec {
+            target: target.into(),
+            reason: "test".into(),
+            until: until.into(),
+        }
+    }
+
+    #[test]
+    fn same_boot_quarantine_is_restored() {
+        use crate::classify::QuarantineScope;
+        use crate::quarantine::{Quarantine, Target};
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut this_boot = incident("aa-1", IncidentStatus::Interrupted, 1, true);
+        this_boot.quarantine = vec![
+            qrec("gpu:0000:3b:00.0", "boot"),
+            qrec("gpu:0000:5e:00.0", "incident"),
+            qrec("gpu:0000:19:00.0", "until_recovery"),
+            qrec("pid:77:5", "boot"),
+            qrec("garbage", "boot"),
+        ];
+        let mut other = boot_incident("bb-1", "ffffffff-0000", 2, true);
+        other.quarantine = vec![qrec("gpu:0000:86:00.0", "boot")];
+        for i in [this_boot, other] {
+            w.write(&Parts::new(i).update()).unwrap();
+        }
+        let q = Quarantine::new();
+        assert_eq!(w.restore_quarantine("a1b2c3d4-0000", &q), 3);
+        let gpu = |s: &str| Target::Gpu(Bdf::parse(s).unwrap());
+        assert_eq!(
+            q.scope_of(&gpu("0000:3b:00.0")),
+            Some(QuarantineScope::Boot)
+        );
+        assert_eq!(
+            q.scope_of(&gpu("0000:19:00.0")),
+            Some(QuarantineScope::UntilRecovery)
+        );
+        assert_eq!(
+            q.scope_of(&Target::Pid { pid: 77, start: 5 }),
+            Some(QuarantineScope::Boot)
+        );
+        assert!(!q.contains(&gpu("0000:5e:00.0")));
+        assert!(!q.contains(&gpu("0000:86:00.0")));
+    }
+
+    #[test]
+    fn unknown_boot_restores_no_quarantine() {
+        use crate::quarantine::Quarantine;
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut i = boot_incident("aa-1", "unknown", 1, true);
+        i.quarantine = vec![qrec("gpu:0000:3b:00.0", "boot")];
+        w.write(&Parts::new(i).update()).unwrap();
+        let q = Quarantine::new();
+        assert_eq!(w.restore_quarantine("unknown", &q), 0);
+        assert!(q.snapshot().is_empty());
+    }
+
+    #[test]
+    fn pins_of_old_boots_rotate_and_do_not_starve_new_incidents() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_incidents: 5,
+                ..Config::default()
+            },
+        );
+        for n in 1..=6u64 {
+            let boot = format!("b{n}");
+            let i = boot_incident(&format!("aa-{n}"), &boot, n, true);
+            w.write(&Parts::new(i).update()).unwrap();
+        }
+        let fresh = boot_incident("aa-7", "b6", 7, false);
+        w.write(&Parts::new(fresh).update()).unwrap();
+        let sweep = w.rotate().unwrap();
+        assert_eq!(sweep.ids, ["aa-1", "aa-2"]);
+        assert!(!sweep.pinned_over_budget);
+        assert!(w.exists("aa-7"));
+    }
+
+    #[test]
+    fn pins_over_budget_keep_the_newest_incident_and_say_so() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(
+            state.path(),
+            Config {
+                max_incidents: 2,
+                ..Config::default()
+            },
+        );
+        for n in 1..=4u64 {
+            let i = boot_incident(&format!("aa-{n}"), &format!("b{n}"), n, true);
+            w.write(&Parts::new(i).update()).unwrap();
+        }
+        for n in 5..=6u64 {
+            let i = boot_incident(&format!("aa-{n}"), "b4", n, false);
+            w.write(&Parts::new(i).update()).unwrap();
+        }
+        let sweep = w.rotate().unwrap();
+        assert_eq!(sweep.ids, ["aa-5"]);
+        assert!(sweep.pinned_over_budget);
+        assert!(w.exists("aa-6"));
+        assert!((1..=4).all(|n| w.exists(&format!("aa-{n}"))));
     }
 }
