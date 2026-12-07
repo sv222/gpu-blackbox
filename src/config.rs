@@ -170,7 +170,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use super::*;
     use crate::classify::QuarantineScope;
@@ -208,13 +208,62 @@ mod tests {
     }
 
     #[test]
-    fn toml_policy_map_with_integer_keys() {
+    fn toml_policy_override_merges_into_the_default_table() {
         let c = Config::from_toml_str("[policy.xid_quarantine]\n79 = \"incident\"\n").unwrap();
-        assert_eq!(
-            c.policy.xid_quarantine,
-            BTreeMap::from([(79, QuarantineScope::Incident)])
-        );
+        let mut expected = PolicyConfig::default().xid_quarantine;
+        expected.insert(79, QuarantineScope::Incident);
+        assert_eq!(c.policy.xid_quarantine, expected);
+        assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::Boot);
+        assert_eq!(c.policy.xid_quarantine[&95], QuarantineScope::Incident);
         assert_eq!(c.policy.trigger_xids, PolicyConfig::default().trigger_xids);
+    }
+
+    #[test]
+    fn toml_policy_override_can_add_a_code_and_set_none() {
+        let c = Config::from_toml_str("[policy.xid_quarantine]\n999 = \"boot\"\n154 = \"none\"\n")
+            .unwrap();
+        assert_eq!(c.policy.xid_quarantine[&999], QuarantineScope::Boot);
+        assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::None);
+        assert_eq!(c.policy.xid_quarantine[&79], QuarantineScope::Boot);
+    }
+
+    #[test]
+    fn overriding_one_code_keeps_quarantine_for_the_others() {
+        use crate::classify::{TriggerKind, policy_for};
+        let c = Config::from_toml_str("[policy.xid_quarantine]\n79 = \"incident\"\n").unwrap();
+        let quarantine = |code| {
+            policy_for(
+                &TriggerKind::NvidiaXid {
+                    code,
+                    pid: None,
+                    name: None,
+                },
+                &c.policy,
+            )
+            .quarantine
+        };
+        assert_eq!(quarantine(79), QuarantineScope::Incident);
+        assert_eq!(quarantine(154), QuarantineScope::Boot);
+        assert_eq!(quarantine(95), QuarantineScope::Incident);
+    }
+
+    #[test]
+    fn serialized_config_round_trips_with_an_override() {
+        let c = Config::from_toml_str("[policy.xid_quarantine]\n79 = \"incident\"\n").unwrap();
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn unknown_policy_key_is_error() {
+        for text in [
+            "[policy]\ntrigger_xid = [79]\n",
+            "[policy]\nxid_quarantines = {}\n",
+        ] {
+            let err = Config::from_toml_str(text).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{text}");
+        }
     }
 
     #[test]

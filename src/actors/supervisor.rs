@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -18,11 +18,77 @@ const STOP_POLL_MS: u64 = 100;
 const NVML_OPEN_GRACE_MS: u64 = 120_000;
 const JOIN_POLL_MS: u64 = 10;
 pub const STOP_JOIN_MS: u64 = 1500;
+pub const MAX_PANIC_RESTARTS: u32 = 3;
+pub const NVML_STALLED: &str = "nvml_stalled";
+pub const ACTOR_DOWN_AFTER_PANICS: &str = "actor_down_after_panics";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SupervisorAction {
     Stalled(StallRecord, ActorKind),
     GiveUp(StallRecord, ActorKind),
+    Panicked(ActorKind),
+    PanickedTooOften(ActorKind),
+}
+
+impl SupervisorAction {
+    pub fn kind(&self) -> ActorKind {
+        match self {
+            SupervisorAction::Stalled(_, kind)
+            | SupervisorAction::GiveUp(_, kind)
+            | SupervisorAction::Panicked(kind)
+            | SupervisorAction::PanickedTooOften(kind) => *kind,
+        }
+    }
+
+    pub fn respawns(&self) -> bool {
+        matches!(
+            self,
+            SupervisorAction::Stalled(..) | SupervisorAction::Panicked(_)
+        )
+    }
+
+    pub fn leaves_thread_behind(&self) -> bool {
+        matches!(
+            self,
+            SupervisorAction::Stalled(..) | SupervisorAction::GiveUp(..)
+        )
+    }
+
+    pub fn reports(&self, now: Stamp) -> Vec<Envelope> {
+        match self {
+            SupervisorAction::Stalled(record, _) => vec![Envelope {
+                at: record.since,
+                event: Event::Stall(record.clone()),
+            }],
+            SupervisorAction::GiveUp(record, kind) => {
+                let mut out = vec![Envelope {
+                    at: record.since,
+                    event: Event::Stall(record.clone()),
+                }];
+                if *kind == ActorKind::Nvml {
+                    out.push(Envelope {
+                        at: record.since,
+                        event: Event::KmsgIssue {
+                            code: NVML_STALLED.to_string(),
+                            detail: "NVML stopped answering; NVML stays down for this boot, kmsg still reports Xids".to_string(),
+                        },
+                    });
+                }
+                out
+            }
+            SupervisorAction::Panicked(_) => Vec::new(),
+            SupervisorAction::PanickedTooOften(kind) => vec![Envelope {
+                at: now,
+                event: Event::KmsgIssue {
+                    code: ACTOR_DOWN_AFTER_PANICS.to_string(),
+                    detail: format!(
+                        "actor={} panicked more than {MAX_PANIC_RESTARTS} times; actor stays down",
+                        kind.name()
+                    ),
+                },
+            }],
+        }
+    }
 }
 
 struct Watched {
@@ -34,24 +100,31 @@ struct Watched {
 pub struct Supervisor {
     threshold_ms: u64,
     max_leaked: usize,
-    leaked: usize,
     quarantine: Quarantine,
     clock: Arc<dyn Clock>,
     actors: Vec<Watched>,
+    left_behind: Vec<JoinHandle<()>>,
+    idle_stalls: BTreeSet<ActorKind>,
+    panics: BTreeMap<ActorKind, u32>,
+    last_check_ms: u64,
 }
 
 impl Supervisor {
     pub fn new(cfg: &Config, quarantine: Quarantine, clock: Arc<dyn Clock>) -> Self {
+        let last_check_ms = clock.now().mono_us / 1000;
         Supervisor {
             threshold_ms: cfg
                 .stall_factor
                 .saturating_mul(cfg.period_ms)
                 .max(cfg.stall_min_ms),
             max_leaked: cfg.max_leaked_threads,
-            leaked: 0,
             quarantine,
             clock,
             actors: Vec::new(),
+            left_behind: Vec::new(),
+            idle_stalls: BTreeSet::new(),
+            panics: BTreeMap::new(),
+            last_check_ms,
         }
     }
 
@@ -67,17 +140,48 @@ impl Supervisor {
         });
     }
 
-    pub fn leaked(&self) -> usize {
-        self.leaked
+    pub fn now(&self) -> Stamp {
+        self.clock.now()
+    }
+
+    pub fn leave_behind(&mut self, handle: JoinHandle<()>) {
+        self.left_behind.push(handle);
+    }
+
+    pub fn leaked(&mut self) -> usize {
+        let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.left_behind)
+            .into_iter()
+            .partition(JoinHandle::is_finished);
+        for handle in done {
+            let _ = handle.join();
+        }
+        self.left_behind = running;
+        self.left_behind.len()
     }
 
     pub fn check(&mut self) -> Vec<SupervisorAction> {
         let now = self.clock.now();
         let now_ms = now.mono_us / 1000;
+        let gap = now_ms.saturating_sub(self.last_check_ms);
+        self.last_check_ms = now_ms;
+        if gap > CHECK_EVERY_MS.saturating_add(self.threshold_ms) {
+            tracing::warn!(
+                gap_ms = gap,
+                "supervisor itself was paused, skipping one stall check"
+            );
+            for w in &self.actors {
+                w.heartbeat.beat(now_ms);
+            }
+            return Vec::new();
+        }
+        let mut leaving = self.leaked();
         let mut actions = Vec::new();
         for w in std::mem::take(&mut self.actors) {
             let last = w.heartbeat.last();
             if w.heartbeat.is_closed() {
+                if w.heartbeat.panicked() {
+                    actions.push(self.panicked(w.kind));
+                }
                 continue;
             }
             let threshold = if w.heartbeat.in_grace() {
@@ -90,21 +194,33 @@ impl Supervisor {
                 continue;
             }
             if !w.heartbeat.close_if_unchanged(last) {
-                if !w.heartbeat.is_closed() {
+                if !w.heartbeat.is_closed() || w.heartbeat.panicked() {
                     self.actors.push(w);
                 }
                 continue;
             }
-            actions.push(self.stalled(w, now));
+            actions.push(self.stalled(w, now, &mut leaving));
         }
         actions
     }
 
-    fn stalled(&mut self, w: Watched, now: Stamp) -> SupervisorAction {
-        let replaced = self.leaked < self.max_leaked;
-        let record = record_stall(&self.quarantine, w.kind.name(), &w.inflight, now, replaced);
+    fn panicked(&mut self, kind: ActorKind) -> SupervisorAction {
+        let count = self.panics.entry(kind).or_insert(0);
+        *count += 1;
+        if *count <= MAX_PANIC_RESTARTS {
+            SupervisorAction::Panicked(kind)
+        } else {
+            SupervisorAction::PanickedTooOften(kind)
+        }
+    }
+
+    fn stalled(&mut self, w: Watched, now: Stamp, leaving: &mut usize) -> SupervisorAction {
+        let record = record_stall(&self.quarantine, w.kind.name(), &w.inflight, now, false);
+        let repeated_idle = record.target.is_none() && !self.idle_stalls.insert(w.kind);
+        let replaced = w.kind != ActorKind::Nvml && !repeated_idle && *leaving < self.max_leaked;
+        *leaving += 1;
+        let record = StallRecord { replaced, ..record };
         if replaced {
-            self.leaked += 1;
             SupervisorAction::Stalled(record, w.kind)
         } else {
             SupervisorAction::GiveUp(record, w.kind)
@@ -151,7 +267,7 @@ fn start(
     spawn_actor(kind, ctx_factory(kind, heartbeat, inflight))
 }
 
-fn panic_text(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_string()
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -207,19 +323,19 @@ pub fn run_supervised(
     }
     while sleep_unless_stopped(&stop, CHECK_EVERY_MS) {
         for action in sup.check() {
-            let (record, kind, respawn) = match action {
-                SupervisorAction::Stalled(record, kind) => (record, kind, true),
-                SupervisorAction::GiveUp(record, kind) => (record, kind, false),
-            };
-            live.remove(&kind);
-            let sent = tx.send(Envelope {
-                at: record.since,
-                event: Event::Stall(record),
-            });
-            if sent.is_err() {
-                return;
+            let kind = action.kind();
+            let old = live.remove(&kind);
+            for envelope in action.reports(sup.now()) {
+                if tx.send(envelope).is_err() {
+                    return;
+                }
             }
-            if respawn {
+            if let Some(handle) = old
+                && action.leaves_thread_behind()
+            {
+                sup.leave_behind(handle);
+            }
+            if action.respawns() {
                 let handle = start(&mut sup, &ctx_factory, kind);
                 live.insert(kind, handle);
             }
@@ -253,6 +369,48 @@ mod tests {
             max_leaked_threads: cap,
             ..Config::default()
         }
+    }
+
+    fn step(clock: &FakeClock, sup: &mut Supervisor, ms: u64) -> Vec<SupervisorAction> {
+        let mut left = ms;
+        let mut actions = Vec::new();
+        while left > 0 {
+            let slice = left.min(CHECK_EVERY_MS);
+            clock.advance_ms(slice);
+            left -= slice;
+            actions.extend(sup.check());
+        }
+        actions
+    }
+
+    #[derive(Default)]
+    struct Gate(Arc<AtomicBool>);
+
+    impl Gate {
+        fn thread(&self) -> JoinHandle<()> {
+            let open = self.0.clone();
+            thread::spawn(move || {
+                while !open.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        }
+
+        fn open(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    fn with_target(pid: u32) -> InFlight {
+        let inflight = InFlight::new();
+        inflight.set(Target::Pid { pid, start: 1 });
+        inflight
     }
 
     #[test]
@@ -306,6 +464,8 @@ mod tests {
             )]
         );
         assert!(hb.is_closed());
+        let gate = Gate::default();
+        sup.leave_behind(gate.thread());
         assert_eq!(sup.leaked(), 1);
         clock.advance_ms(16_000);
         assert!(sup.check().is_empty());
@@ -329,11 +489,15 @@ mod tests {
     #[test]
     fn gives_up_after_cap() {
         let (clock, _q, mut sup) = setup(period_5s(4));
+        let gate = Gate::default();
         let mut actions = Vec::new();
-        for _ in 0..5 {
-            sup.register(ActorKind::Devcd, Heartbeat::default(), InFlight::new());
+        for pid in 0..5 {
+            sup.register(ActorKind::Devcd, Heartbeat::default(), with_target(pid));
             clock.advance_ms(16_000);
-            actions.extend(sup.check());
+            for action in sup.check() {
+                sup.leave_behind(gate.thread());
+                actions.push(action);
+            }
         }
         assert_eq!(actions.len(), 5);
         for a in &actions[..4] {
@@ -347,9 +511,204 @@ mod tests {
             "{:?}",
             actions[4]
         );
-        assert_eq!(sup.leaked(), 4);
+        assert_eq!(sup.leaked(), 5);
         clock.advance_ms(16_000);
         assert!(sup.check().is_empty());
+    }
+
+    #[test]
+    fn left_behind_threads_that_finish_give_their_slot_back() {
+        let (clock, _q, mut sup) = setup(period_5s(1));
+        let first_gate = Gate::default();
+        sup.register(ActorKind::ProcScan, Heartbeat::default(), with_target(1));
+        clock.advance_ms(16_000);
+        let first = sup.check();
+        assert!(
+            matches!(first.as_slice(), [SupervisorAction::Stalled(r, _)] if r.replaced),
+            "{first:?}"
+        );
+        sup.leave_behind(first_gate.thread());
+        sup.register(ActorKind::Ras, Heartbeat::default(), with_target(2));
+        clock.advance_ms(16_000);
+        let second = sup.check();
+        assert!(
+            matches!(second.as_slice(), [SupervisorAction::GiveUp(r, ActorKind::Ras)] if !r.replaced),
+            "{second:?}"
+        );
+        let second_gate = Gate::default();
+        sup.leave_behind(second_gate.thread());
+        assert_eq!(sup.leaked(), 2);
+        first_gate.open();
+        second_gate.open();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.leaked() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "left-behind threads never finished"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        sup.register(ActorKind::ProcScan, Heartbeat::default(), with_target(3));
+        clock.advance_ms(16_000);
+        let third = sup.check();
+        assert!(
+            matches!(third.as_slice(), [SupervisorAction::Stalled(r, ActorKind::ProcScan)] if r.replaced),
+            "{third:?}"
+        );
+    }
+
+    #[test]
+    fn several_stalls_in_one_round_share_the_budget() {
+        let (clock, _q, mut sup) = setup(period_5s(2));
+        for (pid, kind) in [ActorKind::ProcScan, ActorKind::Ras, ActorKind::Pmsg]
+            .into_iter()
+            .enumerate()
+        {
+            sup.register(kind, Heartbeat::default(), with_target(pid as u32));
+        }
+        clock.advance_ms(16_000);
+        let actions = sup.check();
+        let replaced: Vec<bool> = actions
+            .iter()
+            .map(|a| matches!(a, SupervisorAction::Stalled(r, _) if r.replaced))
+            .collect();
+        assert_eq!(replaced, vec![true, true, false], "{actions:?}");
+    }
+
+    #[test]
+    fn a_panicked_actor_is_restarted_without_spending_the_budget_then_left_down() {
+        let (clock, _q, mut sup) = setup(period_5s(0));
+        let mut actions = Vec::new();
+        for _ in 0..=MAX_PANIC_RESTARTS {
+            let hb = Heartbeat::default();
+            sup.register(ActorKind::ProcScan, hb.clone(), InFlight::new());
+            hb.mark_panicked();
+            hb.close();
+            actions.extend(step(&clock, &mut sup, 1000));
+            assert_eq!(sup.leaked(), 0);
+        }
+        let expected: Vec<SupervisorAction> = (0..MAX_PANIC_RESTARTS)
+            .map(|_| SupervisorAction::Panicked(ActorKind::ProcScan))
+            .chain([SupervisorAction::PanickedTooOften(ActorKind::ProcScan)])
+            .collect();
+        assert_eq!(actions, expected);
+        assert!(actions[0].respawns());
+        assert!(!actions[0].leaves_thread_behind());
+        assert!(!actions[3].respawns());
+        assert!(step(&clock, &mut sup, 30_000).is_empty());
+    }
+
+    #[test]
+    fn a_heartbeat_closed_without_a_panic_is_not_restarted() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Pmsg, hb.clone(), InFlight::new());
+        hb.close();
+        assert!(step(&clock, &mut sup, 30_000).is_empty());
+    }
+
+    #[test]
+    fn reports_name_what_happened() {
+        let since = Stamp {
+            mono_us: 5,
+            wall_ms: 6,
+        };
+        let now = Stamp {
+            mono_us: 7,
+            wall_ms: 8,
+        };
+        let record = |actor: &str| StallRecord {
+            actor: actor.to_string(),
+            target: None,
+            since,
+            replaced: false,
+        };
+        let codes = |action: SupervisorAction| -> Vec<String> {
+            action
+                .reports(now)
+                .into_iter()
+                .map(|e| match e.event {
+                    Event::Stall(r) => format!("stall:{}", r.actor),
+                    Event::KmsgIssue { code, detail } => {
+                        assert!(!detail.is_empty());
+                        code
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            codes(SupervisorAction::GiveUp(record("nvml"), ActorKind::Nvml)),
+            vec!["stall:nvml", NVML_STALLED]
+        );
+        assert_eq!(
+            codes(SupervisorAction::GiveUp(record("ras"), ActorKind::Ras)),
+            vec!["stall:ras"]
+        );
+        assert_eq!(
+            codes(SupervisorAction::Stalled(record("ras"), ActorKind::Ras)),
+            vec!["stall:ras"]
+        );
+        assert!(codes(SupervisorAction::Panicked(ActorKind::Ras)).is_empty());
+        assert_eq!(
+            codes(SupervisorAction::PanickedTooOften(ActorKind::Ras)),
+            vec![ACTOR_DOWN_AFTER_PANICS]
+        );
+    }
+
+    #[test]
+    fn a_supervisor_pause_longer_than_the_threshold_is_not_a_stall() {
+        let (clock, q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        let inflight = InFlight::new();
+        inflight.set(Target::Pid { pid: 7, start: 9 });
+        sup.register(ActorKind::ProcScan, hb.clone(), inflight);
+        clock.advance_ms(1000);
+        assert!(sup.check().is_empty());
+        clock.advance_ms(40_000);
+        assert!(sup.check().is_empty());
+        assert!(!hb.is_closed());
+        clock.advance_ms(1000);
+        assert!(sup.check().is_empty());
+        assert!(q.snapshot().is_empty());
+        for _ in 0..15 {
+            clock.advance_ms(1000);
+            sup.check();
+        }
+        assert!(hb.is_closed());
+    }
+
+    #[test]
+    fn stall_without_a_target_is_not_restarted_twice() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        sup.register(ActorKind::Devcd, Heartbeat::default(), InFlight::new());
+        clock.advance_ms(16_000);
+        let first = sup.check();
+        assert!(
+            matches!(first.as_slice(), [SupervisorAction::Stalled(r, ActorKind::Devcd)] if r.replaced),
+            "{first:?}"
+        );
+        sup.register(ActorKind::Devcd, Heartbeat::default(), InFlight::new());
+        clock.advance_ms(16_000);
+        let second = sup.check();
+        assert!(
+            matches!(second.as_slice(), [SupervisorAction::GiveUp(r, ActorKind::Devcd)] if !r.replaced),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn stalled_nvml_is_left_down() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
+        hb.end_grace();
+        clock.advance_ms(16_000);
+        let actions = sup.check();
+        assert!(
+            matches!(actions.as_slice(), [SupervisorAction::GiveUp(r, ActorKind::Nvml)] if !r.replaced && r.actor == "nvml"),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -389,8 +748,7 @@ mod tests {
         let hb = Heartbeat::default();
         sup.register(ActorKind::Pmsg, hb.clone(), InFlight::new());
         hb.close();
-        clock.advance_ms(60_000);
-        assert!(sup.check().is_empty());
+        assert!(step(&clock, &mut sup, 60_000).is_empty());
         assert_eq!(sup.leaked(), 0);
     }
 
@@ -400,11 +758,9 @@ mod tests {
         let hb = Heartbeat::default();
         sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
         assert!(hb.in_grace());
-        clock.advance_ms(119_000);
-        assert!(sup.check().is_empty());
+        assert!(step(&clock, &mut sup, 119_000).is_empty());
         assert!(!hb.is_closed());
-        clock.advance_ms(2_000);
-        let actions = sup.check();
+        let actions = step(&clock, &mut sup, 2_000);
         assert_eq!(actions.len(), 1);
         assert!(hb.is_closed());
     }
@@ -428,15 +784,12 @@ mod tests {
         let (clock, _q, mut sup) = setup(period_5s(4));
         let hb = Heartbeat::default();
         sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
-        clock.advance_ms(60_000);
-        assert!(sup.check().is_empty());
+        assert!(step(&clock, &mut sup, 60_000).is_empty());
         hb.beat(clock.now().mono_us / 1000);
         hb.end_grace();
         assert!(!hb.in_grace());
-        clock.advance_ms(14_000);
-        assert!(sup.check().is_empty());
-        clock.advance_ms(2_000);
-        assert_eq!(sup.check().len(), 1);
+        assert!(step(&clock, &mut sup, 14_000).is_empty());
+        assert_eq!(step(&clock, &mut sup, 2_000).len(), 1);
     }
 
     #[test]

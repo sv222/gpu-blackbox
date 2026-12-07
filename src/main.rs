@@ -11,6 +11,7 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 
 use gpu_blackbox::clock::{Clock, RealClock};
 use gpu_blackbox::config::Config;
+use gpu_blackbox::core::redact::Redactor;
 use gpu_blackbox::core::ring::{Phase, RingEntry};
 use gpu_blackbox::daemon::{RunOpts, run};
 use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_with_state_dir, render_table};
@@ -136,7 +137,9 @@ fn run_doctor(source: &Source, state_dir: &std::path::Path) -> Result<ExitCode, 
 
 fn run_snapshot(source: &Source) -> Result<ExitCode, String> {
     let (fs, cfg) = source.open()?;
+    let redactor = Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra: {e}"))?;
     let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
+    let entry = redactor.redact_entry(&entry, &mut BTreeMap::new());
     let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
     println!("{text}");
     Ok(ExitCode::SUCCESS)

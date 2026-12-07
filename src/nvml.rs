@@ -1,12 +1,13 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
-use nvml_wrapper::Nvml;
 use nvml_wrapper::bitmasks::event::EventTypes;
 use nvml_wrapper::enums::event::XidError;
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::event::EventSet;
+use nvml_wrapper::{Device, Nvml};
 
 use crate::classify::{Bdf, TriggerKind};
 use crate::event::NvmlEvent;
@@ -15,11 +16,17 @@ const UNKNOWN_XID: u32 = 999;
 
 pub trait NvmlEvents: Send {
     fn wait(&mut self, timeout_ms: u32) -> Result<Option<NvmlEvent>, String>;
+
+    fn skipped(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 struct LiveEvents {
     set: ManuallyDrop<EventSet<'static>>,
     nvml: *mut Nvml,
+    bdfs: BTreeMap<usize, Bdf>,
+    skipped: Vec<String>,
 }
 
 unsafe impl Send for LiveEvents {}
@@ -59,31 +66,102 @@ fn normalize_bus_id(raw: &str) -> Option<Bdf> {
     Bdf::parse(&format!("{domain}:{rest}"))
 }
 
-fn register_all(raw: *mut Nvml) -> Result<ManuallyDrop<EventSet<'static>>, String> {
+struct Registered {
+    set: EventSet<'static>,
+    bdfs: BTreeMap<usize, Bdf>,
+    skipped: Vec<String>,
+}
+
+fn handle_key(device: &Device<'_>) -> usize {
+    unsafe { device.handle() as usize }
+}
+
+fn fresh_set(
+    nvml: &'static Nvml,
+    accepted: &[(Device<'static>, EventTypes)],
+) -> Result<EventSet<'static>, String> {
+    let mut set = nvml
+        .create_event_set()
+        .map_err(|e| format!("NVML event set create failed: {e}"))?;
+    for (device, events) in accepted {
+        set = device
+            .register_events(*events, set)
+            .map_err(|e| format!("NVML event set rebuild failed: {e}"))?;
+    }
+    Ok(set)
+}
+
+fn register_all(raw: *mut Nvml) -> Result<Registered, String> {
     let nvml: &'static Nvml = unsafe { &*raw };
     let count = nvml
         .device_count()
         .map_err(|e| format!("NVML device count failed: {e}"))?;
-    let mut set = nvml
-        .create_event_set()
-        .map_err(|e| format!("NVML event set create failed: {e}"))?;
     let wanted = EventTypes::CRITICAL_XID_ERROR | EventTypes::DOUBLE_BIT_ECC_ERROR;
+    let mut set = fresh_set(nvml, &[])?;
+    let mut accepted: Vec<(Device<'static>, EventTypes)> = Vec::new();
+    let mut bdfs = BTreeMap::new();
+    let mut skipped = Vec::new();
     for index in 0..count {
-        let device = nvml
-            .device_by_index(index)
-            .map_err(|e| format!("NVML device {index} lookup failed: {e}"))?;
-        set = device
-            .register_events(wanted, set)
-            .map_err(|e| format!("NVML register events on device {index} failed: {e}"))?;
+        let device = match nvml.device_by_index(index) {
+            Ok(device) => device,
+            Err(e) => {
+                skipped.push(format!("index={index} reason=lookup failed: {e}"));
+                continue;
+            }
+        };
+        let Some(bdf) = device
+            .pci_info()
+            .ok()
+            .and_then(|info| normalize_bus_id(&info.bus_id))
+        else {
+            skipped.push(format!("index={index} reason=no PCI bus id"));
+            continue;
+        };
+        let events = match device.supported_event_types() {
+            Ok(supported) => wanted & supported,
+            Err(_) => wanted,
+        };
+        if events.is_empty() {
+            skipped.push(format!(
+                "index={index} bdf={} reason=no Xid or DBE events supported",
+                bdf.as_str()
+            ));
+            continue;
+        }
+        set = match device.register_events(events, set) {
+            Ok(set) => {
+                bdfs.insert(handle_key(&device), bdf);
+                accepted.push((device, events));
+                set
+            }
+            Err(e) => {
+                skipped.push(format!(
+                    "index={index} bdf={} reason=register events failed: {e}",
+                    bdf.as_str()
+                ));
+                fresh_set(nvml, &accepted)?
+            }
+        };
     }
-    Ok(ManuallyDrop::new(set))
+    if count > 0 && accepted.is_empty() {
+        return Err(format!(
+            "no NVML device accepted event registration: {}",
+            skipped.join("; ")
+        ));
+    }
+    Ok(Registered { set, bdfs, skipped })
 }
 
 pub fn open_nvml(lib: Option<&Path>) -> Result<Box<dyn NvmlEvents>, String> {
     let nvml = init(lib)?;
     let raw = Box::into_raw(Box::new(nvml));
     match register_all(raw) {
-        Ok(set) => Ok(Box::new(LiveEvents { set, nvml: raw })),
+        Ok(registered) => Ok(Box::new(LiveEvents {
+            set: ManuallyDrop::new(registered.set),
+            nvml: raw,
+            bdfs: registered.bdfs,
+            skipped: registered.skipped,
+        })),
         Err(reason) => {
             unsafe { drop(Box::from_raw(raw)) };
             Err(reason)
@@ -115,12 +193,12 @@ impl NvmlEvents for LiveEvents {
         } else {
             return Ok(None);
         };
-        let bdf = data
-            .device
-            .pci_info()
-            .ok()
-            .and_then(|info| normalize_bus_id(&info.bus_id));
+        let bdf = self.bdfs.get(&handle_key(&data.device)).cloned();
         Ok(Some(NvmlEvent { bdf, kind }))
+    }
+
+    fn skipped(&self) -> Vec<String> {
+        self.skipped.clone()
     }
 }
 
