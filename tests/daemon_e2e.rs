@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gpu_blackbox::config::Config;
 use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
 use nix::time::{ClockId, clock_gettime};
@@ -19,6 +20,7 @@ use tempfile::TempDir;
 const BOOT_ID: &str = "6f1c2a9e-0000-4000-8000-000000000001";
 const BOOT8: &str = "6f1c2a9e";
 const PERIOD_MS: u64 = 500;
+const NO_NVML_LIB: &str = "/nonexistent.so";
 const DEVCD_LINK: &str = "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0";
 const XID79: &str =
     "NVRM: Xid (PCI:0000:03:00): 79, pid=100, name=python3, GPU has fallen off the bus.";
@@ -94,9 +96,14 @@ impl Node {
             .custom_flags(libc::O_NONBLOCK)
             .open(&fifo)
             .unwrap();
+        let host_independent = if extra_config.contains("nvml_lib") {
+            String::new()
+        } else {
+            format!("nvml_lib = \"{NO_NVML_LIB}\"\n")
+        };
         fs::write(
             work.path().join("config.toml"),
-            format!("period_ms = {PERIOD_MS}\nquiet_seconds = 2\n{extra_config}"),
+            format!("period_ms = {PERIOD_MS}\nquiet_seconds = 2\n{host_independent}{extra_config}"),
         )
         .unwrap();
         Node {
@@ -438,6 +445,27 @@ fn nvml_absent_still_works() {
     assert!(
         sources.contains(&("nvml".to_string(), "unavailable".to_string())),
         "{sources:?}"
+    );
+}
+
+fn nvml_lib_of(node: &Node) -> Option<PathBuf> {
+    let text = fs::read_to_string(node.work.path().join("config.toml")).unwrap();
+    Config::from_toml_str(&text).unwrap().nvml_lib
+}
+
+#[test]
+fn node_config_never_falls_back_to_the_host_nvml() {
+    assert_eq!(
+        nvml_lib_of(&Node::new("")),
+        Some(PathBuf::from(NO_NVML_LIB))
+    );
+    assert_eq!(
+        nvml_lib_of(&Node::new("stall_min_ms = 1500\n")),
+        Some(PathBuf::from(NO_NVML_LIB))
+    );
+    assert_eq!(
+        nvml_lib_of(&Node::new("nvml_lib = \"/elsewhere.so\"\n")),
+        Some(PathBuf::from("/elsewhere.so"))
     );
 }
 
