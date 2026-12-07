@@ -241,13 +241,14 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 
 ### All vendors
 
-- Devcoredump: a new entry in `/sys/class/devcoredump` is a trigger. The data is read once, capped by `max_devcd_bytes`, and saved as an attachment.
+- Devcoredump: a new entry in `/sys/class/devcoredump` from a GPU is a trigger. A dump from another kind of device is ignored, with a `devcoredump_ignored` warning. The data is read once, capped by `max_devcd_bytes`, and saved as an attachment. It is read even when the GPU is quarantined until recovery or until the incident closes, because the dump sits in a kernel buffer. It is not read when the GPU is quarantined until reboot.
 - PCIe AER non-fatal and corrected lines are not triggers.
 
 ### Incidents
 
 - One incident is open at a time. More triggers join it. It closes after `quiet_seconds` of quiet, or after `max_incident_seconds`.
-- The first incident after boot is pinned. Rotation never deletes it.
+- The first incident of each boot is pinned. Rotation does not delete the pinned incidents of the newest 4 boots. Older pinned incidents can be removed.
+- One incident keeps at most 1000 triggers. More are counted in `collection.triggers_dropped`.
 - A long fault on one GPU (same GPU, same kind, within `chronic_seconds`) does not make new bundles. It adds lines to `followups.jsonl` of the earlier incident.
 - At most `max_new_incidents_per_hour` bundles per node.
 - At startup the daemon reads old kernel lines (backfill). A fault during boot or during a restart is often the most important one. These triggers are marked `backfilled: true`. The ring is empty then, so such a bundle has no pre-fault data.
@@ -258,22 +259,38 @@ Read this before you trust a bundle.
 
 - Correlation is not causation. The bundle lists processes that held a GPU handle. It does not say which one caused the fault, and it gives no root-cause verdict.
 - `confidence` tells how a candidate was chosen. `line_pid`: the kernel line names the pid, and the process is in the ring. `correlation`: the process held a handle to that GPU in the last entries before the fault. `deduced`: the faulted GPU is unknown, and the process held a handle to some GPU.
-- Clients behind an NVIDIA MPS server are not resolved. The candidate seen through the server has `via_mps: true`. The real client process is not named.
+- Clients behind an NVIDIA MPS server are not resolved. The candidate seen through the server has `via_mps: true`. The real client process is not named. A process that holds only `/dev/nvidiactl` and `/dev/nvidia-uvm` has `gpu_bdf: null`.
 - pmsg survives a warm reboot only. It does not survive a power cycle. Most x86 servers have no ramoops region configured, so `doctor` will show `pmsg` as failed there.
 - Silent hangs are not detected. If the kernel prints no line and no counter changes, there is no trigger.
-- A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind. If one blocks process teardown, the daemon does not hide that.
-- The `snapshot` command has no stall guard. It can hang on a wedged driver. Use the daemon (`run`) on nodes you suspect.
+- A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind at one time. A thread that returns later gives its place back. An actor panic restarts the actor up to 3 times. If a left-behind thread blocks process teardown, the daemon does not hide that.
+- NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
+- The `snapshot` command has no stall guard. It can hang on a wedged driver. Use the daemon (`run`) on nodes you suspect. Its output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The GPU is not queried after a fault. A quarantined GPU shows `skipped: quarantined` for driver data. After a trigger, the bundle only has what the ring already held.
 - The time of a kernel record is kernel time since boot. It is not converted to wall time. Both are stored.
+- Masking of secrets in `cmdline` has gaps. See [Privacy](#privacy).
+- An override in `[policy] xid_quarantine` only works for a code that is also in `trigger_xids`.
 
 ## Privacy
 
 - `environ` is never read.
-- `cmdline` default is `argv0`: only the program path is stored. With `full`, values after `--token`, `--password`, `--api-key` and `--secret` are masked, and so are `KEY=VALUE` pairs where the key contains token, secret, password, passwd, key or credential. With `none`, no command line is stored.
-- Paths under `/home/<user>` become `/home/<redacted>` unless `redact_home` is false.
+- `cmdline` default is `argv0`: only the program path is stored. With `full`, the value of a flag is masked when the flag name contains token, secret, password, passwd, key or credential (`--token X`, `--api-key=X`). The same holds for `KEY=VALUE` pairs and `--env=KEY=VALUE`. URL passwords (`https://user:pass@host`) and `Authorization` or `X-` secret header values are masked too. The rules also run inside a `sh -c` string. With `none`, no command line is stored.
+- Paths under `/home/<user>` and `/root` become `/home/<redacted>` unless `redact_home` is false.
+- `gpu-blackbox snapshot` redacts its output with the same rules as bundles.
 - `collection.redacted[]` in `incident.json` lists each rule that was applied and how many times.
 - A bundle still holds host names, process names and raw kernel lines. Check it before you share it.
+
+Limits of secret masking under the `full` policy:
+
+- The default `argv0` policy keeps only `argv[0]`, so it has none of the gaps below. Use `full` only when you need the arguments.
+- Short flags with a secret are not masked: `mysql -pSECRET`, `curl -u user:pass`.
+- Secrets inside JSON values are not masked.
+- A name without token, secret, password, passwd, key or credential is not masked. Examples: `AUTH`, `COOKIE`, `PAT`.
+- A bare positional token is not masked, for example `tool login abc123`.
+- Unbalanced quotes can stop a rule from matching.
+- An unquoted secret header inside a `sh -c` string masks the rest of that command, because the end of the header cannot be known.
+- Masking is wide on purpose. A harmless argument such as `--max-tokens 100` is masked too. A leaked secret is worse than a masked number.
+- Add your own patterns in `redact_extra`.
 
 ## Schema stability
 

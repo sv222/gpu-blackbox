@@ -28,3 +28,10 @@ First release.
 - A stuck driver thread can delay process exit.
 - `snapshot` has no stall guard and can hang on a wedged driver.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
+- `snapshot` output is redacted like bundles.
+- Secret masking under the `full` cmdline policy has gaps: short flags (`mysql -pSECRET`, `curl -u user:pass`), JSON values, names without token, secret, password, passwd, key or credential (`AUTH`, `COOKIE`, `PAT`), bare positional tokens, and unbalanced quotes. Harmless arguments such as `--max-tokens` are masked on purpose.
+- The default `argv0` policy keeps only `argv[0]`.
+- An unquoted secret header inside a `sh -c` string masks the rest of that command.
+- An actor stall uses part of a budget of 4 left-behind threads. A thread that exits gives its place back. An actor panic restarts the actor up to 3 times and does not use the budget.
+- NVML is not restarted after a stall.
+- An `xid_quarantine` override needs the code in `trigger_xids` too.
