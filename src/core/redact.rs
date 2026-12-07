@@ -19,49 +19,112 @@ static HOME: LazyLock<Regex> = LazyLock::new(|| {
 static SECRET_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(token|secret|password|passwd|key|credential)").unwrap());
 
-static SECRET_FLAG_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?P<flag>--?[\w.-]*(?:token|secret|password|passwd|key|credential)[\w.-]*)(?P<sep>=|\s+)(?P<val>"[^"]*"|'[^']*'|\S+)"#,
-    )
+const SECRET_WORDS: &str = "token|secret|password|passwd|key|credential";
+
+const AUTH_SCHEMES: &[&str] = &[
+    "basic",
+    "bearer",
+    "token",
+    "digest",
+    "negotiate",
+    "ntlm",
+    "apikey",
+    "api-key",
+    "bot",
+    "hmac",
+    "mac",
+    "oauth",
+    "aws4-hmac-sha256",
+];
+
+static SECRET_FLAG_EQ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(?P<flag>--?[\w.-]*(?:{SECRET_WORDS})[\w.-]*)(?P<sep>=)(?P<val>"[^"]*"|'[^']*'|\S+)"#
+    ))
+    .unwrap()
+});
+
+static SECRET_FLAG_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(?P<flag>--?[\w.-]*(?:{SECRET_WORDS})[\w.-]*)(?P<sep>\s+)(?P<val>"[^"]*"|'[^']*'|[^\s-]\S*)"#
+    ))
     .unwrap()
 });
 
 static SECRET_NAME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?P<name>[A-Za-z0-9_]*(?:token|secret|password|passwd|key|credential)[A-Za-z0-9_]*)=(?P<val>"[^"]*"|'[^']*'|\S+)"#,
-    )
+    Regex::new(&format!(
+        r#"(?i)(?P<name>[A-Za-z0-9_]*(?:{SECRET_WORDS})[A-Za-z0-9_]*)=(?P<val>"[^"]*"|'[^']*'|\S+)"#
+    ))
     .unwrap()
 });
 
-static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(?P<head>(?:\b(?:proxy-)?authorization|\bx-(?:[\w-]*(?:{SECRET_WORDS})[\w-]*|auth[\w-]*))\s*:\s*)(?P<scheme>[A-Za-z][\w.-]*\s+)?(?P<val>"[^"]*"|'[^']*'|[^\s-]\S*)"#
+    ))
+    .unwrap()
+});
+
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/\s:@]*):(?P<val>\S+)@").unwrap()
 });
+
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<val>[^/\s:@]+)@").unwrap()
+});
+
+fn split_closing_quote(val: &str) -> (&str, &str) {
+    let is_quote = |c: char| c == '"' || c == '\'';
+    match val.strip_suffix(is_quote) {
+        Some(body) if !body.contains(is_quote) => (body, &val[body.len()..]),
+        _ => (val, ""),
+    }
+}
 
 fn mask_matches(
     re: &Regex,
     text: &str,
     secrets: &mut u64,
-    rewrite: impl Fn(&Captures<'_>) -> String,
+    rewrite: impl Fn(&Captures<'_>, &str) -> String,
 ) -> String {
     re.replace_all(text, |caps: &Captures<'_>| {
-        if &caps["val"] == MASK {
+        let (body, closer) = split_closing_quote(&caps["val"]);
+        if body == MASK {
             return caps[0].to_string();
         }
         *secrets += 1;
-        rewrite(caps)
+        rewrite(caps, closer)
     })
     .into_owned()
 }
 
+fn is_auth_scheme(word: &str) -> bool {
+    AUTH_SCHEMES.contains(&word.trim().to_ascii_lowercase().as_str())
+}
+
 fn mask_secrets(text: &str, secrets: &mut u64) -> String {
-    let text = mask_matches(&SECRET_FLAG_VALUE, text, secrets, |c| {
-        format!("{}{}{MASK}", &c["flag"], &c["sep"])
+    let text = mask_matches(&SECRET_HEADER, text, secrets, |c, closer| {
+        let scheme = c
+            .name("scheme")
+            .map(|m| m.as_str())
+            .filter(|s| is_auth_scheme(s))
+            .unwrap_or("");
+        format!("{}{scheme}{MASK}{closer}", &c["head"])
     });
-    let text = mask_matches(&SECRET_NAME_VALUE, &text, secrets, |c| {
-        format!("{}={MASK}", &c["name"])
+    let text = mask_matches(&SECRET_FLAG_EQ, &text, secrets, |c, closer| {
+        format!("{}{}{MASK}{closer}", &c["flag"], &c["sep"])
     });
-    mask_matches(&URL_USERINFO, &text, secrets, |c| {
+    let text = mask_matches(&SECRET_FLAG_SPACE, &text, secrets, |c, closer| {
+        format!("{}{}{MASK}{closer}", &c["flag"], &c["sep"])
+    });
+    let text = mask_matches(&SECRET_NAME_VALUE, &text, secrets, |c, closer| {
+        format!("{}={MASK}{closer}", &c["name"])
+    });
+    let text = mask_matches(&URL_PASSWORD, &text, secrets, |c, _| {
         format!("{}{}:{MASK}@", &c["scheme"], &c["user"])
+    });
+    mask_matches(&URL_USERINFO, &text, secrets, |c, _| {
+        format!("{}{MASK}@", &c["scheme"])
     })
 }
 
@@ -554,19 +617,188 @@ mod tests {
             expected: &["sh", "-c", "python train.py --epochs 10 --lr 3"],
         },
         Row {
-            name: "urls without a password stay as they are",
+            name: "urls without userinfo stay as they are",
             policy: CmdlinePolicy::Full,
             input: &[
                 "git",
                 "clone",
-                "ssh://git@host/repo.git",
+                "git@github.com:org/repo.git",
                 "http://example.com:8080/a",
+                "https://github.com/o/r",
             ],
             expected: &[
                 "git",
                 "clone",
-                "ssh://git@host/repo.git",
+                "git@github.com:org/repo.git",
                 "http://example.com:8080/a",
+                "https://github.com/o/r",
+            ],
+        },
+        Row {
+            name: "url userinfo without a colon is masked whole",
+            policy: CmdlinePolicy::Full,
+            input: &["git", "clone", "https://ghp_abc123@github.com/o/r.git"],
+            expected: &["git", "clone", "https://<redacted>@github.com/o/r.git"],
+        },
+        Row {
+            name: "url userinfo without a colon is masked even for ssh git",
+            policy: CmdlinePolicy::Full,
+            input: &["git", "clone", "ssh://git@host/repo.git"],
+            expected: &["git", "clone", "ssh://<redacted>@host/repo.git"],
+        },
+        Row {
+            name: "url userinfo without a colon inside a whole command",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "curl https://tok@host/x -o out"],
+            expected: &["sh", "-c", "curl https://<redacted>@host/x -o out"],
+        },
+        Row {
+            name: "url userinfo without a colon in argv0",
+            policy: CmdlinePolicy::Argv0,
+            input: &["git clone https://ghp_abc123@github.com/o/r.git"],
+            expected: &["git clone https://<redacted>@github.com/o/r.git"],
+        },
+        Row {
+            name: "two urls in one command each get their own mask",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "x https://u:p@h1/a https://tok@h2/b"],
+            expected: &[
+                "sh",
+                "-c",
+                "x https://u:<redacted>@h1/a https://<redacted>@h2/b",
+            ],
+        },
+        Row {
+            name: "a value after a secret flag does not start with a dash",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "run --use-key-auth --password abc"],
+            expected: &["sh", "-c", "run --use-key-auth --password <redacted>"],
+        },
+        Row {
+            name: "a value after a secret flag does not start with a dash in argv0",
+            policy: CmdlinePolicy::Argv0,
+            input: &["run --use-key-auth --password abc"],
+            expected: &["run --use-key-auth --password <redacted>"],
+        },
+        Row {
+            name: "separate elements after a flag that takes no value",
+            policy: CmdlinePolicy::Full,
+            input: &["run", "--use-key-auth", "--password", "abc"],
+            expected: &["run", "--use-key-auth", "--password", "<redacted>"],
+        },
+        Row {
+            name: "a secret flag followed by another flag keeps both flags",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "x --token --verbose --lr 3"],
+            expected: &["sh", "-c", "x --token --verbose --lr 3"],
+        },
+        Row {
+            name: "a dash value after an equals sign is still masked",
+            policy: CmdlinePolicy::Full,
+            input: &["x", "--api-key=-abc", "sh -c 'y --password=-q'"],
+            expected: &[
+                "x",
+                "--api-key=<redacted>",
+                "sh -c 'y --password=<redacted>'",
+            ],
+        },
+        Row {
+            name: "authorization header with bearer as one element",
+            policy: CmdlinePolicy::Full,
+            input: &["curl", "-H", "Authorization: Bearer abc", "https://h/x"],
+            expected: &[
+                "curl",
+                "-H",
+                "Authorization: Bearer <redacted>",
+                "https://h/x",
+            ],
+        },
+        Row {
+            name: "authorization header schemes and case",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Authorization: Basic dXNlcjpwYXNz",
+                "authorization: token ghp_abc",
+                "AUTHORIZATION: bearer abc",
+                "Proxy-Authorization: Bearer abc",
+                "Authorization:Bearer abc",
+            ],
+            expected: &[
+                "Authorization: Basic <redacted>",
+                "authorization: token <redacted>",
+                "AUTHORIZATION: bearer <redacted>",
+                "Proxy-Authorization: Bearer <redacted>",
+                "Authorization:Bearer <redacted>",
+            ],
+        },
+        Row {
+            name: "authorization header without a known scheme is masked whole",
+            policy: CmdlinePolicy::Full,
+            input: &["Authorization: abc", "Authorization: Foo abc"],
+            expected: &["Authorization: <redacted>", "Authorization: <redacted>"],
+        },
+        Row {
+            name: "x token and key headers as one element",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "X-Auth-Token: abc",
+                "X-Api-Key: abc",
+                "x-api-key:abc",
+                "X-Amz-Security-Token: abc",
+                "X-Auth-User: bob",
+                "X-Vault-Token: abc",
+            ],
+            expected: &[
+                "X-Auth-Token: <redacted>",
+                "X-Api-Key: <redacted>",
+                "x-api-key:<redacted>",
+                "X-Amz-Security-Token: <redacted>",
+                "X-Auth-User: <redacted>",
+                "X-Vault-Token: <redacted>",
+            ],
+        },
+        Row {
+            name: "headers inside a whole command with quotes",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "sh",
+                "-c",
+                "curl -H \"Authorization: Bearer abc\" -H 'X-Api-Key: def' https://h/x",
+            ],
+            expected: &[
+                "sh",
+                "-c",
+                "curl -H \"Authorization: Bearer <redacted>\" -H 'X-Api-Key: <redacted>' https://h/x",
+            ],
+        },
+        Row {
+            name: "headers inside a whole command without quotes",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "curl -H X-Api-Key:abc -o out"],
+            expected: &["sh", "-c", "curl -H X-Api-Key:<redacted> -o out"],
+        },
+        Row {
+            name: "headers in argv0",
+            policy: CmdlinePolicy::Argv0,
+            input: &["curl -H 'Authorization: Bearer abc' -H \"X-Auth-Token: def\" url"],
+            expected: &[
+                "curl -H 'Authorization: Bearer <redacted>' -H \"X-Auth-Token: <redacted>\" url",
+            ],
+        },
+        Row {
+            name: "ordinary headers stay as they are",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Content-Type: application/json",
+                "Accept: */*",
+                "X-Request-Id: 42",
+                "User-Agent: curl/8",
+            ],
+            expected: &[
+                "Content-Type: application/json",
+                "Accept: */*",
+                "X-Request-Id: 42",
+                "User-Agent: curl/8",
             ],
         },
         Row {
@@ -603,6 +835,35 @@ mod tests {
         assert_eq!(count_of(&counts, "secret_arg"), 2);
         let (_, counts) = r.redact_cmdline(&argv(&["sh", "-c", "x --token a --password=b"]));
         assert_eq!(count_of(&counts, "secret_arg"), 2);
+    }
+
+    #[test]
+    fn headers_and_urls_count_once_each() {
+        let r = redactor(CmdlinePolicy::Full);
+        let (_, counts) = r.redact_cmdline(&argv(&[
+            "curl",
+            "-H",
+            "Authorization: Bearer abc",
+            "-H",
+            "X-Api-Key: def",
+            "https://tok@h/x",
+        ]));
+        assert_eq!(count_of(&counts, "secret_arg"), 3);
+    }
+
+    #[test]
+    fn masking_twice_changes_nothing() {
+        let r = redactor(CmdlinePolicy::Full);
+        let once = r
+            .redact_cmdline(&argv(&[
+                "sh",
+                "-c",
+                "curl -H 'Authorization: Bearer abc' https://tok@h/x https://u:p@h/y --token t",
+            ]))
+            .0;
+        let (twice, counts) = r.redact_cmdline(&once);
+        assert_eq!(twice, once);
+        assert_eq!(count_of(&counts, "secret_arg"), 0);
     }
 
     #[test]
