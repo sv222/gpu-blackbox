@@ -1,16 +1,20 @@
 pub mod kmsg;
 pub mod nvml;
 pub mod periodic;
+pub mod persist;
 pub mod pmsg;
 pub mod supervisor;
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::actors::persist::Progress;
+use crate::actors::supervisor::panic_text;
 use crate::classify::Bdf;
 use crate::clock::Clock;
 use crate::config::Config;
@@ -22,11 +26,13 @@ use crate::scan::devices::Majors;
 
 const CLOSED: u64 = u64::MAX;
 const SLICE_MS: u64 = 200;
+pub const ACTOR_PANICKED: &str = "actor_panicked";
 
 #[derive(Clone, Default, Debug)]
 pub struct Heartbeat {
     last: Arc<AtomicU64>,
     grace: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
 }
 
 impl Heartbeat {
@@ -36,11 +42,19 @@ impl Heartbeat {
     }
 
     pub fn last(&self) -> u64 {
-        self.last.load(Ordering::Relaxed)
+        self.last.load(Ordering::Acquire)
     }
 
     pub fn close(&self) {
-        self.last.store(CLOSED, Ordering::Relaxed);
+        self.last.store(CLOSED, Ordering::Release);
+    }
+
+    pub fn mark_panicked(&self) {
+        self.panicked.store(true, Ordering::Release);
+    }
+
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -99,6 +113,7 @@ pub struct SharedTables {
     pub pmsg: Mutex<PmsgState>,
     pub boot_id: String,
     pub state_dir: Option<PathBuf>,
+    pub progress: Progress,
 }
 
 impl SharedTables {
@@ -117,6 +132,7 @@ impl SharedTables {
             pmsg: Mutex::new(pmsg),
             boot_id,
             state_dir,
+            progress: Progress::default(),
         }
     }
 
@@ -191,19 +207,30 @@ impl ActorCtx {
 
 static GENERATIONS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+fn run_body(kind: ActorKind, ctx: &ActorCtx) {
+    match kind {
+        ActorKind::Kmsg => kmsg::run_kmsg(ctx),
+        ActorKind::ProcScan => periodic::run_proc_scan(ctx),
+        ActorKind::NvidiaProc => periodic::run_nvidia_proc(ctx),
+        ActorKind::Ras => periodic::run_ras(ctx),
+        ActorKind::Devcd => periodic::run_devcd(ctx),
+        ActorKind::Nvml => nvml::run_nvml(ctx),
+        ActorKind::Pmsg => pmsg::run_pmsg(ctx),
+    }
+}
+
 pub fn spawn_actor(kind: ActorKind, ctx: ActorCtx) -> JoinHandle<()> {
     let generation = GENERATIONS[kind as usize].fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("gbb-{}-{generation}", kind.name()))
         .spawn(move || {
-            match kind {
-                ActorKind::Kmsg => kmsg::run_kmsg(&ctx),
-                ActorKind::ProcScan => periodic::run_proc_scan(&ctx),
-                ActorKind::NvidiaProc => periodic::run_nvidia_proc(&ctx),
-                ActorKind::Ras => periodic::run_ras(&ctx),
-                ActorKind::Devcd => periodic::run_devcd(&ctx),
-                ActorKind::Nvml => nvml::run_nvml(&ctx),
-                ActorKind::Pmsg => pmsg::run_pmsg(&ctx),
+            let outcome = catch_unwind(AssertUnwindSafe(|| run_body(kind, &ctx)));
+            if let Err(payload) = outcome {
+                ctx.send(Event::KmsgIssue {
+                    code: ACTOR_PANICKED.to_string(),
+                    detail: format!("actor={} panic={}", kind.name(), panic_text(&*payload)),
+                });
+                ctx.heartbeat.mark_panicked();
             }
             ctx.heartbeat.close();
         })
@@ -381,6 +408,105 @@ mod tests {
         assert!(handle.thread().name().unwrap().starts_with("gbb-nvml-"));
         hb.close();
         handle.join().unwrap();
+    }
+
+    struct PanicFs;
+
+    impl RootFs for PanicFs {
+        fn read_to_string(&self, _: &str, _: usize) -> std::io::Result<String> {
+            panic!("injected read_to_string panic")
+        }
+        fn read_bytes(&self, _: &str, _: usize) -> std::io::Result<Vec<u8>> {
+            panic!("injected read_bytes panic")
+        }
+        fn read_dir(&self, _: &str) -> std::io::Result<Vec<String>> {
+            panic!("injected read_dir panic")
+        }
+        fn read_link(&self, _: &str) -> std::io::Result<String> {
+            panic!("injected read_link panic")
+        }
+        fn stat_rdev(&self, _: &str) -> std::io::Result<Option<(u32, u32)>> {
+            panic!("injected stat_rdev panic")
+        }
+        fn exists(&self, _: &str) -> bool {
+            panic!("injected exists panic")
+        }
+        fn is_char_device(&self, _: &str) -> bool {
+            panic!("injected is_char_device panic")
+        }
+        fn open_read(&self, _: &str) -> std::io::Result<std::fs::File> {
+            panic!("injected open_read panic")
+        }
+        fn open_rw(&self, _: &str) -> std::io::Result<std::fs::File> {
+            panic!("injected open_rw panic")
+        }
+        fn open_append(&self, _: &str) -> std::io::Result<std::fs::File> {
+            panic!("injected open_append panic")
+        }
+        fn open_write_existing(&self, _: &str) -> std::io::Result<std::fs::File> {
+            panic!("injected open_write_existing panic")
+        }
+    }
+
+    #[test]
+    fn a_panicking_actor_closes_its_heartbeat_and_reports_the_panic() {
+        let (ctx, rx) = test_ctx(Arc::new(PanicFs), test_clock(), Config::default(), None);
+        let hb = ctx.heartbeat.clone();
+        let handle = spawn_actor(ActorKind::Kmsg, ctx);
+        assert!(handle.join().is_ok());
+        assert!(hb.is_closed());
+        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert!(
+            matches!(got.as_slice(), [Event::KmsgIssue { code, detail }] if code == "actor_panicked" && detail.contains("actor=kmsg") && detail.contains("injected")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_kind_that_keeps_panicking_is_restarted_then_left_down() {
+        use crate::actors::supervisor::{
+            ACTOR_DOWN_AFTER_PANICS, MAX_PANIC_RESTARTS, Supervisor, run_supervised,
+        };
+        let clock = test_clock();
+        let (template, rx) = test_ctx(
+            Arc::new(PanicFs),
+            clock.clone(),
+            Config {
+                max_leaked_threads: 0,
+                ..Config::default()
+            },
+            None,
+        );
+        let sup = Supervisor::new(&template.cfg, template.quarantine.clone(), clock);
+        let stop = template.stop.clone();
+        let tx = template.tx.clone();
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let factory =
+                    move |_kind: ActorKind, heartbeat: Heartbeat, inflight: InFlight| ActorCtx {
+                        heartbeat,
+                        inflight,
+                        ..template.clone()
+                    };
+                run_supervised(factory, &[ActorKind::Kmsg], sup, tx, stop)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut codes = Vec::new();
+        while !codes.iter().any(|c| c == ACTOR_DOWN_AFTER_PANICS) {
+            assert!(Instant::now() < deadline, "{codes:?}");
+            if let Ok(env) = rx.recv_timeout(Duration::from_millis(100)) {
+                match env.event {
+                    Event::KmsgIssue { code, .. } => codes.push(code),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        let panics = codes.iter().filter(|c| *c == ACTOR_PANICKED).count();
+        assert_eq!(panics as u32, MAX_PANIC_RESTARTS + 1, "{codes:?}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::nvml::{NvmlEvents, open_nvml};
 use crate::schema::v1::SourceState;
 
 const WAIT_MS: u32 = 1000;
+pub const NVML_DEVICE_SKIPPED: &str = "nvml_device_skipped";
 
 pub fn run_nvml(ctx: &ActorCtx) {
     run_with(ctx, || open_nvml(ctx.cfg.nvml_lib.as_deref()));
@@ -31,6 +32,14 @@ fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, S
             return;
         }
     };
+    for detail in events.skipped() {
+        if !ctx.send(Event::KmsgIssue {
+            code: NVML_DEVICE_SKIPPED.to_string(),
+            detail,
+        }) {
+            return;
+        }
+    }
     while !ctx.should_exit() {
         let outcome = events.wait(WAIT_MS);
         if ctx.heartbeat.is_closed() {
@@ -70,9 +79,14 @@ mod tests {
     struct Script {
         steps: VecDeque<Result<Option<NvmlEvent>, String>>,
         on_empty: Option<Box<dyn FnMut() + Send>>,
+        skipped: Vec<String>,
     }
 
     impl NvmlEvents for Script {
+        fn skipped(&self) -> Vec<String> {
+            self.skipped.clone()
+        }
+
         fn wait(&mut self, _timeout_ms: u32) -> Result<Option<NvmlEvent>, String> {
             match self.steps.pop_front() {
                 Some(step) => step,
@@ -111,11 +125,35 @@ mod tests {
         let script = Script {
             steps: VecDeque::from([Ok(Some(xid(79))), Ok(Some(xid(45)))]),
             on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
         };
         run_with(&ctx, || Ok(Box::new(script)));
         let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
         assert_eq!(got, vec![Event::Nvml(xid(79)), Event::Nvml(xid(45))]);
         assert!(ctx.heartbeat.last() > 0);
+    }
+
+    #[test]
+    fn skipped_devices_are_reported_before_events() {
+        let (ctx, rx, _dir) = ctx();
+        let stop = ctx.stop.clone();
+        let script = Script {
+            steps: VecDeque::from([Ok(Some(xid(48)))]),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: vec!["index=1 bdf=0000:af:00.0 reason=register events failed: lost".into()],
+        };
+        run_with(&ctx, || Ok(Box::new(script)));
+        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        assert_eq!(
+            got,
+            vec![
+                Event::KmsgIssue {
+                    code: NVML_DEVICE_SKIPPED.into(),
+                    detail: "index=1 bdf=0000:af:00.0 reason=register events failed: lost".into(),
+                },
+                Event::Nvml(xid(48)),
+            ]
+        );
     }
 
     #[test]
@@ -139,6 +177,7 @@ mod tests {
         let script = Script {
             steps: VecDeque::from([Err("gpu lost".to_string())]),
             on_empty: None,
+            skipped: Vec::new(),
         };
         run_with(&ctx, || Ok(Box::new(script)));
         let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
@@ -155,6 +194,7 @@ mod tests {
         let script = Script {
             steps: VecDeque::from([Ok(Some(xid(79)))]),
             on_empty: None,
+            skipped: Vec::new(),
         };
         struct CloseOnWait(Script, crate::actors::Heartbeat);
         impl NvmlEvents for CloseOnWait {
@@ -177,6 +217,7 @@ mod tests {
         let script = Script {
             steps: VecDeque::new(),
             on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
         };
         run_with(&ctx, || {
             assert!(hb.in_grace());

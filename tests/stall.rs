@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gpu_blackbox::actors::persist::{Persister, Publisher, spawn_persister};
 use gpu_blackbox::actors::supervisor::{Supervisor, run_supervised};
 use gpu_blackbox::actors::{ActorCtx, ActorKind, Heartbeat, SharedTables};
 use gpu_blackbox::bundle::BundleWriter;
@@ -54,6 +55,7 @@ fn make_fifo(path: &Path) {
 
 fn wait_event(
     rx: &mpsc::Receiver<Envelope>,
+    publisher: Publisher<'_>,
     engine: &mut Engine,
     within: Duration,
     seen: &mut Vec<Event>,
@@ -64,7 +66,7 @@ fn wait_event(
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(env) => {
-                engine.handle(env.clone());
+                publisher.handle(engine, env.clone());
                 seen.push(env.event.clone());
                 if pred(&env.event) {
                     return env.event;
@@ -121,6 +123,19 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
         Redactor::new(&cfg).unwrap(),
     );
 
+    let persister = spawn_persister(Persister {
+        shared: shared.clone(),
+        tx: tx.clone(),
+        clock: clock.clone(),
+        every: Duration::from_millis(1000),
+        stop: Arc::new(AtomicBool::new(false)),
+    })
+    .unwrap();
+    let publisher = Publisher {
+        shared: &shared,
+        cfg: &cfg,
+    };
+
     let ticker = {
         let clock = clock.clone();
         let stop = stop.clone();
@@ -170,6 +185,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
     let mut seen = Vec::new();
     let stall = wait_event(
         &rx,
+        publisher,
         &mut engine,
         Duration::from_secs(5),
         &mut seen,
@@ -186,6 +202,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
 
     let proc = wait_event(
         &rx,
+        publisher,
         &mut engine,
         Duration::from_secs(5),
         &mut seen,
@@ -209,6 +226,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
         .unwrap();
     let xid = wait_event(
         &rx,
+        publisher,
         &mut engine,
         Duration::from_secs(2),
         &mut seen,
@@ -256,6 +274,7 @@ fn stalled_proc_scan_is_replaced_and_its_gpu_quarantined() {
     drop(unblock);
     supervisor.join().unwrap();
     ticker.join().unwrap();
+    assert!(persister.finish(Duration::from_secs(5)));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
