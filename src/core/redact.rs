@@ -34,6 +34,8 @@ const AUTH_SCHEMES: &[&str] = &[
     "hmac",
     "mac",
     "oauth",
+    "hawk",
+    "dpop",
     "aws4-hmac-sha256",
 ];
 
@@ -60,7 +62,7 @@ static SECRET_NAME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?i)(?P<head>(?:\b(?:proxy-)?authorization|\bx-(?:[\w-]*(?:{SECRET_WORDS})[\w-]*|auth[\w-]*))\s*:\s*)(?P<scheme>[A-Za-z][\w.-]*\s+)?(?P<val>"[^"]*"|'[^']*'|[^\s-]\S*)"#
+        r"(?i)(?:\b(?:proxy-)?authorization|\bx-(?:[\w-]*(?:{SECRET_WORDS})[\w-]*|auth[\w-]*))\s*:\s*"
     ))
     .unwrap()
 });
@@ -99,18 +101,83 @@ fn mask_matches(
 }
 
 fn is_auth_scheme(word: &str) -> bool {
-    AUTH_SCHEMES.contains(&word.trim().to_ascii_lowercase().as_str())
+    AUTH_SCHEMES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+fn quote_state_after(mut state: Option<char>, text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+            continue;
+        }
+        state = match state {
+            Some(quote) if c == quote => None,
+            None if c == '"' || c == '\'' => Some(c),
+            other => other,
+        };
+    }
+    state
+}
+
+fn closing_quote(text: &str, from: usize, quote: char) -> usize {
+    let mut chars = text[from..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            return from + i;
+        }
+    }
+    text.len()
+}
+
+fn header_secret_offset(value: &str) -> usize {
+    let word_len = value
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .unwrap_or(value.len());
+    let word = &value[..word_len];
+    let rest = &value[word_len..];
+    let gap = rest.len() - rest.trim_start().len();
+    let starts_like_a_scheme = word.starts_with(|c: char| c.is_ascii_alphabetic());
+    if starts_like_a_scheme && gap > 0 && is_auth_scheme(word) {
+        word_len + gap
+    } else {
+        0
+    }
+}
+
+fn mask_headers(text: &str, secrets: &mut u64) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut scanned = 0;
+    let mut pos = 0;
+    let mut quote = None;
+    while let Some(head) = SECRET_HEADER.find_at(text, pos) {
+        quote = quote_state_after(quote, &text[scanned..head.start()]);
+        let end = match quote {
+            Some(q) => closing_quote(text, head.end(), q),
+            None => text.len(),
+        };
+        scanned = end;
+        pos = end;
+        let value = &text[head.end()..end];
+        let start = head.end() + header_secret_offset(value);
+        let secret = &text[start..end];
+        if secret.trim().is_empty() || secret == MASK {
+            continue;
+        }
+        out.push_str(&text[copied..start]);
+        out.push_str(MASK);
+        copied = end;
+        *secrets += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn mask_secrets(text: &str, secrets: &mut u64) -> String {
-    let text = mask_matches(&SECRET_HEADER, text, secrets, |c, closer| {
-        let scheme = c
-            .name("scheme")
-            .map(|m| m.as_str())
-            .filter(|s| is_auth_scheme(s))
-            .unwrap_or("");
-        format!("{}{scheme}{MASK}{closer}", &c["head"])
-    });
+    let text = mask_headers(text, secrets);
     let text = mask_matches(&SECRET_FLAG_EQ, &text, secrets, |c, closer| {
         format!("{}{}{MASK}{closer}", &c["flag"], &c["sep"])
     });
@@ -775,7 +842,137 @@ mod tests {
             name: "headers inside a whole command without quotes",
             policy: CmdlinePolicy::Full,
             input: &["sh", "-c", "curl -H X-Api-Key:abc -o out"],
-            expected: &["sh", "-c", "curl -H X-Api-Key:<redacted> -o out"],
+            expected: &["sh", "-c", "curl -H X-Api-Key:<redacted>"],
+        },
+        Row {
+            name: "authorization header value with spaces",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Authorization: Bearer abc def",
+                "Authorization: Basic abc def ghi",
+            ],
+            expected: &[
+                "Authorization: Bearer <redacted>",
+                "Authorization: Basic <redacted>",
+            ],
+        },
+        Row {
+            name: "aws4 authorization header",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20250101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef",
+            ],
+            expected: &["Authorization: AWS4-HMAC-SHA256 <redacted>"],
+        },
+        Row {
+            name: "digest and hawk authorization headers",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Authorization: Digest username=\"u\", realm=\"r\", response=\"deadbeef\"",
+                "Authorization: Hawk id=\"abc\", ts=\"1\", mac=\"xyz\"",
+            ],
+            expected: &[
+                "Authorization: Digest <redacted>",
+                "Authorization: Hawk <redacted>",
+            ],
+        },
+        Row {
+            name: "x header value with spaces",
+            policy: CmdlinePolicy::Full,
+            input: &["X-Api-Key: a b c", "X-Auth-Token: p q"],
+            expected: &["X-Api-Key: <redacted>", "X-Auth-Token: <redacted>"],
+        },
+        Row {
+            name: "header value that starts with a dash",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "Authorization: Bearer -abc",
+                "X-Api-Key: -abc",
+                "Authorization: -abc",
+            ],
+            expected: &[
+                "Authorization: Bearer <redacted>",
+                "X-Api-Key: <redacted>",
+                "Authorization: <redacted>",
+            ],
+        },
+        Row {
+            name: "unknown scheme with a spaced value is masked whole",
+            policy: CmdlinePolicy::Full,
+            input: &["Authorization: Foo abc def"],
+            expected: &["Authorization: <redacted>"],
+        },
+        Row {
+            name: "spaced header values inside quotes in a whole command",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "sh",
+                "-c",
+                "curl -H 'Authorization: Bearer abc def' -H \"X-Api-Key: a b c\" https://h/x",
+            ],
+            expected: &[
+                "sh",
+                "-c",
+                "curl -H 'Authorization: Bearer <redacted>' -H \"X-Api-Key: <redacted>\" https://h/x",
+            ],
+        },
+        Row {
+            name: "digest header with inner quotes inside single quotes",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "sh",
+                "-c",
+                "curl -H 'Authorization: Digest username=\"u\", response=\"x\"' url",
+            ],
+            expected: &["sh", "-c", "curl -H 'Authorization: Digest <redacted>' url"],
+        },
+        Row {
+            name: "digest header with escaped inner quotes inside double quotes",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "sh",
+                "-c",
+                "curl -H \"Authorization: Digest username=\\\"u\\\", response=\\\"x\\\"\" url",
+            ],
+            expected: &[
+                "sh",
+                "-c",
+                "curl -H \"Authorization: Digest <redacted>\" url",
+            ],
+        },
+        Row {
+            name: "unquoted header in a whole command is masked to the end",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "curl -H X-Api-Key:abc def -o out"],
+            expected: &["sh", "-c", "curl -H X-Api-Key:<redacted>"],
+        },
+        Row {
+            name: "header in an unclosed quote is masked to the end",
+            policy: CmdlinePolicy::Full,
+            input: &["sh", "-c", "curl -H 'X-Api-Key: abc def"],
+            expected: &["sh", "-c", "curl -H 'X-Api-Key: <redacted>"],
+        },
+        Row {
+            name: "two headers in one quoted string",
+            policy: CmdlinePolicy::Full,
+            input: &[
+                "sh",
+                "-c",
+                "curl -H 'Authorization: Bearer abc\nX-Api-Key: d e' url",
+            ],
+            expected: &["sh", "-c", "curl -H 'Authorization: Bearer <redacted>' url"],
+        },
+        Row {
+            name: "spaced header value in argv0",
+            policy: CmdlinePolicy::Argv0,
+            input: &["curl -H 'Authorization: Bearer abc def' url"],
+            expected: &["curl -H 'Authorization: Bearer <redacted>' url"],
+        },
+        Row {
+            name: "a header with nothing after the scheme is left alone",
+            policy: CmdlinePolicy::Full,
+            input: &["Authorization: Bearer ", "sh -c 'x-api-key: '"],
+            expected: &["Authorization: Bearer ", "sh -c 'x-api-key: '"],
         },
         Row {
             name: "headers in argv0",
