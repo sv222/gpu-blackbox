@@ -146,6 +146,7 @@ pub struct Engine {
     ras: Option<(Stamp, RasReading)>,
     ras_baseline: RasReading,
     known: BTreeMap<Bdf, Vendor>,
+    upstream: BTreeMap<Bdf, Vec<Bdf>>,
     warned: BTreeSet<Bdf>,
     sources: BTreeMap<String, SourceState>,
     warnings: VecDeque<Noted>,
@@ -186,7 +187,11 @@ impl Engine {
         }
         let post_cap = Ring::capacity_for(cfg.ring_seconds, cfg.period_ms);
         let ring = Ring::new(post_cap);
-        let known = gpus_from_environment(&environment);
+        let upstream = upstream_from_environment(&environment);
+        let mut known = gpus_from_environment(&environment);
+        for gpu in upstream.keys() {
+            known.entry(gpu.clone()).or_insert(Vendor::Unknown);
+        }
         Engine {
             cfg,
             node,
@@ -207,6 +212,7 @@ impl Engine {
             ras: None,
             ras_baseline: RasReading::default(),
             known,
+            upstream,
             warned: BTreeSet::new(),
             sources: BTreeMap::new(),
             warnings: VecDeque::new(),
@@ -411,10 +417,10 @@ impl Engine {
         classified: Classified,
         scope: QuarantineScope,
     ) {
-        let mut gpu = classified.gpu.clone();
+        let mut gpus = vec![classified.gpu.clone()];
         if matches!(classified.kind, TriggerKind::PcieAer { .. }) {
-            gpu = self.resolve_aer_gpu(rec, gpu.as_ref());
-            if gpu.is_none() {
+            let found = self.resolve_aer_gpus(rec, classified.gpu.as_ref());
+            if found.is_empty() {
                 let port = rec
                     .props
                     .get("DEVICE")
@@ -428,24 +434,27 @@ impl Engine {
                 );
                 return;
             }
+            gpus = found.into_iter().map(Some).collect();
         }
         let code = match &classified.kind {
             TriggerKind::NvidiaXid { code, .. } => Some(*code),
             _ => None,
         };
-        let trigger = TriggerRec {
-            kind: classified.kind,
-            code,
-            gpu_bdf: gpu,
-            source: vec![SOURCE_KMSG.to_string()],
-            kmsg_seq: Some(rec.seq),
-            kmsg_ts_usec: Some(rec.ts_usec),
-            received_at: at,
-            event_time_us: rec.ts_usec,
-            backfilled: rec.backfilled,
-            raw: vec![rec.raw.trim_end().to_string()],
-        };
-        self.dispatch_trigger(at, trigger, classified.vendor, scope, None);
+        for gpu in gpus {
+            let trigger = TriggerRec {
+                kind: classified.kind.clone(),
+                code,
+                gpu_bdf: gpu,
+                source: vec![SOURCE_KMSG.to_string()],
+                kmsg_seq: Some(rec.seq),
+                kmsg_ts_usec: Some(rec.ts_usec),
+                received_at: at,
+                event_time_us: rec.ts_usec,
+                backfilled: rec.backfilled,
+                raw: vec![rec.raw.trim_end().to_string()],
+            };
+            self.dispatch_trigger(at, trigger, classified.vendor, scope, None);
+        }
     }
 
     fn enrich(&mut self, at: Stamp, rec: &KmsgRecord, classified: &Classified) {
@@ -1337,18 +1346,27 @@ impl Engine {
         }
     }
 
-    fn resolve_aer_gpu(&self, rec: &KmsgRecord, named: Option<&Bdf>) -> Option<Bdf> {
+    fn resolve_aer_gpus(&self, rec: &KmsgRecord, named: Option<&Bdf>) -> Vec<Bdf> {
         if let Some(bdf) = named
             && self.known.contains_key(bdf)
         {
-            return Some(bdf.clone());
+            return vec![bdf.clone()];
         }
         let device = rec.props.get("DEVICE").map_or("", String::as_str);
         let haystack = format!("{} {device}", rec.message).to_ascii_lowercase();
-        self.known
+        if let Some(direct) = self
+            .known
             .keys()
             .find(|bdf| haystack.contains(bdf.as_str()))
-            .cloned()
+        {
+            return vec![direct.clone()];
+        }
+        let ports = bdfs_in(&haystack);
+        self.upstream
+            .iter()
+            .filter(|(_, chain)| chain.iter().any(|p| ports.contains(p)))
+            .map(|(gpu, _)| gpu.clone())
+            .collect()
     }
 }
 
@@ -1403,6 +1421,32 @@ fn handle_vendor(class: DevClass, driver: Option<&str>) -> Vendor {
             _ => Vendor::Unknown,
         },
     }
+}
+
+fn upstream_from_environment(environment: &serde_json::Value) -> BTreeMap<Bdf, Vec<Bdf>> {
+    environment
+        .get("gpu_pci_paths")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(gpu, chain)| {
+                    let ports = chain
+                        .as_array()?
+                        .iter()
+                        .filter_map(|p| p.as_str().and_then(Bdf::parse))
+                        .collect();
+                    Some((Bdf::parse(gpu)?, ports))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bdfs_in(text: &str) -> Vec<Bdf> {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
+        .map(|t| t.trim_matches(|c| c == ':' || c == '.'))
+        .filter_map(Bdf::parse)
+        .collect()
 }
 
 fn gpus_from_environment(environment: &serde_json::Value) -> BTreeMap<Bdf, Vendor> {
@@ -3174,6 +3218,64 @@ mod tests {
         );
         assert!(!h.has_warning("devcoredump_ignored"));
     }
+
+    const SURPRISE_DOWN: &str = "pcieport 0000:02:08.0: AER: Uncorrectable (Fatal) error message received from 0000:02:08.0";
+    const SWITCH_DOWN: &str = "pcieport 0000:01:00.0: AER: Uncorrectable (Fatal) error message received from 0000:01:00.0";
+    const OTHER_PORT: &str = "pcieport 0000:00:1c.0: AER: Uncorrectable (Fatal) error message received from 0000:00:1c.0";
+
+    fn switch_env() -> serde_json::Value {
+        json!({
+            "gpus": [],
+            "gpu_pci_paths": {
+                "0000:03:00.0": ["0000:00:01.0", "0000:01:00.0", "0000:02:08.0"],
+                "0000:04:00.0": ["0000:00:01.0", "0000:01:00.0", "0000:02:10.0"],
+            }
+        })
+    }
+
+    #[test]
+    fn surprise_down_on_the_port_above_a_gpu_triggers_for_that_gpu() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(SURPRISE_DOWN, &[("DEVICE", "+pci:0000:02:08.0")]);
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1);
+        assert_eq!(inc.triggers[0].kind, TriggerKind::PcieAer { fatal: true });
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:03:00.0")));
+        assert_eq!(
+            h.quarantine.scope_of(&Target::Gpu(bdf("0000:03:00.0"))),
+            Some(QuarantineScope::Boot)
+        );
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:04:00.0"))));
+        assert!(!h.has_warning("pcie_aer_unmapped"));
+    }
+
+    #[test]
+    fn aer_on_a_port_above_several_gpus_triggers_for_each() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(SWITCH_DOWN, &[("DEVICE", "+pci:0000:01:00.0")]);
+        h.tick();
+        let inc = h.only();
+        let gpus: Vec<Option<Bdf>> = inc.triggers.iter().map(|t| t.gpu_bdf.clone()).collect();
+        assert_eq!(
+            gpus,
+            vec![Some(bdf("0000:03:00.0")), Some(bdf("0000:04:00.0"))]
+        );
+        for gpu in ["0000:03:00.0", "0000:04:00.0"] {
+            assert_eq!(
+                h.quarantine.scope_of(&Target::Gpu(bdf(gpu))),
+                Some(QuarantineScope::Boot)
+            );
+        }
+    }
+
+    #[test]
+    fn aer_on_a_port_in_no_gpu_chain_stays_unmapped() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(OTHER_PORT, &[("DEVICE", "+pci:0000:00:1c.0")]);
+        assert!(h.ids().is_empty());
+        assert!(h.has_warning("pcie_aer_unmapped"));
+    }
+
     #[test]
     fn dump_from_a_gpu_class_device_triggers_at_once() {
         let mut h = H::new();
