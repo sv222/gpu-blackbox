@@ -281,6 +281,9 @@ impl Engine {
                 self.close_incident(&id, at);
                 self.rotate(at);
             }
+            for waiting in std::mem::take(&mut self.waiting_dumps) {
+                self.ignore_dump(&waiting.dump, at);
+            }
         }));
         if outcome.is_err() {
             self.warn("engine_panic", "shutdown handler panicked".to_string(), at);
@@ -609,20 +612,23 @@ impl Engine {
             if self.dump_is_from_gpu(&waiting.dump) {
                 self.devcd_trigger(waiting.at, waiting.dump);
             } else if self.tick_seq.saturating_sub(waiting.tick) >= DEVCD_WAIT_TICKS {
-                let device = waiting
-                    .dump
-                    .failing_bdf
-                    .as_ref()
-                    .map_or("no PCI device", |b| b.as_str());
-                self.warn(
-                    "devcoredump_ignored",
-                    format!("{} from {device}: not a known GPU", waiting.dump.name),
-                    now,
-                );
+                self.ignore_dump(&waiting.dump, now);
             } else {
                 self.waiting_dumps.push(waiting);
             }
         }
+    }
+
+    fn ignore_dump(&mut self, dump: &DevcdDump, now: Stamp) {
+        let device = dump
+            .failing_bdf
+            .as_ref()
+            .map_or("no PCI device", |b| b.as_str());
+        self.warn(
+            "devcoredump_ignored",
+            format!("{} from {device}: not a known GPU", dump.name),
+            now,
+        );
     }
 
     fn devcd_trigger(&mut self, at: Stamp, dump: DevcdDump) {
@@ -3291,6 +3297,16 @@ mod tests {
                 .iter()
                 .any(|f| f.name == "attachments/devcd-devcd1.bin")
         );
+    }
+
+    #[test]
+    fn dumps_still_waiting_at_shutdown_are_recorded_as_ignored() {
+        let mut h = H::new();
+        let mut wifi = dump("devcd1", 0);
+        wifi.failing_bdf = Some(bdf("0000:02:00.0"));
+        h.send(Event::Devcd(wifi));
+        h.engine.shutdown(h.now());
+        assert!(h.has_warning("devcoredump_ignored"));
     }
 
     #[test]
