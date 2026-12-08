@@ -680,7 +680,9 @@ impl Engine {
                 phase: Phase::Post,
                 ..entry.clone()
             };
-            let post = redact_entry(&self.redactor, &post, &mut state.ring_redactions);
+            let post = self
+                .redactor
+                .redact_entry(&post, &mut state.ring_redactions);
             state.ring.push(post);
         }
         self.ring.push(entry);
@@ -925,7 +927,7 @@ impl Engine {
         let mut ring_redactions = BTreeMap::new();
         let ring: Vec<RingEntry> = pre
             .iter()
-            .map(|entry| redact_entry(&self.redactor, entry, &mut ring_redactions))
+            .map(|entry| self.redactor.redact_entry(entry, &mut ring_redactions))
             .collect();
         let incident = Incident {
             schema_version: SCHEMA_VERSION,
@@ -1371,27 +1373,6 @@ fn part_of<T: Clone>(slot: &Option<(Stamp, T)>, now: Stamp, period_ms: u64) -> P
             }
         }
     }
-}
-
-fn redact_entry(
-    redactor: &Redactor,
-    entry: &RingEntry,
-    totals: &mut BTreeMap<String, u64>,
-) -> RingEntry {
-    let mut out = entry.clone();
-    if let Part::Fresh { data, .. } = &mut out.procs {
-        for process in &mut data.processes {
-            let Some(argv) = &process.cmdline else {
-                continue;
-            };
-            let (argv, counts) = redactor.redact_cmdline(argv);
-            process.cmdline = Some(argv);
-            for r in counts {
-                *totals.entry(r.rule).or_insert(0) += r.count;
-            }
-        }
-    }
-    out
 }
 
 fn windows_of(ring: &[RingEntry], pre_count: usize, period_ms: u64) -> Windows {
