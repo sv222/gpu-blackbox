@@ -87,6 +87,7 @@
 4 /sys/class/drm
 4 /sys/class/devcoredump
 4 /sys/class/devcoredump/devcd1/failing_device
+4 /sys/class/devcoredump/devcd1/failing_device/class
 4 /sys/class/devcoredump/devcd1/data
 5 /proc/driver/nvidia/gpus
 5 /proc/devices

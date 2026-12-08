@@ -1,5 +1,4 @@
 2 /proc/driver/nvidia/gpus
-2 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 2 /proc/driver/nvidia/gpus/0000:86:00.0/information
 2 /proc/driver/nvidia/version
 2 /proc/devices
@@ -33,7 +32,6 @@
 2 /sys/class/drm
 2 /sys/class/devcoredump
 3 /proc/driver/nvidia/gpus
-3 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
@@ -65,7 +63,6 @@
 3 /sys/class/drm
 3 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
-4 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 4 /proc/driver/nvidia/gpus/0000:86:00.0/information
 4 /proc/driver/nvidia/version
 4 /proc/devices
@@ -97,7 +94,6 @@
 4 /sys/class/drm
 4 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -129,7 +125,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -161,7 +156,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -193,7 +187,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -225,7 +218,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -257,7 +249,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -289,7 +280,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -321,7 +311,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -353,7 +342,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -385,7 +373,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -417,7 +404,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -449,7 +435,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -481,7 +466,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -513,7 +497,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -545,7 +528,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -577,7 +559,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -609,7 +590,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -641,7 +621,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -673,7 +652,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -705,7 +683,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
@@ -737,7 +714,6 @@
 5 /sys/class/drm
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
-5 /proc/driver/nvidia/gpus/0000:3b:00.0/information
 5 /proc/driver/nvidia/gpus/0000:86:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
