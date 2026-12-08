@@ -11,9 +11,9 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
 - `schema_version`: always 1.
 - `incident_id`: `<first 8 hex of boot_id>-<kmsg seq of first trigger>`, or `<boot8>-x<monotonic ms>` for non-kmsg triggers.
 - `status`: `open`, `closed` or `interrupted` (daemon stopped before the incident closed).
-- `pinned`: true for the first incident of a boot. Rotation never deletes pinned incidents.
+- `pinned`: true for the first incident of a boot. Rotation never deletes the pinned incidents of the newest 4 boots. Older pinned incidents rotate like any other. If pinned incidents alone fill `max_incidents` or `max_total_bytes`, the daemon warns `pinned_over_budget` and keeps the newest closed incident.
 - `related_to`: id of the previous incident if it closed within `max_incident_seconds`, else null.
-- `followup_count`: triggers appended to `followups.jsonl` as followups of this incident.
+- `followup_count`: triggers appended to `followups.jsonl` as followups of this incident. This includes triggers past the 1000-trigger cap of an open incident.
 - `last_followup_at`: stamp of the last followup, or null.
 - `suppressed_before`: incidents suppressed by the hourly rate limit before this one opened.
 - `quarantine[]`: GPUs marked as not to be probed.
@@ -56,7 +56,7 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
 
 ## attribution
 
-- `candidates[]`:
+- `candidates[]`: one entry per (process, faulted GPU) pair, with the best confidence found for that pair. A process on two faulted GPUs has two entries.
   - `pid`, `comm`: process id and command name.
   - `cmdline[]`: command line after redaction.
   - `container_id`, `pod_uid`: from the cgroup path. Null for host processes (no container) and for containers without a pod.
@@ -65,16 +65,17 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
   - `confidence`: `line_pid`, `correlation` or `deduced`.
   - `via_mps`: true if the process reached the GPU through MPS.
   - `first_seen`, `last_seen`: stamps from the ring.
-  - `exited_before_trigger`: true if the process is absent in the last ring entry.
+  - `exited_before_trigger`: true if the process is absent in the last ring entry. A process that the last entry lists in its `skipped` list as quarantined (`pid:<pid>:<start> quarantined`) counts as present, so this is false for it.
 - `unattributed[]`: `gpu` (BDF or null) and `reason` for GPUs with no candidates.
 
 ## collection
 
 - `sources[]`: `name`, `state`, `detail` (null or text) for each data source.
-- `warnings[]`: `code`, `detail`, `at` (stamp).
+- `warnings[]`: `code`, `detail`, `at` (stamp). Warnings recorded since the previous incident closed, plus warnings that stay for the daemon's lifetime (an actor that stays down). The daemon keeps the newest 1000 warnings; `warnings_truncated` says how many older ones were dropped.
 - `errors[]`: error texts.
 - `redacted[]`: `rule` and `count` for each redaction rule applied.
 - `truncated[]`: names of files cut at a size cap.
+- `triggers_dropped`: triggers not stored in `triggers[]` because the incident already held 1000. They are written to `followups.jsonl` instead. Omitted when 0.
 
 ## files[]
 

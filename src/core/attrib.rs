@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classify::{Bdf, TriggerKind};
 use crate::clock::Stamp;
 use crate::core::redact::Redactor;
 use crate::core::ring::RingEntry;
 use crate::event::Part;
+use crate::quarantine::Target;
 use crate::scan::devices::DevClass;
 use crate::scan::proc::{GpuHandle, GpuProcess, GpuRef};
 use crate::schema::v1::{
@@ -13,6 +14,14 @@ use crate::schema::v1::{
 };
 
 type Key = (u32, u64);
+type CandidateKey = (u32, u64, Option<Bdf>);
+
+const QUARANTINED_SUFFIX: &str = " quarantined";
+
+#[cfg(test)]
+thread_local! {
+    static HOLDER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 const NO_HOLDER_FOR_GPU: &str = "no process held this GPU in the pre-fault window";
 const NO_HOLDER_ANY_GPU: &str = "no process held any GPU in the pre-fault window";
@@ -61,6 +70,20 @@ fn collect_seen(pre: &[RingEntry]) -> BTreeMap<Key, Seen<'_>> {
         }
     }
     seen
+}
+
+fn quarantined_in(entry: Option<&RingEntry>) -> BTreeSet<Key> {
+    let Some(Part::Fresh { data, .. }) = entry.map(|e| &e.procs) else {
+        return BTreeSet::new();
+    };
+    data.skipped
+        .iter()
+        .filter_map(|s| s.strip_suffix(QUARANTINED_SUFFIX))
+        .filter_map(|t| match t.parse::<Target>() {
+            Ok(Target::Pid { pid, start }) => Some((pid, start)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn holds_direct(p: &GpuProcess, gpu: &Bdf) -> bool {
@@ -132,6 +155,15 @@ fn any_gpu_holders(pre: &[RingEntry]) -> BTreeMap<Key, Hold<'_>> {
     holders
 }
 
+fn holders_for<'a>(pre: &'a [RingEntry], gpu: Option<&Bdf>) -> BTreeMap<Key, Hold<'a>> {
+    #[cfg(test)]
+    HOLDER_SCANS.with(|n| n.set(n.get() + 1));
+    match gpu {
+        Some(g) => holders_of(pre, g),
+        None => any_gpu_holders(pre),
+    }
+}
+
 fn handle_vram(h: &GpuHandle) -> Option<u64> {
     let memory = &h.drm.as_ref()?.memory;
     ["vram", "total-vram", "resident-vram"]
@@ -157,6 +189,7 @@ fn line_pid(kind: &TriggerKind) -> Option<(u32, Option<String>)> {
 struct Builder<'a> {
     seen: &'a BTreeMap<Key, Seen<'a>>,
     last_ref: Option<usize>,
+    quarantined: BTreeSet<Key>,
 }
 
 impl Builder<'_> {
@@ -218,7 +251,8 @@ impl Builder<'_> {
             via_mps,
             first_seen: seen.first,
             last_seen: seen.last,
-            exited_before_trigger: self.last_ref != Some(seen.last_idx),
+            exited_before_trigger: self.last_ref != Some(seen.last_idx)
+                && !self.quarantined.contains(&key),
         })
     }
 
@@ -231,7 +265,7 @@ impl Builder<'_> {
     }
 }
 
-fn merge(map: &mut BTreeMap<Key, Candidate>, key: Key, cand: Candidate) {
+fn merge(map: &mut BTreeMap<CandidateKey, Candidate>, key: CandidateKey, cand: Candidate) {
     match map.get(&key) {
         Some(old) if rank(old.confidence) <= rank(cand.confidence) => {}
         _ => {
@@ -240,25 +274,50 @@ fn merge(map: &mut BTreeMap<Key, Candidate>, key: Key, cand: Candidate) {
     }
 }
 
+struct Distinct<'a> {
+    gpu: Option<&'a Bdf>,
+    line: Option<(u32, Option<String>)>,
+    received_at: Stamp,
+}
+
+fn distinct_triggers(triggers: &[TriggerRec]) -> Vec<Distinct<'_>> {
+    let mut keys: BTreeSet<(Option<&Bdf>, Option<u32>)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for t in triggers {
+        let line = line_pid(&t.kind);
+        let gpu = t.gpu_bdf.as_ref();
+        if keys.insert((gpu, line.as_ref().map(|(pid, _)| *pid))) {
+            out.push(Distinct {
+                gpu,
+                line,
+                received_at: t.received_at,
+            });
+        }
+    }
+    out
+}
+
 pub fn attribute(
     triggers: &[TriggerRec],
     pre: &[RingEntry],
     redactor: &Redactor,
 ) -> (Attribution, Vec<RedactionCount>) {
     let seen = collect_seen(pre);
+    let last_ref = pre.iter().rposition(|e| fresh_procs(e).is_some());
     let builder = Builder {
         seen: &seen,
-        last_ref: pre.iter().rposition(|e| fresh_procs(e).is_some()),
+        last_ref,
+        quarantined: quarantined_in(last_ref.map(|i| &pre[i])),
     };
-    let mut merged: BTreeMap<Key, Candidate> = BTreeMap::new();
+    let mut merged: BTreeMap<CandidateKey, Candidate> = BTreeMap::new();
     let mut attributed: BTreeMap<Option<Bdf>, bool> = BTreeMap::new();
+    let mut holder_cache: BTreeMap<Option<&Bdf>, BTreeMap<Key, Hold<'_>>> = BTreeMap::new();
 
-    for t in triggers {
-        let gpu = t.gpu_bdf.as_ref();
-        let holders = match gpu {
-            Some(g) => holders_of(pre, g),
-            None => any_gpu_holders(pre),
-        };
+    for t in distinct_triggers(triggers) {
+        let gpu = t.gpu;
+        let holders = holder_cache
+            .entry(gpu)
+            .or_insert_with(|| holders_for(pre, gpu));
         let confidence = if gpu.is_some() {
             Confidence::Correlation
         } else {
@@ -266,13 +325,13 @@ pub fn attribute(
         };
         let mut produced = false;
 
-        if let Some((pid, name)) = line_pid(&t.kind) {
+        if let Some((pid, name)) = t.line {
             produced = true;
             match builder.latest_key_for_pid(pid) {
                 Some(key) => {
                     let hold = holders.get(&key);
                     if let Some(c) = builder.build(key, gpu, Confidence::LinePid, hold) {
-                        merge(&mut merged, key, c);
+                        merge(&mut merged, (key.0, key.1, gpu.cloned()), c);
                     }
                 }
                 None => {
@@ -282,7 +341,7 @@ pub fn attribute(
                         cmdline: Vec::new(),
                         container_id: None,
                         pod_uid: None,
-                        gpu_bdf: t.gpu_bdf.clone(),
+                        gpu_bdf: gpu.cloned(),
                         vram_bytes: None,
                         engines: None,
                         confidence: Confidence::LinePid,
@@ -291,19 +350,19 @@ pub fn attribute(
                         last_seen: t.received_at,
                         exited_before_trigger: true,
                     };
-                    merge(&mut merged, (pid, 0), c);
+                    merge(&mut merged, (pid, 0, gpu.cloned()), c);
                 }
             }
         }
 
-        for (key, hold) in &holders {
+        for (key, hold) in holders.iter() {
             if let Some(c) = builder.build(*key, gpu, confidence, Some(hold)) {
                 produced = true;
-                merge(&mut merged, *key, c);
+                merge(&mut merged, (key.0, key.1, gpu.cloned()), c);
             }
         }
 
-        let entry = attributed.entry(t.gpu_bdf.clone()).or_insert(false);
+        let entry = attributed.entry(gpu.cloned()).or_insert(false);
         *entry |= produced;
     }
 
@@ -729,11 +788,17 @@ mod tests {
             trigger(None, None, None),
         ];
         let a = run(&triggers, &pre);
-        assert_eq!(a.candidates.len(), 2);
-        assert_eq!(a.candidates[0].pid, 100);
-        assert_eq!(a.candidates[0].confidence, Confidence::LinePid);
-        assert_eq!(a.candidates[1].pid, 101);
-        assert_eq!(a.candidates[1].confidence, Confidence::Correlation);
+        let got: Vec<(u32, Confidence)> =
+            a.candidates.iter().map(|c| (c.pid, c.confidence)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (100, Confidence::LinePid),
+                (101, Confidence::Correlation),
+                (100, Confidence::Deduced),
+                (101, Confidence::Deduced),
+            ]
+        );
     }
 
     #[test]
@@ -874,5 +939,110 @@ mod tests {
         let pre = vec![entry(1, vec![p])];
         let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
         assert!(a.candidates[0].cmdline.is_empty());
+    }
+
+    #[test]
+    fn one_process_on_two_faulted_gpus_is_one_candidate_per_gpu() {
+        let pre = vec![entry(
+            1,
+            vec![proc_of(
+                100,
+                1,
+                "app",
+                vec![drm_handle(GPU_A, 100, 5), drm_handle(GPU_B, 7, 1)],
+            )],
+        )];
+        let a = run(
+            &[
+                trigger(Some(GPU_A), None, None),
+                trigger(Some(GPU_B), None, None),
+            ],
+            &pre,
+        );
+        assert_eq!(a.candidates.len(), 2, "{:?}", a.candidates);
+        let on_a = a
+            .candidates
+            .iter()
+            .find(|c| c.gpu_bdf == Some(bdf(GPU_A)))
+            .unwrap();
+        let on_b = a
+            .candidates
+            .iter()
+            .find(|c| c.gpu_bdf == Some(bdf(GPU_B)))
+            .unwrap();
+        assert_eq!((on_a.pid, on_a.vram_bytes), (100, Some(100)));
+        assert_eq!((on_b.pid, on_b.vram_bytes), (100, Some(7)));
+        assert!(a.unattributed.is_empty());
+    }
+
+    #[test]
+    fn same_pid_keeps_best_confidence_per_gpu() {
+        let pre = vec![entry(
+            1,
+            vec![proc_of(
+                100,
+                1,
+                "app",
+                vec![gpu_handle(GPU_A), gpu_handle(GPU_B)],
+            )],
+        )];
+        let a = run(
+            &[
+                trigger(Some(GPU_A), None, None),
+                trigger(Some(GPU_B), Some(100), None),
+            ],
+            &pre,
+        );
+        let mut got: Vec<(Option<Bdf>, Confidence)> = a
+            .candidates
+            .iter()
+            .map(|c| (c.gpu_bdf.clone(), c.confidence))
+            .collect();
+        got.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(
+            got,
+            vec![
+                (Some(bdf(GPU_A)), Confidence::Correlation),
+                (Some(bdf(GPU_B)), Confidence::LinePid),
+            ]
+        );
+    }
+
+    #[test]
+    fn quarantined_pid_in_the_last_entry_is_not_exited() {
+        let mut last = entry(2, vec![holder(101, 1, GPU_A)]);
+        if let Part::Fresh { data, .. } = &mut last.procs {
+            data.skipped.push("pid:100:1 quarantined".to_string());
+        }
+        let pre = vec![entry(1, vec![holder(100, 1, GPU_A)]), last];
+        let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
+        let stuck = a.candidates.iter().find(|c| c.pid == 100).unwrap();
+        assert!(!stuck.exited_before_trigger);
+        assert_eq!(stuck.last_seen, stamp(1));
+    }
+
+    #[test]
+    fn quarantined_pid_with_another_start_time_still_exited() {
+        let mut last = entry(2, Vec::new());
+        if let Part::Fresh { data, .. } = &mut last.procs {
+            data.skipped.push("pid:100:9 quarantined".to_string());
+        }
+        let pre = vec![entry(1, vec![holder(100, 1, GPU_A)]), last];
+        let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
+        assert!(a.candidates[0].exited_before_trigger);
+    }
+
+    #[test]
+    fn holders_are_scanned_once_per_distinct_gpu_and_line_pid() {
+        let pre = vec![entry(1, vec![holder(100, 1, GPU_A), holder(101, 1, GPU_B)])];
+        let mut triggers = Vec::new();
+        for _ in 0..50 {
+            triggers.push(trigger(Some(GPU_A), None, None));
+            triggers.push(trigger(Some(GPU_B), Some(101), None));
+        }
+        HOLDER_SCANS.with(|n| n.set(0));
+        let a = run(&triggers, &pre);
+        assert_eq!(HOLDER_SCANS.with(std::cell::Cell::get), 2);
+        assert_eq!(pids(&a), vec![101, 100]);
     }
 }

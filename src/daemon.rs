@@ -260,6 +260,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
     log_startup_sweep(writer.mark_interrupted_on_startup());
 
     let quarantine = Quarantine::new();
+    writer.restore_quarantine(&node.boot_id, &quarantine);
     let (tx, rx) = mpsc::channel::<Envelope>();
     let table = read_startup_nvidia(
         &fs,
@@ -642,6 +643,7 @@ mod tests {
                     data: Vec::new(),
                     truncated: false,
                     error: None,
+                    gpu_class: false,
                 }),
             },
         );

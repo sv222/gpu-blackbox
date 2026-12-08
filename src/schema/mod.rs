@@ -104,6 +104,7 @@ mod tests {
                     count: 3,
                 }],
                 truncated: vec!["kmsg.txt".into()],
+                triggers_dropped: 0,
             },
             files: vec![FileRec {
                 name: "ring.jsonl".into(),

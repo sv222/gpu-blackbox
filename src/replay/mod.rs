@@ -154,6 +154,7 @@ fn scan_root(fs: &FixtureFs, state: &mut ScanState, g: &Guards<'_>) -> Vec<Event
                     data: Vec::new(),
                     truncated: false,
                     error: Some(reason),
+                    gpu_class: false,
                 }
             });
         state.devcd_sent.insert(name);
@@ -396,6 +397,7 @@ pub fn run_scenario(dir: &Path, out: &Path) -> Result<(), ReplayError> {
         .map_err(io_err(&state_dir))?;
     let redactor = Redactor::new(&cfg).map_err(ReplayError::Redact)?;
     let quarantine = Quarantine::new();
+    writer.restore_quarantine(&node.boot_id, &quarantine);
     let engine = Engine::new(
         cfg.clone(),
         node,

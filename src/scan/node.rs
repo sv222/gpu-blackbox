@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::classify::bdf::Bdf;
 use crate::config::Config;
 use crate::fs::RootFs;
 use crate::scan::nvidia::NvidiaTable;
@@ -5,6 +8,7 @@ use crate::schema::v1::NodeInfo;
 
 const UNKNOWN: &str = "unknown";
 const SMALL_CAP: usize = 4096;
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 
 fn read_trimmed(fs: &dyn RootFs, path: &str) -> Option<String> {
     let text = fs.read_to_string(path, SMALL_CAP).ok()?;
@@ -22,6 +26,45 @@ pub fn read_node(fs: &dyn RootFs) -> NodeInfo {
         boot_id: or_unknown(read_trimmed(fs, "/proc/sys/kernel/random/boot_id")),
         kernel: or_unknown(read_trimmed(fs, "/proc/sys/kernel/osrelease")),
     }
+}
+
+fn is_gpu_class(class: &str) -> bool {
+    let class = class.trim().to_ascii_lowercase();
+    class.starts_with("0x03") || class.starts_with("0x12")
+}
+
+pub fn gpu_pci_paths(
+    fs: &dyn RootFs,
+    nvidia: Option<&NvidiaTable>,
+) -> BTreeMap<String, Vec<String>> {
+    let listed: BTreeSet<&Bdf> = nvidia
+        .map(|t| t.gpus.iter().map(|g| &g.bdf).collect())
+        .unwrap_or_default();
+    let mut paths = BTreeMap::new();
+    for name in fs.read_dir(PCI_DEVICES).unwrap_or_default() {
+        let Some(bdf) = Bdf::parse(&name) else {
+            continue;
+        };
+        let device = format!("{PCI_DEVICES}/{name}");
+        let gpu = listed.contains(&bdf)
+            || fs
+                .read_to_string(&format!("{device}/class"), SMALL_CAP)
+                .is_ok_and(|c| is_gpu_class(&c));
+        if !gpu {
+            continue;
+        }
+        let Ok(target) = fs.read_link(&device) else {
+            continue;
+        };
+        let chain = target
+            .split('/')
+            .filter_map(Bdf::parse)
+            .take_while(|b| *b != bdf)
+            .map(|b| b.as_str().to_string())
+            .collect();
+        paths.insert(bdf.as_str().to_string(), chain);
+    }
+    paths
 }
 
 pub fn read_environment(fs: &dyn RootFs, nvidia: Option<&NvidiaTable>) -> serde_json::Value {
@@ -46,12 +89,17 @@ pub fn read_environment(fs: &dyn RootFs, nvidia: Option<&NvidiaTable>) -> serde_
                 .collect()
         })
         .unwrap_or_default();
-    serde_json::json!({
+    let mut environment = serde_json::json!({
         "kernel": node.kernel,
         "boot_id": node.boot_id,
         "nvidia_version": version_line,
         "gpus": gpus,
-    })
+    });
+    let paths = gpu_pci_paths(fs, nvidia);
+    if !paths.is_empty() {
+        environment["gpu_pci_paths"] = serde_json::json!(paths);
+    }
+    environment
 }
 
 pub fn with_build_info(
@@ -192,5 +240,89 @@ mod tests {
         let env = read_environment(&fs, None);
         assert_eq!(env["nvidia_version"], serde_json::Value::Null);
         assert_eq!(env["gpus"], json!([]));
+    }
+
+    #[test]
+    fn environment_lists_upstream_ports_of_gpus() {
+        let dir = node_root();
+        let devices = "sys/bus/pci/devices";
+        let gpu = "0000%3A03%3A00.0";
+        put(
+            dir.path(),
+            &format!("{devices}/{gpu}.link"),
+            "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:08.0/0000:03:00.0",
+        );
+        put(dir.path(), &format!("{devices}/{gpu}/class"), "0x030200\n");
+        let accel = "0000%3A04%3A00.0";
+        put(
+            dir.path(),
+            &format!("{devices}/{accel}.link"),
+            "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:10.0/0000:04:00.0",
+        );
+        put(
+            dir.path(),
+            &format!("{devices}/{accel}/class"),
+            "0x120000\n",
+        );
+        let nic = "0000%3A05%3A00.0";
+        put(
+            dir.path(),
+            &format!("{devices}/{nic}.link"),
+            "../../../devices/pci0000:00/0000:00:1c.0/0000:05:00.0",
+        );
+        put(dir.path(), &format!("{devices}/{nic}/class"), "0x020000\n");
+        let bridge = "0000%3A02%3A08.0";
+        put(
+            dir.path(),
+            &format!("{devices}/{bridge}.link"),
+            "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:08.0",
+        );
+        put(
+            dir.path(),
+            &format!("{devices}/{bridge}/class"),
+            "0x060400\n",
+        );
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let env = read_environment(&fs, None);
+        assert_eq!(
+            env["gpu_pci_paths"],
+            json!({
+                "0000:03:00.0": ["0000:00:01.0", "0000:01:00.0", "0000:02:08.0"],
+                "0000:04:00.0": ["0000:00:01.0", "0000:01:00.0", "0000:02:10.0"],
+            })
+        );
+    }
+
+    #[test]
+    fn nvidia_gpu_without_class_still_gets_its_ports() {
+        let dir = node_root();
+        put(
+            dir.path(),
+            "sys/bus/pci/devices/0000%3A3b%3A00.0.link",
+            "../../../devices/pci0000:3a/0000:3a:00.0/0000:3b:00.0",
+        );
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let table = NvidiaTable {
+            gpus: vec![NvidiaGpu {
+                bdf: Bdf::parse("0000:3b:00.0").unwrap(),
+                minor: 0,
+                model: None,
+                skipped: None,
+            }],
+            driver_version: None,
+        };
+        let env = read_environment(&fs, Some(&table));
+        assert_eq!(
+            env["gpu_pci_paths"],
+            json!({"0000:3b:00.0": ["0000:3a:00.0"]})
+        );
+    }
+
+    #[test]
+    fn environment_without_pci_tree_has_no_port_map() {
+        let dir = node_root();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let env = read_environment(&fs, None);
+        assert!(env.get("gpu_pci_paths").is_none());
     }
 }

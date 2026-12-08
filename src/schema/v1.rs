@@ -108,6 +108,12 @@ pub struct Collection {
     pub errors: Vec<String>,
     pub redacted: Vec<RedactionCount>,
     pub truncated: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub triggers_dropped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]

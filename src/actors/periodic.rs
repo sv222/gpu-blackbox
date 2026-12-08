@@ -148,6 +148,7 @@ impl DevcdActor {
                     data: Vec::new(),
                     truncated: false,
                     error: Some(reason),
+                    gpu_class: false,
                 });
             self.sent.insert(name);
             events.push(Event::Devcd(dump));
@@ -459,6 +460,11 @@ mod tests {
             root,
             &format!("sys/class/devcoredump/{name}/failing_device.link"),
             LINK,
+        );
+        put(
+            root,
+            &format!("sys/class/devcoredump/{name}/failing_device/class"),
+            "0x030000\n",
         );
     }
 
