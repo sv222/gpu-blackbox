@@ -422,19 +422,37 @@ impl Engine {
     ) {
         let mut gpus = vec![classified.gpu.clone()];
         if matches!(classified.kind, TriggerKind::PcieAer { .. }) {
-            let found = self.resolve_aer_gpus(rec, classified.gpu.as_ref());
+            let source = aer_source(&rec.message);
+            let reporter = aer_reporter(rec);
+            let found = source
+                .as_ref()
+                .or(reporter.as_ref())
+                .map(|device| self.aer_gpus_of(device))
+                .unwrap_or_default();
             if found.is_empty() {
-                let port = rec
-                    .props
-                    .get("DEVICE")
-                    .map(|d| d.strip_prefix("+pci:").unwrap_or(d).to_string())
-                    .or_else(|| classified.gpu.as_ref().map(|b| b.as_str().to_string()))
-                    .unwrap_or_else(|| "unknown".to_string());
-                self.warn(
-                    "pcie_aer_unmapped",
-                    format!("fatal AER on {port} names no known GPU"),
-                    at,
-                );
+                let name = |b: &Option<Bdf>| b.as_ref().map_or("unknown", Bdf::as_str).to_string();
+                let other_device = source.is_some() && source != reporter;
+                if other_device && !self.upstream.is_empty() {
+                    self.warn(
+                        "pcie_aer_non_gpu",
+                        format!(
+                            "fatal AER from {} via {}: not a GPU or a port above one",
+                            name(&source),
+                            name(&reporter)
+                        ),
+                        at,
+                    );
+                } else {
+                    self.warn(
+                        "pcie_aer_unmapped",
+                        format!(
+                            "fatal AER from {} on {} names no known GPU",
+                            name(&source),
+                            name(&reporter)
+                        ),
+                        at,
+                    );
+                }
                 return;
             }
             gpus = found.into_iter().map(Some).collect();
@@ -1359,25 +1377,13 @@ impl Engine {
         }
     }
 
-    fn resolve_aer_gpus(&self, rec: &KmsgRecord, named: Option<&Bdf>) -> Vec<Bdf> {
-        if let Some(bdf) = named
-            && self.known.contains_key(bdf)
-        {
-            return vec![bdf.clone()];
+    fn aer_gpus_of(&self, device: &Bdf) -> Vec<Bdf> {
+        if self.known.contains_key(device) {
+            return vec![device.clone()];
         }
-        let device = rec.props.get("DEVICE").map_or("", String::as_str);
-        let haystack = format!("{} {device}", rec.message).to_ascii_lowercase();
-        if let Some(direct) = self
-            .known
-            .keys()
-            .find(|bdf| haystack.contains(bdf.as_str()))
-        {
-            return vec![direct.clone()];
-        }
-        let ports = bdfs_in(&haystack);
         self.upstream
             .iter()
-            .filter(|(_, chain)| chain.iter().any(|p| ports.contains(p)))
+            .filter(|(_, chain)| chain.contains(device))
             .map(|(gpu, _)| gpu.clone())
             .collect()
     }
@@ -1455,11 +1461,33 @@ fn upstream_from_environment(environment: &serde_json::Value) -> BTreeMap<Bdf, V
         .unwrap_or_default()
 }
 
-fn bdfs_in(text: &str) -> Vec<Bdf> {
-    text.split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
-        .map(|t| t.trim_matches(|c| c == ':' || c == '.'))
-        .filter_map(Bdf::parse)
-        .collect()
+fn full_bdf(token: &str) -> Option<Bdf> {
+    let token = token.trim_end_matches([':', '.', ',']);
+    if token.contains('.') {
+        Bdf::parse(token)
+    } else {
+        None
+    }
+}
+
+fn aer_source(message: &str) -> Option<Bdf> {
+    let (_, rest) = message.split_once("received from ")?;
+    full_bdf(rest.split_whitespace().next()?)
+}
+
+fn aer_reporter(rec: &KmsgRecord) -> Option<Bdf> {
+    rec.props
+        .get("DEVICE")
+        .and_then(|d| full_bdf(d))
+        .or_else(|| {
+            full_bdf(
+                rec.message
+                    .split(": AER:")
+                    .next()?
+                    .split_whitespace()
+                    .last()?,
+            )
+        })
 }
 
 fn gpus_from_environment(environment: &serde_json::Value) -> BTreeMap<Bdf, Vendor> {
@@ -3285,6 +3313,66 @@ mod tests {
     fn aer_on_a_port_in_no_gpu_chain_stays_unmapped() {
         let mut h = H::with_env(switch_env());
         h.kmsg(OTHER_PORT, &[("DEVICE", "+pci:0000:00:1c.0")]);
+        assert!(h.ids().is_empty());
+        assert!(h.has_warning("pcie_aer_unmapped"));
+    }
+
+    const ROOT_PORT: [(&str, &str); 1] = [("DEVICE", "+pci:0000:00:01.0")];
+
+    fn aer_via_root_port(source: &str) -> String {
+        format!(
+            "pcieport 0000:00:01.0: AER: Uncorrectable (Fatal) error message received from {source}"
+        )
+    }
+
+    #[test]
+    fn aer_from_a_nic_under_a_shared_root_port_triggers_nothing() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&aer_via_root_port("0000:05:00.0"), &ROOT_PORT);
+        h.tick();
+        assert!(h.ids().is_empty());
+        assert!(h.engine.open_incident().is_none());
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:03:00.0"))));
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:04:00.0"))));
+        let all = h.engine.warnings();
+        let w = all
+            .iter()
+            .find(|w| w.code == "pcie_aer_non_gpu")
+            .expect("non-GPU AER is recorded");
+        assert!(w.detail.contains("0000:05:00.0"), "{}", w.detail);
+        assert!(!h.has_warning("pcie_aer_unmapped"));
+    }
+
+    #[test]
+    fn aer_from_a_gpu_triggers_for_that_gpu_only() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&aer_via_root_port("0000:04:00.0"), &ROOT_PORT);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1);
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:04:00.0")));
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:03:00.0"))));
+    }
+
+    #[test]
+    fn surprise_down_reported_by_the_root_port_triggers_for_the_gpus_below_the_source() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&aer_via_root_port("0000:02:08.0"), &ROOT_PORT);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1);
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:03:00.0")));
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:04:00.0"))));
+    }
+
+    #[test]
+    fn two_part_address_in_aer_text_is_not_a_source() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(
+            "pcieport 0000:00:1c.0: AER: Uncorrectable (Fatal) error message received from 01:00",
+            &[("DEVICE", "+pci:0000:00:1c.0")],
+        );
+        h.tick();
         assert!(h.ids().is_empty());
         assert!(h.has_warning("pcie_aer_unmapped"));
     }
