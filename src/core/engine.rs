@@ -1202,6 +1202,7 @@ impl Engine {
     }
 
     fn rotate(&mut self, at: Stamp) {
+        self.flush_pending(at);
         match self.writer.rotate() {
             Ok(sweep) => {
                 for id in &sweep.ids {
@@ -3290,6 +3291,28 @@ mod tests {
                 .iter()
                 .any(|f| f.name == "attachments/devcd-devcd1.bin")
         );
+    }
+
+    #[test]
+    fn followup_queued_before_a_rotation_is_written_first() {
+        let cfg = Config {
+            max_incidents: 2,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid(NV2_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid("0000:97:00", 79);
+        h.xid(NV2_XID, 79);
+        h.clock.advance_ms(20_000);
+        h.xid("0000:96:00", 79);
+        h.tick();
+        assert!(!h.has_warning("followup_write_failed"));
+        assert_eq!(h.ids(), vec!["a1b2c3d4-1001", "a1b2c3d4-1005"]);
     }
 
 }
