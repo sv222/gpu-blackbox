@@ -809,6 +809,7 @@ mod tests {
             data: (0..len).map(|i| (i % 251) as u8).collect(),
             truncated: false,
             error: None,
+            gpu_class: true,
         }
     }
 

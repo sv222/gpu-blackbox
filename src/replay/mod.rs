@@ -154,6 +154,7 @@ fn scan_root(fs: &FixtureFs, state: &mut ScanState, g: &Guards<'_>) -> Vec<Event
                     data: Vec::new(),
                     truncated: false,
                     error: Some(reason),
+                    gpu_class: false,
                 }
             });
         state.devcd_sent.insert(name);

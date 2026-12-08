@@ -643,6 +643,7 @@ mod tests {
                     data: Vec::new(),
                     truncated: false,
                     error: None,
+                    gpu_class: false,
                 }),
             },
         );

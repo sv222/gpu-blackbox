@@ -12,6 +12,7 @@ use crate::fs::RootFs;
 use crate::quarantine::{InFlight, Quarantine, Target};
 
 const DEVCD_DIR: &str = "/sys/class/devcoredump";
+const CLASS_CAP: usize = 64;
 const LEDGER_FILE: &str = "devcd-handled.json";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +24,7 @@ pub struct DevcdDump {
     pub data: Vec<u8>,
     pub truncated: bool,
     pub error: Option<String>,
+    pub gpu_class: bool,
 }
 
 pub fn list_devcd(fs: &dyn RootFs) -> Vec<String> {
@@ -43,6 +45,30 @@ pub fn failing_bdf(fs: &dyn RootFs, name: &str) -> Option<Bdf> {
     Bdf::parse(target.trim_end_matches('/').rsplit('/').next()?)
 }
 
+pub fn is_gpu_device(fs: &dyn RootFs, name: &str) -> bool {
+    let base = format!("{DEVCD_DIR}/{name}/failing_device");
+    let class = fs
+        .read_to_string(&format!("{base}/class"), CLASS_CAP)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    class.starts_with("0x03")
+        || class.starts_with("0x12")
+        || fs.exists(&format!("{base}/drm"))
+        || fs.exists(&format!("{base}/accel"))
+}
+
+fn not_read(name: &str, failing_bdf: Option<Bdf>) -> DevcdDump {
+    DevcdDump {
+        name: name.to_string(),
+        failing_bdf,
+        data: Vec::new(),
+        truncated: false,
+        error: None,
+        gpu_class: false,
+    }
+}
+
 fn load(fs: &dyn RootFs, name: &str, failing_bdf: Option<Bdf>, cap: usize) -> DevcdDump {
     let read = fs.read_bytes(&format!("{DEVCD_DIR}/{name}/data"), cap.saturating_add(1));
     let (data, truncated, error) = match read {
@@ -59,11 +85,16 @@ fn load(fs: &dyn RootFs, name: &str, failing_bdf: Option<Bdf>, cap: usize) -> De
         data,
         truncated,
         error,
+        gpu_class: true,
     }
 }
 
 pub fn read_devcd(fs: &dyn RootFs, name: &str, cap: usize) -> DevcdDump {
-    load(fs, name, failing_bdf(fs, name), cap)
+    let bdf = failing_bdf(fs, name);
+    if !is_gpu_device(fs, name) {
+        return not_read(name, bdf);
+    }
+    load(fs, name, bdf, cap)
 }
 
 pub fn read_devcd_guarded(
@@ -76,11 +107,17 @@ pub fn read_devcd_guarded(
     let bdf = failing_bdf(fs, name);
     let Some(b) = &bdf else {
         inflight.clear();
+        if !is_gpu_device(fs, name) {
+            return Ok(not_read(name, None));
+        }
         return Ok(load(fs, name, None, cap));
     };
     let target = Target::Gpu(b.clone());
     if q.scope_of(&target) == Some(QuarantineScope::Boot) {
         return Err("quarantined".to_string());
+    }
+    if !is_gpu_device(fs, name) {
+        return Ok(not_read(name, bdf));
     }
     let _guard = inflight.enter(target);
     Ok(load(fs, name, bdf, cap))
@@ -174,7 +211,45 @@ mod tests {
             "sys/class/devcoredump/devcd1/failing_device.link",
             LINK,
         );
+        put(
+            dir.path(),
+            "sys/class/devcoredump/devcd1/failing_device/class",
+            "0x030000\n",
+        );
         dir
+    }
+
+    fn device_root(class: Option<&str>, child: Option<&str>) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "sys/class/devcoredump/devcd1/data", "dump");
+        put(
+            dir.path(),
+            "sys/class/devcoredump/devcd1/failing_device.link",
+            LINK,
+        );
+        if let Some(class) = class {
+            put(
+                dir.path(),
+                "sys/class/devcoredump/devcd1/failing_device/class",
+                class,
+            );
+        }
+        if let Some(child) = child {
+            put(
+                dir.path(),
+                &format!("sys/class/devcoredump/devcd1/failing_device/{child}/card0/dev"),
+                "226:0\n",
+            );
+        }
+        dir
+    }
+
+    fn guarded(dir: &TempDir) -> (DevcdDump, Vec<String>) {
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let mark = fs.access_mark();
+        let dump =
+            read_devcd_guarded(&fs, &Quarantine::new(), &InFlight::new(), "devcd1", 64).unwrap();
+        (dump, fs.accesses_since(mark))
     }
 
     #[test]
@@ -230,7 +305,8 @@ mod tests {
         assert_eq!(dump.failing_bdf, None);
         assert!(dump.data.is_empty());
         assert!(!dump.truncated);
-        assert!(dump.error.is_some());
+        assert!(!dump.gpu_class);
+        assert_eq!(dump.error, None);
     }
 
     #[test]
@@ -383,5 +459,38 @@ mod tests {
         load_handled_at_startup(state.path(), "boot-a");
         assert!(!stale.exists());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn display_and_accelerator_classes_are_gpus() {
+        for class in ["0x030000\n", "0x030200\n", "0x120000\n"] {
+            let dir = device_root(Some(class), None);
+            let (dump, _) = guarded(&dir);
+            assert!(dump.gpu_class, "{class}");
+            assert_eq!(dump.data, b"dump".to_vec(), "{class}");
+        }
+    }
+
+    #[test]
+    fn drm_or_accel_child_marks_a_gpu() {
+        for child in ["drm", "accel"] {
+            let dir = device_root(None, Some(child));
+            let (dump, _) = guarded(&dir);
+            assert!(dump.gpu_class, "{child}");
+            assert_eq!(dump.data, b"dump".to_vec(), "{child}");
+        }
+    }
+
+    #[test]
+    fn other_device_dump_is_not_read() {
+        for class in [Some("0x028000\n"), None] {
+            let dir = device_root(class, None);
+            let (dump, log) = guarded(&dir);
+            assert!(!dump.gpu_class, "{class:?}");
+            assert!(dump.data.is_empty(), "{class:?}");
+            assert_eq!(dump.error, None, "{class:?}");
+            assert_eq!(dump.failing_bdf, Some(bdf("0000:3b:00.0")));
+            assert!(log.iter().all(|a| !a.ends_with("/data")), "{log:?}");
+        }
     }
 }

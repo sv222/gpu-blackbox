@@ -574,6 +574,13 @@ impl Engine {
     }
 
     fn on_devcd(&mut self, at: Stamp, dump: DevcdDump) {
+        if dump.gpu_class {
+            if let Some(bdf) = &dump.failing_bdf {
+                self.learn_gpu(bdf, Vendor::Unknown);
+            }
+            self.devcd_trigger(at, dump);
+            return;
+        }
         if self.dump_is_from_gpu(&dump) {
             self.devcd_trigger(at, dump);
             return;
@@ -1600,6 +1607,7 @@ mod tests {
             data: vec![7; len],
             truncated: false,
             error: None,
+            gpu_class: false,
         }
     }
 
@@ -3166,4 +3174,20 @@ mod tests {
         );
         assert!(!h.has_warning("devcoredump_ignored"));
     }
+    #[test]
+    fn dump_from_a_gpu_class_device_triggers_at_once() {
+        let mut h = H::new();
+        let mut gpu = dump("devcd1", 64);
+        gpu.failing_bdf = Some(bdf("0000:07:00.0"));
+        gpu.gpu_class = true;
+        h.send(Event::Devcd(gpu));
+        let inc = h.only();
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:07:00.0")));
+        assert!(
+            inc.files
+                .iter()
+                .any(|f| f.name == "attachments/devcd-devcd1.bin")
+        );
+    }
+
 }
