@@ -117,7 +117,7 @@ Each incident gets a directory under the state dir:
       environment.json
       followups.jsonl
       attachments/
-        devcd-<n>.bin
+        devcd-<sysfs dir name>.bin
 ```
 
 - `incident.json`: the summary (schema v1, see below). It is written last, so a reader that sees `status: closed` sees complete files.
@@ -127,7 +127,7 @@ Each incident gets a directory under the state dir:
 - `followups.jsonl`: later triggers for the same chronic fault (only if there are any).
 - `attachments/`: devcoredump data (only if there is any).
 
-`incident_id` is the first 8 hex digits of the boot id, a dash, and the kernel log sequence number of the first trigger. For example `3f9a1c2e-4821`.
+`incident_id` is the first 8 hex digits of the boot id, a dash, and the kernel log sequence number of the first trigger. For example `6f1c2a9e-2001`.
 
 The bundle is written when the incident opens. While it is open, it is rewritten at most once per tick. It is written again when the incident closes. An incident left open by a crash is marked `interrupted` at the next start.
 
@@ -301,9 +301,13 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 
 ### All vendors
 
-- Devcoredump: a new entry in `/sys/class/devcoredump` is a trigger only if the failing device is a GPU. That means PCI class `0x03` (display) or `0x12` (accelerator), a `drm` or `accel` child, or a GPU the daemon already knows. A dump from any other device is ignored, with a `devcoredump_ignored` warning. Such a dump is not read. The data is read once, capped by `max_devcd_bytes`, and saved as an attachment. It is read even when the GPU is quarantined until recovery or until the incident closes, because the dump sits in a kernel buffer. It is not read when the GPU is quarantined until reboot.
+- Devcoredump: a new entry in `/sys/class/devcoredump` is a trigger only if the failing device is a GPU. That means PCI class `0x03` (display) or `0x12` (accelerator), a `drm` or `accel` child, or a GPU the daemon already knows. A dump from any other device is ignored, with a `devcoredump_ignored` warning. Such a dump is not read.
+- The data of a GPU dump is read once. It is capped by `max_devcd_bytes` and saved as an attachment. It is read even when the GPU is quarantined until recovery or until the incident closes, because the dump sits in a kernel buffer. It is not read when the GPU is quarantined until reboot.
 - PCIe AER non-fatal and corrected lines are not triggers.
-- A fatal AER line is mapped to a GPU by the device that sent the error (the source), not by the port that reported it. The source is matched against the chain of upstream PCI ports of each GPU. The reporter is used only when the line names no source. If the node has no readable PCI topology or the device is unknown, there is no trigger, and the next bundle shows a `pcie_aer_unmapped` warning. If the source is not a GPU and not a port above one (for example a NIC under the same root port), there is no trigger, and the warning is `pcie_aer_non_gpu`. Older kernel wordings are read too (`received: <BDF>` and `received: id=XXXX`, where `id` is read as domain 0000). The topology is read once at start, so a hot-plugged GPU is `pcie_aer_unmapped`.
+- A fatal AER line is mapped to a GPU by the device that sent the error (the source), not by the port that reported it. The source is matched against the chain of upstream PCI ports of each GPU. The reporter is used only when the line names no source.
+- If nothing matches, there is no trigger. The next bundle shows a warning. The warning is `pcie_aer_non_gpu` only when the line names a source, the source differs from the reporting port, and the PCI topology was read. Every other no-match gives `pcie_aer_unmapped`, for example no topology, an unknown device, or a port that reports an error about itself.
+- Older kernel wordings are read too (`received: <BDF>` and `received: id=XXXX`, where `id` is read as domain 0000).
+- The PCI topology is read once at start. A GPU that the daemon already knows matches when it is the source. A fatal AER that reaches the daemon only through an upstream port of a GPU added later gives `pcie_aer_unmapped`.
 
 ### Incidents
 
