@@ -44,7 +44,7 @@ First release.
 - A devcoredump that arrives as a followup of a chronic fault is not attached. The bundle gets a `devcoredump_dropped` warning.
 - After a restart, an `until_recovery` quarantine from the same boot is restored even if the GPU recovered before the restart. It stays until a new recovery line or a reboot.
 - `ring.jsonl` and `environment.json` are never cut. A bundle can be larger than `max_bundle_bytes` if they alone are over the limit, and there is no warning.
-- The heartbeat of a scan is updated between ticks. A scan that takes longer than the stall limit (15 s by default) on a very large node can be reported as `snapshot_worker_stalled`.
-- A second SIGTERM during a slow shutdown does nothing.
+- An actor updates its heartbeat before and after each tick, not during it. A `/proc` scan that takes longer than the stall limit (`stall_factor` times `period_ms`, at least `stall_min_ms`, 15 s by default) is reported as `snapshot_worker_stalled`, even if it is still moving.
+- Only the first SIGTERM or SIGINT is acted on. A second one during a slow shutdown has no effect.
 - `doctor` loads NVML on its main thread, so it can hang on a wedged driver.
 - `release.yml` does not pin the `cargo-zigbuild` version. It does not check that the tag matches the crate version, and it does not wait for CI.
