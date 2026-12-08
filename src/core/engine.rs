@@ -486,25 +486,31 @@ impl Engine {
         else {
             return;
         };
-        if pid.is_some() && state.incident.triggers.len() >= MAX_TRIGGERS_PER_INCIDENT {
-            state.incident.collection.triggers_dropped += 1;
-        } else if pid.is_some() {
-            state.incident.triggers.push(TriggerRec {
-                kind: classified.kind.clone(),
-                code: None,
-                gpu_bdf: pending.gpu.clone().or_else(|| classified.gpu.clone()),
-                source: vec![SOURCE_KMSG.to_string()],
-                kmsg_seq: Some(rec.seq),
-                kmsg_ts_usec: Some(rec.ts_usec),
-                received_at: at,
-                event_time_us: rec.ts_usec,
-                backfilled: rec.backfilled,
-                raw: vec![line],
-            });
-        } else if let Some(timeout) = state.incident.triggers.get_mut(pending.index) {
-            timeout.raw.push(line);
-        }
         state.dirty = true;
+        if pid.is_none() {
+            if let Some(timeout) = state.incident.triggers.get_mut(pending.index) {
+                timeout.raw.push(line);
+            }
+            return;
+        }
+        let info = TriggerRec {
+            kind: classified.kind.clone(),
+            code: None,
+            gpu_bdf: pending.gpu.clone().or_else(|| classified.gpu.clone()),
+            source: vec![SOURCE_KMSG.to_string()],
+            kmsg_seq: Some(rec.seq),
+            kmsg_ts_usec: Some(rec.ts_usec),
+            received_at: at,
+            event_time_us: rec.ts_usec,
+            backfilled: rec.backfilled,
+            raw: vec![line],
+        };
+        if state.incident.triggers.len() < MAX_TRIGGERS_PER_INCIDENT {
+            state.incident.triggers.push(info);
+            return;
+        }
+        state.incident.collection.triggers_dropped += 1;
+        self.followup(at, &pending.id, &info, None);
     }
 
     fn on_nvml(&mut self, at: Stamp, event: NvmlEvent) {
@@ -3331,4 +3337,22 @@ mod tests {
         assert_eq!(h.ids(), vec!["a1b2c3d4-1001", "a1b2c3d4-1005"]);
     }
 
+    #[test]
+    fn enrichment_past_the_cap_goes_to_followups() {
+        let mut h = amd_with_process();
+        for i in 0..999u32 {
+            let gpu = format!("0000:{:02x}:00", 0x10 + i % 8);
+            h.xid(&gpu, 45);
+        }
+        h.kmsg(TIMEOUT, &AMD_DEV);
+        h.kmsg(PROC_PID, &[]);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1000);
+        assert_eq!(inc.collection.triggers_dropped, 1);
+        assert_eq!(inc.followup_count, 1);
+        let lines = json_lines(&h.file(&inc.incident_id, "followups.jsonl"));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["trigger"]["kind"]["kind"], "amd_process_info");
+    }
 }
