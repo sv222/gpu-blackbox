@@ -1471,8 +1471,21 @@ fn full_bdf(token: &str) -> Option<Bdf> {
 }
 
 fn aer_source(message: &str) -> Option<Bdf> {
-    let (_, rest) = message.split_once("received from ")?;
-    full_bdf(rest.split_whitespace().next()?)
+    if let Some((_, rest)) = message.split_once("received from ") {
+        return full_bdf(rest.split_whitespace().next()?);
+    }
+    let (_, rest) = message.split_once("received: ")?;
+    let token = rest.split_whitespace().next()?;
+    match token.strip_prefix("id=") {
+        Some(id) => bdf_from_aer_id(id),
+        None => full_bdf(token),
+    }
+}
+
+fn bdf_from_aer_id(id: &str) -> Option<Bdf> {
+    let id = u16::from_str_radix(id.trim_end_matches([',', ':', '.']), 16).ok()?;
+    let (bus, devfn) = (id >> 8, id & 0xff);
+    Bdf::parse(&format!("0000:{bus:02x}:{:02x}.{}", devfn >> 3, devfn & 7))
 }
 
 fn aer_reporter(rec: &KmsgRecord) -> Option<Bdf> {
@@ -3363,6 +3376,61 @@ mod tests {
         assert_eq!(inc.triggers.len(), 1);
         assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:03:00.0")));
         assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:04:00.0"))));
+    }
+
+    fn old_kernel_aer(source: &str) -> String {
+        format!("pcieport 0000:00:01.0: AER: Uncorrected (Fatal) error received: {source}")
+    }
+
+    fn assert_no_gpu_trigger(h: &H) {
+        assert!(h.ids().is_empty());
+        assert!(h.engine.open_incident().is_none());
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:03:00.0"))));
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:04:00.0"))));
+        assert!(h.has_warning("pcie_aer_non_gpu"));
+    }
+
+    #[test]
+    fn old_kernel_aer_with_a_bdf_from_a_nic_triggers_nothing() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&old_kernel_aer("0000:05:00.0"), &ROOT_PORT);
+        h.tick();
+        assert_no_gpu_trigger(&h);
+    }
+
+    #[test]
+    fn old_kernel_aer_with_an_id_from_a_nic_triggers_nothing() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&old_kernel_aer("id=0500"), &ROOT_PORT);
+        h.tick();
+        assert_no_gpu_trigger(&h);
+    }
+
+    #[test]
+    fn old_kernel_aer_with_an_id_of_a_gpu_triggers_for_that_gpu_only() {
+        let mut h = H::with_env(switch_env());
+        h.kmsg(&old_kernel_aer("id=0400"), &ROOT_PORT);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 1);
+        assert_eq!(inc.triggers[0].gpu_bdf, Some(bdf("0000:04:00.0")));
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf("0000:03:00.0"))));
+    }
+
+    #[test]
+    fn aer_id_decodes_bus_device_and_function() {
+        assert_eq!(
+            aer_source("AER: Uncorrected (Fatal) error received: id=0241"),
+            Some(bdf("0000:02:08.1"))
+        );
+        assert_eq!(
+            aer_source("AER: Multiple Uncorrected (Fatal) error received: 0000:3b:00.0"),
+            Some(bdf("0000:3b:00.0"))
+        );
+        assert_eq!(
+            aer_source("AER: Uncorrected (Fatal) error received: id=zz"),
+            None
+        );
     }
 
     #[test]
