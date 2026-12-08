@@ -79,7 +79,7 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `quiet_seconds` | 10 | An incident closes after this long with no new trigger. |
 | `max_incident_seconds` | 60 | An incident closes at most this long after it opened. |
 | `chronic_seconds` | 3600 | Same GPU and same fault kind within this time becomes a followup, not a new bundle. |
-| `max_followups` | 1000 | Followup lines kept per incident. |
+| `max_followups` | 1000 | Followup lines kept per incident. More are only counted. |
 | `max_new_incidents_per_hour` | 10 | Extra triggers go to `suppressed.jsonl`. |
 | `max_backfill_incidents` | 5 | Bundles from old kernel lines at startup. |
 | `kmsg_tail_records` | 2000 | Kernel records kept in `kmsg-tail.txt`. |
@@ -94,6 +94,9 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `nvml_lib` | none | Path to `libnvidia-ml.so` if it is not on the default search path. |
 | `kmsg_path` | `/dev/kmsg` | Kernel log device or file. |
 | `pmsg_path` | `/dev/pmsg0` | pstore pmsg device. |
+| `stall_factor` | 3 | An actor is stalled when its heartbeat is older than `stall_factor` times `period_ms`. |
+| `stall_min_ms` | 5000 | Lower bound for the stall threshold. |
+| `max_leaked_threads` | 4 | Stuck threads the daemon leaves behind at one time. |
 
 Time values in seconds (`ring_seconds`, `quiet_seconds`, `max_incident_seconds`, `chronic_seconds`) must not exceed 31536000. The Xid trigger set and quarantine scope can be changed under `[policy]` (`trigger_xids`, `xid_quarantine`).
 
@@ -104,6 +107,7 @@ Each incident gets a directory under the state dir:
 ```
 /var/lib/gpu-blackbox/
   kmsg-cursor.json
+  devcd-handled.json
   suppressed.jsonl
   incidents/
     <incident_id>/
@@ -119,84 +123,140 @@ Each incident gets a directory under the state dir:
 - `incident.json`: the summary (schema v1, see below). It is written last, so a reader that sees `status: closed` sees complete files.
 - `ring.jsonl`: one ring entry per line, marked `pre` (before the fault) or `post` (after).
 - `kmsg-tail.txt`: the last raw kernel records, with continuation lines.
-- `environment.json`: kernel version, boot id, driver versions, GPU list, daemon version and config hash.
+- `environment.json`: kernel version, boot id, driver versions, GPU list, daemon version and config hash. When the PCI tree is readable, it also has `gpu_pci_paths`: the chain of upstream PCI ports for each GPU, read once at start.
 - `followups.jsonl`: later triggers for the same chronic fault (only if there are any).
 - `attachments/`: devcoredump data (only if there is any).
 
 `incident_id` is the first 8 hex digits of the boot id, a dash, and the kernel log sequence number of the first trigger. For example `3f9a1c2e-4821`.
 
-The bundle is written when the incident opens, and rewritten when it closes. An incident left open by a crash is marked `interrupted` at the next start.
+The bundle is written when the incident opens. While it is open, it is rewritten at most once per tick. It is written again when the incident closes. An incident left open by a crash is marked `interrupted` at the next start.
 
-An excerpt of `incident.json` for one Xid 79 (shortened):
+The `incident.json` of the test scenario `xid79-single` (one Xid 79, seen by kmsg and NVML):
 
-<!-- excerpt: replace with golden scenario 1 in T20b -->
 ```json
 {
   "schema_version": 1,
-  "incident_id": "3f9a1c2e-4821",
+  "incident_id": "6f1c2a9e-2001",
   "status": "closed",
   "pinned": true,
   "related_to": null,
   "followup_count": 0,
+  "last_followup_at": null,
   "suppressed_before": 0,
   "quarantine": [
-    { "target": "gpu:0000:3b:00.0", "reason": "nvidia_xid 79", "until": "boot" }
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
   ],
-  "opened_at": { "mono_us": 812345678, "wall_ms": 1765200000000 },
-  "closed_at": { "mono_us": 824350000, "wall_ms": 1765200012000 },
-  "node": { "hostname": "gpu01", "boot_id": "3f9a1c2e-0000-4000-8000-000000000000", "kernel": "5.14.0" },
+  "opened_at": {
+    "mono_us": 12000000,
+    "wall_ms": 1765180812000
+  },
+  "closed_at": {
+    "mono_us": 25000000,
+    "wall_ms": 1765180825000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "6f1c2a9e-0000-4000-8000-000000000001",
+    "kernel": "6.8.0-45-generic"
+  },
   "triggers": [
     {
-      "kind": { "kind": "nvidia_xid", "code": 79, "pid": 4127, "name": "python3" },
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
       "code": 79,
       "gpu_bdf": "0000:3b:00.0",
-      "source": ["kmsg"],
-      "kmsg_seq": 4821,
-      "kmsg_ts_usec": 812340000,
-      "received_at": { "mono_us": 812345678, "wall_ms": 1765200000000 },
-      "event_time_us": 812340000,
+      "source": [
+        "kmsg",
+        "nvml"
+      ],
+      "kmsg_seq": 2001,
+      "kmsg_ts_usec": 11998120,
+      "received_at": {
+        "mono_us": 12000000,
+        "wall_ms": 1765180812000
+      },
+      "event_time_us": 11998120,
       "backfilled": false,
-      "raw": ["NVRM: Xid (PCI:0000:3b:00): 79, pid=4127, name=python3, GPU has fallen off the bus."]
+      "raw": [
+        "4,2001,11998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus.",
+        "nvml nvidia_xid:79"
+      ]
     }
   ],
   "windows": {
-    "pre_count": 24,
-    "post_count": 2,
+    "pre_count": 3,
+    "post_count": 3,
     "period_ms": 5000,
-    "first_at": { "mono_us": 692345678, "wall_ms": 1765199880000 },
-    "last_at": { "mono_us": 822345678, "wall_ms": 1765200010000 }
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 25000000,
+      "wall_ms": 1765180825000
+    }
   },
   "attribution": {
     "candidates": [
       {
-        "pid": 4127,
-        "comm": "python3",
-        "cmdline": ["/usr/bin/python3"],
-        "container_id": "9d1c0e5b7a64",
-        "pod_uid": "0f6b2c1a_3d4e_4a5b_9c8d_7e6f5a4b3c2d",
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
         "gpu_bdf": "0000:3b:00.0",
         "vram_bytes": null,
         "engines": null,
-        "confidence": "line_pid",
+        "confidence": "correlation",
         "via_mps": false,
-        "first_seen": { "mono_us": 692345678, "wall_ms": 1765199880000 },
-        "last_seen": { "mono_us": 807345678, "wall_ms": 1765199995000 },
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
         "exited_before_trigger": false
       }
     ],
     "unattributed": []
   },
   "collection": {
-    "sources": [{ "name": "nvml", "state": "unavailable", "detail": "library not found" }],
+    "sources": [],
     "warnings": [],
     "errors": [],
-    "redacted": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 7
+      }
+    ],
     "truncated": []
   },
   "files": [
-    { "name": "ring.jsonl", "bytes": 48213 },
-    { "name": "kmsg-tail.txt", "bytes": 15320 },
-    { "name": "environment.json", "bytes": 912 }
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 78
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 11044
+    }
   ]
 }
 ```
@@ -241,16 +301,18 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 
 ### All vendors
 
-- Devcoredump: a new entry in `/sys/class/devcoredump` from a GPU is a trigger. A dump from another kind of device is ignored, with a `devcoredump_ignored` warning. The data is read once, capped by `max_devcd_bytes`, and saved as an attachment. It is read even when the GPU is quarantined until recovery or until the incident closes, because the dump sits in a kernel buffer. It is not read when the GPU is quarantined until reboot.
+- Devcoredump: a new entry in `/sys/class/devcoredump` is a trigger only if the failing device is a GPU. That means PCI class `0x03` (display) or `0x12` (accelerator), a `drm` or `accel` child, or a GPU the daemon already knows. A dump from any other device is ignored, with a `devcoredump_ignored` warning. Such a dump is not read. The data is read once, capped by `max_devcd_bytes`, and saved as an attachment. It is read even when the GPU is quarantined until recovery or until the incident closes, because the dump sits in a kernel buffer. It is not read when the GPU is quarantined until reboot.
 - PCIe AER non-fatal and corrected lines are not triggers.
+- A fatal AER line is mapped to a GPU by the device that sent the error (the source), not by the port that reported it. The source is matched against the chain of upstream PCI ports of each GPU. The reporter is used only when the line names no source. If the node has no readable PCI topology or the device is unknown, there is no trigger, and the next bundle shows a `pcie_aer_unmapped` warning. If the source is not a GPU and not a port above one (for example a NIC under the same root port), there is no trigger, and the warning is `pcie_aer_non_gpu`. Older kernel wordings are read too (`received: <BDF>` and `received: id=XXXX`, where `id` is read as domain 0000). The topology is read once at start, so a hot-plugged GPU is `pcie_aer_unmapped`.
 
 ### Incidents
 
 - One incident is open at a time. More triggers join it. It closes after `quiet_seconds` of quiet, or after `max_incident_seconds`.
-- The first incident of each boot is pinned. Rotation does not delete the pinned incidents of the newest 4 boots. Older pinned incidents can be removed.
-- One incident keeps at most 1000 triggers. More are counted in `collection.triggers_dropped`.
-- A long fault on one GPU (same GPU, same kind, within `chronic_seconds`) does not make new bundles. It adds lines to `followups.jsonl` of the earlier incident.
+- The first incident of each boot is pinned. Rotation does not delete the pinned incidents of the newest 4 boots. Older pinned incidents can be removed. If the protected pins alone fill `max_incidents` or `max_total_bytes`, the daemon keeps the newest closed incident and adds a `pinned_over_budget` warning.
+- One incident keeps at most 1000 triggers. More are counted in `collection.triggers_dropped` and written to `followups.jsonl` of the same incident.
+- A long fault on one GPU (same GPU, same kind, within `chronic_seconds`) does not make new bundles. It adds lines to `followups.jsonl` of the earlier incident. If the earlier bundle is gone (rotated out or removed), the trigger opens a new incident.
 - At most `max_new_incidents_per_hour` bundles per node.
+- At startup, `boot` and `until_recovery` quarantines of bundles from the current boot are restored. A restart does not probe a GPU that faulted earlier in the same boot.
 - At startup the daemon reads old kernel lines (backfill). A fault during boot or during a restart is often the most important one. These triggers are marked `backfilled: true`. The ring is empty then, so such a bundle has no pre-fault data.
 
 ## Limits
