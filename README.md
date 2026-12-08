@@ -1,6 +1,8 @@
 # gpu-blackbox
 
-A flight recorder for GPUs. It is a small Linux daemon. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
+A flight recorder for GPUs. It records what happened when a GPU fails on a Linux node: NVIDIA Xid errors such as Xid 79 (GPU fallen off the bus), uncorrectable ECC errors, AMD ring timeouts, Intel GPU hangs and fatal PCIe AER errors. It shows which process and which container held the GPU.
+
+It is a small Linux daemon. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
 
 Version 0.0.1. Linux only. Vendors: NVIDIA, AMD, Intel (kernel log triggers).
 
