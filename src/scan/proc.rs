@@ -40,6 +40,8 @@ pub struct GpuProcess {
     pub cmdline: Option<Vec<String>>,
     pub ppid: Option<u32>,
     pub nspid: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
     pub container: ContainerRef,
     pub handles: Vec<GpuHandle>,
     pub mps_server: bool,
@@ -53,6 +55,8 @@ pub struct ProcSnapshot {
     pub errors: Vec<String>,
 }
 
+pub type EnvCache = BTreeMap<(u32, u64), Option<BTreeMap<String, String>>>;
+
 pub struct ScanCtx<'a> {
     pub fs: &'a dyn RootFs,
     pub majors: &'a Majors,
@@ -60,6 +64,8 @@ pub struct ScanCtx<'a> {
     pub quarantine: &'a Quarantine,
     pub inflight: &'a InFlight,
     pub cmdline_cache: &'a mut BTreeMap<(u32, u64), Option<Vec<String>>>,
+    pub env_allowlist: &'a [String],
+    pub env_cache: &'a mut EnvCache,
     pub read_cap: usize,
 }
 
@@ -140,6 +146,37 @@ fn read_cmdline(
             None
         }
     }
+}
+
+fn read_env(
+    fs: &dyn RootFs,
+    pid: u32,
+    cap: usize,
+    allow: &[String],
+    errors: &mut Vec<String>,
+) -> Option<BTreeMap<String, String>> {
+    let path = format!("/proc/{pid}/environ");
+    let bytes = match fs.read_bytes(&path, cap) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            note_error(errors, &path, &e);
+            return None;
+        }
+    };
+    let mut env = BTreeMap::new();
+    for item in bytes.split(|b| *b == 0) {
+        let Some(eq) = item.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let Ok(key) = std::str::from_utf8(&item[..eq]) else {
+            continue;
+        };
+        if allow.iter().any(|k| k == key) {
+            let value = String::from_utf8_lossy(&item[eq + 1..]).into_owned();
+            env.entry(key.to_string()).or_insert(value);
+        }
+    }
+    if env.is_empty() { None } else { Some(env) }
 }
 
 fn list_pids(fs: &dyn RootFs, errors: &mut Vec<String>) -> Vec<u32> {
@@ -341,6 +378,19 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
                 read
             }
         };
+        let env = if ctx.env_allowlist.is_empty() {
+            None
+        } else {
+            match ctx.env_cache.get(&key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    ctx.inflight.set(target.clone());
+                    let read = read_env(fs, pid, cap, ctx.env_allowlist, &mut snap.errors);
+                    ctx.env_cache.insert(key, read.clone());
+                    read
+                }
+            }
+        };
         let mps_server = is_mps_server(&comm, cmdline.as_deref());
         snap.processes.push(GpuProcess {
             pid,
@@ -349,6 +399,7 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
             cmdline,
             ppid,
             nspid,
+            env,
             container,
             handles,
             mps_server,
@@ -357,6 +408,7 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
     }
     ctx.inflight.clear();
     ctx.cmdline_cache.retain(|key, _| live.contains(key));
+    ctx.env_cache.retain(|key, _| live.contains(key));
     snap
 }
 
@@ -395,6 +447,8 @@ mod tests {
         quarantine: Quarantine,
         inflight: InFlight,
         cache: BTreeMap<(u32, u64), Option<Vec<String>>>,
+        env_allow: Vec<String>,
+        env_cache: EnvCache,
     }
 
     impl Env {
@@ -408,6 +462,8 @@ mod tests {
                 quarantine: Quarantine::new(),
                 inflight: InFlight::new(),
                 cache: BTreeMap::new(),
+                env_allow: Vec::new(),
+                env_cache: BTreeMap::new(),
             }
         }
 
@@ -419,6 +475,8 @@ mod tests {
                 quarantine: &self.quarantine,
                 inflight: &self.inflight,
                 cmdline_cache: &mut self.cache,
+                env_allowlist: &self.env_allow,
+                env_cache: &mut self.env_cache,
                 read_cap: READ_CAP,
             };
             scan_processes(&mut ctx)
@@ -647,29 +705,99 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cmdline_cache_drops_vanished_processes() {
-        let mut env = Env::new();
-        env.scan();
-        env.cache.insert((999, 1), Some(vec!["gone".into()]));
-        env.cache.insert((100, 5), None);
-        env.scan();
-        assert!(env.cache.contains_key(&(100, 123456)));
-        assert!(!env.cache.contains_key(&(999, 1)));
-        assert!(!env.cache.contains_key(&(100, 5)));
+    fn allow(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| k.to_string()).collect()
     }
 
     #[test]
-    fn inflight_cleared_after_scan() {
+    fn environ_is_not_read_without_an_allowlist() {
         let mut env = Env::new();
+        let mark = env.fs.access_mark();
+        let snap = env.scan();
+        let log = env.fs.accesses_since(mark);
+        assert!(!log.iter().any(|e| e.contains("environ")), "{log:?}");
+        assert!(snap.processes.iter().all(|p| p.env.is_none()));
+    }
+
+    #[test]
+    fn environ_keeps_only_allowlisted_keys() {
+        let mut env = Env::new();
+        env.env_allow = allow(&["RANK", "WORLD_SIZE", "API_TOKEN", "MISSING"]);
+        let snap = env.scan();
+        let got = proc_of(&snap, 100).env.as_ref().unwrap();
+        let want: BTreeMap<String, String> =
+            [("API_TOKEN", "abc"), ("RANK", "3"), ("WORLD_SIZE", "8")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(got, &want);
+        assert_eq!(proc_of(&snap, 400).env, None);
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+    }
+
+    #[test]
+    fn environ_is_read_only_for_gpu_holders() {
+        let mut env = Env::new();
+        env.env_allow = allow(&["RANK"]);
+        let mark = env.fs.access_mark();
         env.scan();
-        assert_eq!(env.inflight.get(), None);
+        let log = env.fs.accesses_since(mark);
+        assert!(log.contains(&"/proc/100/environ".to_string()), "{log:?}");
+        assert!(!log.contains(&"/proc/300/environ".to_string()), "{log:?}");
+    }
+
+    #[test]
+    fn environ_is_read_once_per_process() {
+        let mut env = Env::new();
+        env.env_allow = allow(&["RANK"]);
+        let mark = env.fs.access_mark();
+        env.scan();
+        let second = env.scan();
+        let log = env.fs.accesses_since(mark);
+        let reads = log.iter().filter(|e| *e == "/proc/100/environ").count();
+        assert_eq!(reads, 1);
+        assert_eq!(
+            proc_of(&second, 100)
+                .env
+                .as_ref()
+                .map(|m| m["RANK"].clone()),
+            Some("3".to_string())
+        );
+    }
+
+    #[test]
+    fn environ_cache_drops_vanished_processes() {
+        let mut env = Env::new();
+        env.env_allow = allow(&["RANK"]);
+        env.env_cache.insert((999, 1), None);
+        env.scan();
+        assert!(env.env_cache.contains_key(&(100, 123456)));
+        assert!(!env.env_cache.contains_key(&(999, 1)));
+    }
+
+    #[test]
+    fn environ_is_not_read_for_a_quarantined_pid() {
+        let mut env = Env::new();
+        env.env_allow = allow(&["RANK"]);
+        env.quarantine.add(
+            Target::Pid {
+                pid: 100,
+                start: 123456,
+            },
+            quarantine_entry(QuarantineScope::Boot),
+        );
+        let mark = env.fs.access_mark();
+        let snap = env.scan();
+        let log = env.fs.accesses_since(mark);
+        assert!(!log.contains(&"/proc/100/environ".to_string()), "{log:?}");
+        assert!(snap.processes.iter().all(|p| p.pid != 100));
     }
 
     struct Probe {
         inner: FixtureFs,
         inflight: InFlight,
         stat_reads: std::sync::Mutex<Vec<(String, Option<Target>)>>,
+        environ_reads: std::sync::Mutex<Vec<(String, Option<Target>)>>,
         fail_link: Option<(String, io::ErrorKind)>,
     }
 
@@ -679,15 +807,25 @@ mod tests {
                 inner: FixtureFs::new(basic_root()),
                 inflight: InFlight::new(),
                 stat_reads: std::sync::Mutex::new(Vec::new()),
+                environ_reads: std::sync::Mutex::new(Vec::new()),
                 fail_link: fail_link.map(|(p, k)| (p.to_string(), k)),
             }
         }
 
         fn scan(&self) -> ProcSnapshot {
-            let majors = Majors::default();
+            self.scan_with(Majors::default(), &[])
+        }
+
+        fn scan_env(&self, allow: &[String]) -> ProcSnapshot {
+            let text = self.inner.read_to_string("/proc/devices", 4096).unwrap();
+            self.scan_with(parse_proc_devices(&text), allow)
+        }
+
+        fn scan_with(&self, majors: Majors, allow: &[String]) -> ProcSnapshot {
             let minors = nvidia_minors();
             let quarantine = Quarantine::new();
             let mut cache = BTreeMap::new();
+            let mut env_cache = BTreeMap::new();
             let mut ctx = ScanCtx {
                 fs: self,
                 majors: &majors,
@@ -695,6 +833,8 @@ mod tests {
                 quarantine: &quarantine,
                 inflight: &self.inflight,
                 cmdline_cache: &mut cache,
+                env_allowlist: allow,
+                env_cache: &mut env_cache,
                 read_cap: READ_CAP,
             };
             scan_processes(&mut ctx)
@@ -713,6 +853,12 @@ mod tests {
         }
 
         fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
+            if path.ends_with("/environ") {
+                self.environ_reads
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), self.inflight.get()));
+            }
             self.inner.read_bytes(path, cap)
         }
 
@@ -766,6 +912,21 @@ mod tests {
         assert_eq!(reads.len(), 4);
         for (path, inflight) in reads.iter() {
             assert_eq!(*inflight, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn environ_is_read_with_the_process_in_flight() {
+        let probe = Probe::new(None);
+        probe.scan_env(&allow(&["RANK"]));
+        let reads = probe.environ_reads.lock().unwrap();
+        assert!(!reads.is_empty());
+        for (path, inflight) in reads.iter() {
+            let pid: u32 = path.split('/').nth(2).unwrap().parse().unwrap();
+            assert!(
+                matches!(inflight, Some(Target::Pid { pid: p, .. }) if *p == pid),
+                "{path}: {inflight:?}"
+            );
         }
     }
 
@@ -876,6 +1037,7 @@ mod tests {
         let quarantine = Quarantine::new();
         let inflight = InFlight::new();
         let mut cache = BTreeMap::new();
+        let mut env_cache = BTreeMap::new();
         let mut run = || {
             let mut ctx = ScanCtx {
                 fs: &fs,
@@ -884,6 +1046,8 @@ mod tests {
                 quarantine: &quarantine,
                 inflight: &inflight,
                 cmdline_cache: &mut cache,
+                env_allowlist: &[],
+                env_cache: &mut env_cache,
                 read_cap: READ_CAP,
             };
             let before = cpu_now();

@@ -118,6 +118,7 @@ fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry
     let table = read_nvidia(fs, &quarantine, &inflight, None);
     let minors = table.as_ref().map(|t| t.minors()).unwrap_or_default();
     let mut cmdline_cache = BTreeMap::new();
+    let mut env_cache = BTreeMap::new();
     let procs = scan_processes(&mut ScanCtx {
         fs,
         majors: &majors,
@@ -125,6 +126,8 @@ fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry
         quarantine: &quarantine,
         inflight: &inflight,
         cmdline_cache: &mut cmdline_cache,
+        env_allowlist: &cfg.env_allowlist,
+        env_cache: &mut env_cache,
         read_cap: cfg.read_cap_bytes as usize,
     });
     let ras = read_ras(fs, &quarantine, &inflight);

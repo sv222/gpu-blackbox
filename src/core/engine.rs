@@ -1745,6 +1745,7 @@ mod tests {
             cmdline: Some(vec!["/usr/bin/python".into(), "train.py".into()]),
             ppid: Some(1),
             nspid: Vec::new(),
+            env: None,
             container: ContainerRef::default(),
             handles: vec![GpuHandle {
                 fd: 3,

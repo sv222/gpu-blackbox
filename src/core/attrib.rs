@@ -238,8 +238,12 @@ impl Builder<'_> {
             pid: p.pid,
             comm: p.comm.clone(),
             cmdline: p.cmdline.clone().unwrap_or_default(),
+            env: p.env.clone(),
             container_id: p.container.container_id.clone(),
             pod_uid: p.container.pod_uid.clone(),
+            slurm_job_id: p.container.slurm_job_id.clone(),
+            slurm_step: p.container.slurm_step.clone(),
+            slurm_uid: p.container.slurm_uid,
             gpu_bdf,
             vram_bytes,
             engines: if engines.is_empty() {
@@ -339,8 +343,12 @@ pub fn attribute(
                         pid,
                         comm: name.unwrap_or_default(),
                         cmdline: Vec::new(),
+                        env: None,
                         container_id: None,
                         pod_uid: None,
+                        slurm_job_id: None,
+                        slurm_step: None,
+                        slurm_uid: None,
                         gpu_bdf: gpu.cloned(),
                         vram_bytes: None,
                         engines: None,
@@ -382,6 +390,13 @@ pub fn attribute(
         c.cmdline = argv;
         for r in counts {
             *totals.entry(r.rule).or_insert(0) += r.count;
+        }
+        if let Some(env) = &c.env {
+            let (env, counts) = redactor.redact_env(env);
+            c.env = Some(env);
+            for r in counts {
+                *totals.entry(r.rule).or_insert(0) += r.count;
+            }
         }
     }
     let redactions = totals
@@ -494,11 +509,13 @@ mod tests {
             cmdline: Some(vec![format!("/usr/bin/{comm}"), "--arg".to_string()]),
             ppid: None,
             nspid: Vec::new(),
+            env: None,
             container: ContainerRef {
                 container_id: Some(format!("c{pid}")),
                 pod_uid: Some(format!("p{pid}")),
                 qos: None,
                 cgroup_path: String::new(),
+                ..ContainerRef::default()
             },
             handles,
             mps_server: false,
@@ -930,6 +947,42 @@ mod tests {
                 count: 1
             }]
         );
+    }
+
+    #[test]
+    fn candidate_carries_slurm_fields_and_env() {
+        let mut p = holder(100, 1, GPU_A);
+        p.container.slurm_job_id = Some("4711".to_string());
+        p.container.slurm_step = Some("batch".to_string());
+        p.container.slurm_uid = Some(1000);
+        p.env = Some(BTreeMap::from([
+            ("RANK".to_string(), "3".to_string()),
+            ("HF_TOKEN".to_string(), "abc".to_string()),
+        ]));
+        let pre = vec![entry(1, vec![p])];
+        let (a, counts) = attribute(&[trigger(Some(GPU_A), None, None)], &pre, &redactor());
+        let c = &a.candidates[0];
+        assert_eq!(c.slurm_job_id.as_deref(), Some("4711"));
+        assert_eq!(c.slurm_step.as_deref(), Some("batch"));
+        assert_eq!(c.slurm_uid, Some(1000));
+        let env = c.env.as_ref().unwrap();
+        assert_eq!(env["RANK"], "3");
+        assert_eq!(env["HF_TOKEN"], "<redacted>");
+        assert!(counts.contains(&RedactionCount {
+            rule: "secret_arg".to_string(),
+            count: 1
+        }));
+    }
+
+    #[test]
+    fn candidate_without_slurm_or_env_has_none() {
+        let pre = vec![entry(1, vec![holder(100, 1, GPU_A)])];
+        let a = run(&[trigger(Some(GPU_A), None, None)], &pre);
+        let c = &a.candidates[0];
+        assert_eq!((c.slurm_job_id.as_ref(), c.slurm_uid), (None, None));
+        assert_eq!(c.env, None);
+        let json = serde_json::to_string(c).unwrap();
+        assert!(!json.contains("slurm") && !json.contains("env"), "{json}");
     }
 
     #[test]

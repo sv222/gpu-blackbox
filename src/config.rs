@@ -68,6 +68,8 @@ pub struct Config {
     pub stall_min_ms: u64,
     pub max_leaked_threads: usize,
     pub policy: PolicyConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_allowlist: Vec<String>,
 }
 
 impl Default for Config {
@@ -97,6 +99,7 @@ impl Default for Config {
             stall_min_ms: 5000,
             max_leaked_threads: 4,
             policy: PolicyConfig::default(),
+            env_allowlist: Vec::new(),
         }
     }
 }
@@ -150,6 +153,13 @@ impl Config {
         if self.period_ms == 0 {
             return Err(ConfigError::Invalid("period_ms must be above 0".into()));
         }
+        for key in &self.env_allowlist {
+            if !is_env_key(key) {
+                return Err(ConfigError::Invalid(format!(
+                    "env_allowlist key {key:?} must match [A-Za-z_][A-Za-z0-9_]*"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -157,6 +167,14 @@ impl Config {
         let canonical = serde_json::to_vec(self).expect("config serializes to JSON");
         format!("{:016x}", fnv1a_64(&canonical))
     }
+}
+
+fn is_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -322,6 +340,50 @@ mod tests {
             let at_limit = format!("{field} = 31536000");
             assert!(Config::from_toml_str(&at_limit).is_ok(), "{field}");
         }
+    }
+
+    #[test]
+    fn env_allowlist_defaults_to_empty() {
+        assert!(Config::default().env_allowlist.is_empty());
+        assert!(
+            Config::from_toml_str("period_ms = 1")
+                .unwrap()
+                .env_allowlist
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn env_allowlist_accepts_valid_keys() {
+        let c =
+            Config::from_toml_str("env_allowlist = [\"RANK\", \"_x\", \"SLURM_JOB_ID\", \"a1\"]")
+                .unwrap();
+        assert_eq!(c.env_allowlist, vec!["RANK", "_x", "SLURM_JOB_ID", "a1"]);
+    }
+
+    #[test]
+    fn env_allowlist_rejects_bad_keys() {
+        for key in ["", "1RANK", "A-B", "A B", "A=B", "RANK ", "Ä", "A.B", "*"] {
+            let text = format!("env_allowlist = [\"{key}\"]");
+            let err = Config::from_toml_str(&text).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_is_hashed_only_when_set() {
+        let set = Config {
+            env_allowlist: vec!["RANK".into()],
+            ..Config::default()
+        };
+        assert_ne!(set.hash(), Config::default().hash());
+        assert!(
+            !serde_json::to_string(&Config::default())
+                .unwrap()
+                .contains("env_allowlist")
+        );
+        let back: Config = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back, set);
     }
 
     #[test]

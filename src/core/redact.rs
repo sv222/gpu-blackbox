@@ -260,17 +260,43 @@ impl Redactor {
         (out, counts.into_records())
     }
 
+    pub fn redact_env(
+        &self,
+        env: &BTreeMap<String, String>,
+    ) -> (BTreeMap<String, String>, Vec<RedactionCount>) {
+        let mut counts = Counts::default();
+        let out = env
+            .iter()
+            .map(|(key, value)| {
+                let value = if SECRET_NAME.is_match(key) {
+                    counts.secret += 1;
+                    MASK.to_string()
+                } else {
+                    self.clean(value, &mut counts)
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        (out, counts.into_records())
+    }
+
     pub fn redact_entry(&self, entry: &RingEntry, totals: &mut BTreeMap<String, u64>) -> RingEntry {
         let mut out = entry.clone();
         if let Part::Fresh { data, .. } = &mut out.procs {
             for process in &mut data.processes {
-                let Some(argv) = &process.cmdline else {
-                    continue;
-                };
-                let (argv, counts) = self.redact_cmdline(argv);
-                process.cmdline = Some(argv);
-                for r in counts {
-                    *totals.entry(r.rule).or_insert(0) += r.count;
+                if let Some(argv) = &process.cmdline {
+                    let (argv, counts) = self.redact_cmdline(argv);
+                    process.cmdline = Some(argv);
+                    for r in counts {
+                        *totals.entry(r.rule).or_insert(0) += r.count;
+                    }
+                }
+                if let Some(env) = &process.env {
+                    let (env, counts) = self.redact_env(env);
+                    process.env = Some(env);
+                    for r in counts {
+                        *totals.entry(r.rule).or_insert(0) += r.count;
+                    }
                 }
             }
         }
@@ -1078,5 +1104,110 @@ mod tests {
             ..Config::default()
         };
         assert!(Redactor::new(&cfg).is_err());
+    }
+
+    fn env(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn env_plain_values_are_kept() {
+        let r = redactor(CmdlinePolicy::Argv0);
+        let input = env(&[("RANK", "3"), ("CUDA_VISIBLE_DEVICES", "0,1")]);
+        let (out, counts) = r.redact_env(&input);
+        assert_eq!(out, input);
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn env_secret_named_keys_are_masked() {
+        let r = redactor(CmdlinePolicy::Argv0);
+        let (out, counts) = r.redact_env(&env(&[
+            ("HF_TOKEN", "hf_abc"),
+            ("AWS_SECRET_ACCESS_KEY", "x"),
+            ("RANK", "1"),
+        ]));
+        assert_eq!(out["HF_TOKEN"], MASK);
+        assert_eq!(out["AWS_SECRET_ACCESS_KEY"], MASK);
+        assert_eq!(out["RANK"], "1");
+        assert_eq!(count_of(&counts, "secret_arg"), 2);
+    }
+
+    #[test]
+    fn env_values_go_through_the_same_rules_as_cmdline() {
+        let r = redactor(CmdlinePolicy::Argv0);
+        let (out, counts) = r.redact_env(&env(&[
+            ("NCCL_DEBUG_FILE", "/home/alice/nccl.%h.%p"),
+            ("MASTER_URL", "https://user:pw@host/x"),
+            ("LAUNCH", "run --api-key=abc"),
+        ]));
+        assert_eq!(out["NCCL_DEBUG_FILE"], "/home/<redacted>/nccl.%h.%p");
+        assert!(!out["MASTER_URL"].contains("pw"));
+        assert!(!out["LAUNCH"].contains("abc"));
+        assert_eq!(count_of(&counts, "home_path"), 1);
+        assert!(count_of(&counts, "secret_arg") >= 2);
+    }
+
+    #[test]
+    fn env_values_follow_redact_extra() {
+        let cfg = Config {
+            redact_extra: vec!["corp-[a-z]+".to_string()],
+            ..Config::default()
+        };
+        let r = Redactor::new(&cfg).unwrap();
+        let (out, counts) = r.redact_env(&env(&[("NODE", "corp-alpha")]));
+        assert_eq!(out["NODE"], MASK);
+        assert_eq!(count_of(&counts, "extra"), 1);
+    }
+
+    #[test]
+    fn env_is_redacted_in_ring_entries() {
+        use crate::core::ring::Phase;
+        use crate::scan::cgroup::ContainerRef;
+        use crate::scan::proc::{GpuProcess, ProcSnapshot};
+        let at = crate::clock::Stamp {
+            mono_us: 1,
+            wall_ms: 1,
+        };
+        let process = GpuProcess {
+            pid: 1,
+            start_time: 1,
+            comm: "p".into(),
+            cmdline: None,
+            ppid: None,
+            nspid: Vec::new(),
+            env: Some(env(&[("HF_TOKEN", "abc"), ("RANK", "2")])),
+            container: ContainerRef::default(),
+            handles: Vec::new(),
+            mps_server: false,
+            state: 'S',
+        };
+        let entry = RingEntry {
+            seq: 0,
+            at,
+            phase: Phase::Pre,
+            procs: Part::Fresh {
+                data: ProcSnapshot {
+                    processes: vec![process],
+                    skipped: Vec::new(),
+                    errors: Vec::new(),
+                },
+                age_ms: 0,
+            },
+            nvidia: Part::Missing,
+            ras: Part::Missing,
+        };
+        let mut totals = BTreeMap::new();
+        let out = redactor(CmdlinePolicy::Argv0).redact_entry(&entry, &mut totals);
+        let Part::Fresh { data, .. } = &out.procs else {
+            panic!("procs not fresh");
+        };
+        let got = data.processes[0].env.as_ref().unwrap();
+        assert_eq!(got["HF_TOKEN"], MASK);
+        assert_eq!(got["RANK"], "2");
+        assert_eq!(totals["secret_arg"], 1);
     }
 }

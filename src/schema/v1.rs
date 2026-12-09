@@ -57,8 +57,16 @@ pub struct Candidate {
     pub pid: u32,
     pub comm: String,
     pub cmdline: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
     pub container_id: Option<String>,
     pub pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_uid: Option<u32>,
     pub gpu_bdf: Option<Bdf>,
     pub vram_bytes: Option<u64>,
     pub engines: Option<BTreeMap<String, u64>>,

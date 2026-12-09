@@ -21,7 +21,7 @@ use crate::scan::devcd::{DevcdDump, failing_bdf, list_devcd, read_devcd_guarded}
 use crate::scan::devices::{Majors, parse_proc_devices};
 use crate::scan::node::{build_environment, read_node, with_build_info};
 use crate::scan::nvidia::{NvidiaTable, read_nvidia};
-use crate::scan::proc::{ScanCtx, scan_processes};
+use crate::scan::proc::{EnvCache, ScanCtx, scan_processes};
 use crate::scan::ras::read_ras;
 use crate::schema::v1::NodeInfo;
 use scenario::{Action, NvmlStep, Scenario, Step};
@@ -100,6 +100,7 @@ fn read_cap(cfg: &Config) -> usize {
 #[derive(Default)]
 struct ScanState {
     cmdline_cache: BTreeMap<(u32, u64), Option<Vec<String>>>,
+    env_cache: EnvCache,
     majors: Majors,
     nvidia: Option<NvidiaTable>,
     devcd_sent: BTreeSet<String>,
@@ -132,6 +133,8 @@ fn scan_root(fs: &FixtureFs, state: &mut ScanState, g: &Guards<'_>) -> Vec<Event
         quarantine: g.quarantine,
         inflight: g.inflight,
         cmdline_cache: &mut state.cmdline_cache,
+        env_allowlist: &g.cfg.env_allowlist,
+        env_cache: &mut state.env_cache,
         read_cap: read_cap(g.cfg),
     });
     events.push(Event::Proc(procs));

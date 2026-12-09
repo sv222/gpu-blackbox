@@ -157,6 +157,15 @@
             "minimum": 0
           }
         },
+        "env": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "exited_before_trigger": {
           "type": "boolean"
         },
@@ -182,6 +191,26 @@
             "string",
             "null"
           ]
+        },
+        "slurm_job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slurm_step": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slurm_uid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "via_mps": {
           "type": "boolean"

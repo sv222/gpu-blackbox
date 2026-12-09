@@ -6,6 +6,64 @@ pub struct ContainerRef {
     pub pod_uid: Option<String>,
     pub qos: Option<String>,
     pub cgroup_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_uid: Option<u32>,
+}
+
+#[derive(Default)]
+struct SlurmRef {
+    job_id: Option<String>,
+    step: Option<String>,
+    uid: Option<u32>,
+}
+
+const MAX_JOB_ID_LEN: usize = 12;
+const MAX_STEP_LEN: usize = 32;
+
+fn is_slurm_root(seg: &str) -> bool {
+    seg.starts_with("slurm") || seg.contains("_slurmstepd")
+}
+
+fn is_step_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_STEP_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn parse_slurm(path: &str) -> SlurmRef {
+    let mut out = SlurmRef::default();
+    let mut in_slurm = false;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if !in_slurm {
+            in_slurm = is_slurm_root(seg);
+            continue;
+        }
+        if out.job_id.is_none() {
+            if let Some(uid) = seg.strip_prefix("uid_").and_then(|u| u.parse().ok()) {
+                out.uid = Some(uid);
+            } else if let Some(id) = seg.strip_prefix("job_").filter(|id| {
+                !id.is_empty()
+                    && id.len() <= MAX_JOB_ID_LEN
+                    && id.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                out.job_id = Some(id.to_string());
+            }
+        } else {
+            if let Some(step) = seg.strip_prefix("step_").filter(|s| is_step_name(s)) {
+                out.step = Some(step.to_string());
+            }
+            break;
+        }
+    }
+    if out.job_id.is_none() {
+        return SlurmRef::default();
+    }
+    out
 }
 
 struct Entry<'a> {
@@ -90,11 +148,15 @@ pub fn parse_cgroup(text: &str) -> ContainerRef {
     if pod_uid.is_some() && qos.is_none() {
         qos = Some("guaranteed".to_string());
     }
+    let slurm = parse_slurm(&path);
     ContainerRef {
         container_id,
         pod_uid,
         qos,
         cgroup_path: path,
+        slurm_job_id: slurm.job_id,
+        slurm_step: slurm.step,
+        slurm_uid: slurm.uid,
     }
 }
 
@@ -164,5 +226,92 @@ mod tests {
     fn cgroup_garbage() {
         let r = parse_cgroup("junk\n::\n\n");
         assert_eq!(r, ContainerRef::default());
+    }
+
+    fn slurm(path_line: &str) -> (Option<String>, Option<String>, Option<u32>) {
+        let r = parse_cgroup(path_line);
+        (r.slurm_job_id, r.slurm_step, r.slurm_uid)
+    }
+
+    fn some(
+        job: &str,
+        step: Option<&str>,
+        uid: Option<u32>,
+    ) -> (Option<String>, Option<String>, Option<u32>) {
+        (Some(job.to_string()), step.map(str::to_string), uid)
+    }
+
+    #[test]
+    fn slurm_v2_numeric_step() {
+        let t = "0::/system.slice/slurmstepd.scope/job_4711/step_0/user/task_3\n";
+        assert_eq!(slurm(t), some("4711", Some("0"), None));
+    }
+
+    #[test]
+    fn slurm_v2_batch_and_extern_and_interactive() {
+        for step in ["batch", "extern", "interactive"] {
+            let t = format!("0::/system.slice/slurmstepd.scope/job_88/step_{step}/slurm/task_0\n");
+            assert_eq!(slurm(&t), some("88", Some(step), None), "{step}");
+        }
+    }
+
+    #[test]
+    fn slurm_v2_node_prefixed_scope() {
+        let t = "0::/system.slice/gpu01_slurmstepd.scope/job_12/step_batch/user/task_0\n";
+        assert_eq!(slurm(t), some("12", Some("batch"), None));
+    }
+
+    #[test]
+    fn slurm_v1_with_uid() {
+        let t = "11:memory:/slurm/uid_1000/job_4711/step_2/task_1\n3:cpu,cpuacct:/slurm/uid_1000/job_4711/step_2/task_1\n";
+        assert_eq!(slurm(t), some("4711", Some("2"), Some(1000)));
+    }
+
+    #[test]
+    fn slurm_v1_node_named_root() {
+        let t = "4:memory:/slurm_gpu01/uid_501/job_9/step_extern\n";
+        assert_eq!(slurm(t), some("9", Some("extern"), Some(501)));
+    }
+
+    #[test]
+    fn slurm_job_without_step() {
+        let t = "0::/system.slice/slurmstepd.scope/job_5\n";
+        assert_eq!(slurm(t), some("5", None, None));
+    }
+
+    #[test]
+    fn slurm_job_cgroup_keeps_cgroup_path() {
+        let r = parse_cgroup("0::/system.slice/slurmstepd.scope/job_5/step_1/user/task_0\n");
+        assert_eq!(
+            r.cgroup_path,
+            "/system.slice/slurmstepd.scope/job_5/step_1/user/task_0"
+        );
+        assert_eq!(r.container_id, None);
+        assert_eq!(r.pod_uid, None);
+    }
+
+    #[test]
+    fn non_slurm_paths_give_none() {
+        for t in [
+            "0::/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/system.slice/job_5/step_1\n",
+            "0::/user.slice/job_7/step_0\n",
+            "11:memory:/uid_1000/job_4711/step_0\n",
+            "0::/system.slice/slurmstepd.scope/job_abc/step_0\n",
+            "0::/system.slice/slurmstepd.scope/job_/step_0\n",
+            "0::/system.slice/slurmstepd.scope\n",
+            "0::/system.slice/slurmd.service\n",
+            "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b3c4d_5e6f_7a8b_9c0d_1e2f3a4b5c6d.slice\n",
+        ] {
+            assert_eq!(slurm(t), (None, None, None), "{t}");
+        }
+    }
+
+    #[test]
+    fn slurm_bad_uid_and_step_are_dropped() {
+        let t = "4:memory:/slurm/uid_x/job_3/step_a b/task_0\n";
+        assert_eq!(slurm(t), some("3", None, None));
+        let t = "4:memory:/slurm/uid_99999999999/job_3/step_1\n";
+        assert_eq!(slurm(t), some("3", Some("1"), None));
     }
 }

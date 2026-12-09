@@ -7,7 +7,7 @@ use crate::event::Event;
 use crate::scan::devcd::{DevcdDump, failing_bdf, list_devcd, read_devcd_guarded};
 use crate::scan::devices::parse_proc_devices;
 use crate::scan::nvidia::{NvidiaTable, read_nvidia};
-use crate::scan::proc::{ScanCtx, scan_processes};
+use crate::scan::proc::{EnvCache, ScanCtx, scan_processes};
 use crate::scan::ras::read_ras;
 
 pub fn run_periodic(ctx: &ActorCtx, mut tick: impl FnMut(&ActorCtx) -> Vec<Event>) {
@@ -44,6 +44,7 @@ type CmdlineCache = BTreeMap<(u32, u64), Option<Vec<String>>>;
 #[derive(Default)]
 pub struct ProcScanActor {
     cmdline_cache: CmdlineCache,
+    env_cache: EnvCache,
 }
 
 impl ProcScanActor {
@@ -58,6 +59,8 @@ impl ProcScanActor {
             quarantine: &ctx.quarantine,
             inflight: &ctx.inflight,
             cmdline_cache: &mut self.cmdline_cache,
+            env_allowlist: &ctx.cfg.env_allowlist,
+            env_cache: &mut self.env_cache,
             read_cap: read_cap(ctx),
         };
         vec![Event::Proc(scan_processes(&mut scan))]
