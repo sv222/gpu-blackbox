@@ -1,6 +1,6 @@
 # Try gpu-blackbox without a GPU
 
-This folder has 13 recorded scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
+This folder has 14 recorded scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
 
 ## What a scenario is
 
@@ -43,6 +43,7 @@ The runner writes a marker file `.replay-output` into `--out`. Before it writes,
 ## The scenarios
 
 - `xid79-single`: one Xid 79 (GPU fell off the bus). One incident with the pod that held the GPU as suspect.
+- `slurm-job`: Xid 79 on a GPU held by a Slurm job step. The candidate has the Slurm job and step, and the allowlisted environment variables with secrets masked.
 - `xid45-storm`: 40 Xid 45 lines in a burst. They stay in one incident, and 4 targets are quarantined.
 - `xid45-then-154`: 10 Xid 45 lines, then Xid 154. One incident, and the GPU is quarantined until reboot.
 - `amdgpu-timeout-pid0`: an AMD ring timeout and a reset where the kernel gives pid 0. Suspects come only from correlation.

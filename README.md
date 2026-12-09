@@ -39,7 +39,7 @@ It does not query a GPU while that GPU is quarantined after a fault. Some faults
 
 You need a Linux machine. You do not need a GPU or root. The `replay` command runs the daemon logic on a recorded scenario: kernel log lines and a fake `/proc` tree. It writes the bundle that the daemon would write.
 
-The release tarball has 13 scenarios under `examples/scenarios/`. Run this from the unpacked directory:
+The release tarball has 14 scenarios under `examples/scenarios/`. Run this from the unpacked directory:
 
 ```
 gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
@@ -83,11 +83,33 @@ cargo build --release --locked
 
 The binary is `target/release/gpu-blackbox`.
 
+### Install on Kubernetes
+
+gpu-blackbox runs as a DaemonSet, one pod per GPU node. The pod needs `hostPID` and `privileged`. [docs/kubernetes.md](docs/kubernetes.md) explains why each one is needed.
+
+```
+helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace
+kubectl -n gpu-blackbox logs ds/gpu-blackbox
+```
+
+Without Helm, apply the plain manifest:
+
+```
+kubectl create namespace gpu-blackbox
+kubectl apply -n gpu-blackbox -f deploy/kubernetes/daemonset.yaml
+```
+
+The image is `ghcr.io/sv222/gpu-blackbox:<version>`. On NVIDIA nodes the chart uses `runtimeClassName: nvidia`. Set `runtimeClassName=""` for AMD and Intel.
+
+### Run with systemd
+
+Copy `deploy/systemd/gpu-blackbox.service` to `/etc/systemd/system/`, then run `sudo systemctl enable --now gpu-blackbox`.
+
 ### Requirements
 
 The binary is dynamically linked against glibc only. It is built for a glibc 2.28 baseline (RHEL 8 era). It needs Linux kernel 4.18 or newer, with cgroup v1, hybrid or v2. NVML is loaded at run time with `dlopen` if the library is found. If it is not found, the daemon works with kernel log sources only.
 
-Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. There is no systemd unit or container image in 0.0.1. `replay` needs no root.
+Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. A systemd unit, a container image and a Helm chart are in `deploy/`. `replay` needs no root.
 
 ## First run: doctor
 
@@ -159,8 +181,48 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `stall_factor` | 3 | An actor is stalled when its heartbeat is older than `stall_factor` times `period_ms`. |
 | `stall_min_ms` | 5000 | Lower bound for the stall threshold. |
 | `max_leaked_threads` | 4 | Stuck threads the daemon leaves behind at one time. |
+| `env_allowlist` | `[]` | Environment variable names to record for processes that hold a GPU. Empty means `environ` is never read. See [Slurm and training jobs](#slurm-and-training-jobs). |
 
 Time values in seconds (`ring_seconds`, `quiet_seconds`, `max_incident_seconds`, `chronic_seconds`) must not exceed 31536000. The Xid trigger set and quarantine scope can be changed under `[policy]` (`trigger_xids`, `xid_quarantine`).
+
+## Write a postmortem
+
+`report` turns one bundle into a postmortem you can paste into a ticket:
+
+```
+gpu-blackbox report /var/lib/gpu-blackbox/incidents/6f1c2a9e-2001 > postmortem.md
+```
+
+```
+## Summary
+
+- What: NVIDIA Xid 79 (GPU has fallen off the bus) on GPU 0000:3b:00.0 (NVIDIA H100 80GB HBM3)
+- Status: closed
+- Node: gpu-node-01, kernel 6.8.0-45-generic
+
+## Who held the GPU
+
+| GPU | PID | Command | Pod UID | Container | VRAM | Confidence | Notes |
+|---|---|---|---|---|---|---|---|
+| 0000:3b:00.0 | 4100 | python | 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d | 0123456789ab | - | correlation | - |
+
+## What the fault means and the next action
+- Next action: Drain the node and reboot it. Check the PCIe link and the system event log. If it repeats, contact your hardware vendor.
+```
+
+The report also has a timeline, data quality notes and a checklist for the vendor ticket. Use `--format json` for scripts and `--out FILE` to write a file. See [docs/report.md](docs/report.md).
+
+## Slurm and training jobs
+
+If a process runs in a Slurm cgroup, each candidate in `incident.json` has `slurm_job_id`, `slurm_step` and, on cgroup v1, `slurm_uid`. Both v1 (`/slurm/uid_<uid>/job_<id>/step_<step>`) and v2 (`/system.slice/slurmstepd.scope/job_<id>/step_<step>`) paths work. The step is `batch`, `extern`, `interactive` or a number.
+
+To see which rank of a training job held the GPU, list the variables to record:
+
+```toml
+env_allowlist = ["RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK", "TORCHELASTIC_RUN_ID", "SLURM_JOB_ID", "SLURM_PROCID", "SLURM_LOCALID", "CUDA_VISIBLE_DEVICES", "NCCL_DEBUG_FILE"]
+```
+
+The values are stored in `env` of each candidate. See [Data and privacy](#data-and-privacy).
 
 ## What a bundle contains
 
@@ -412,7 +474,7 @@ Read this before you trust a bundle.
 
 ### What is stored
 
-- `environ` is never read.
+- `environ` is not read by default. If you set `env_allowlist`, the daemon reads `/proc/<pid>/environ` only for processes that hold a GPU. It keeps only the listed names and stores them in `env` of the candidate and in `ring.jsonl`. Values go through the same redaction as the command line. A name that contains token, secret, password, passwd, key or credential always gets the value `<redacted>`. Names must match `[A-Za-z_][A-Za-z0-9_]*`.
 - `cmdline` default is `argv0`: only the program path is stored. With `full`, the value of a flag is masked when the flag name contains token, secret, password, passwd, key or credential (`--token X`, `--api-key=X`). The same holds for `KEY=VALUE` pairs and `--env=KEY=VALUE`. URL passwords (`https://user:pass@host`) and `Authorization` or `X-` secret header values are masked too. The rules also run inside a `sh -c` string. With `none`, no command line is stored.
 - Paths under `/home/<user>` and `/root` become `/home/<redacted>` unless `redact_home` is false.
 - `gpu-blackbox snapshot` redacts its output with the same rules as bundles.

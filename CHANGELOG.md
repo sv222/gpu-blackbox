@@ -6,11 +6,21 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ### Added
 
-- `examples/` in the release tarball: 13 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
+- `gpu-blackbox report <BUNDLE_DIR> [--format md|json] [--out FILE]`: a postmortem with who held the GPU, what the fault means and the next action (NVIDIA Xid table), a timeline, data quality and a checklist for the vendor ticket.
+- `gpu-blackbox npd-check [--state-dir DIR] [--since SECONDS]` for node-problem-detector: one line of at most 80 bytes, exit 0 ok, 1 fault, 2 unknown.
+- Slurm attribution: `slurm_job_id`, `slurm_step` and `slurm_uid` on incident candidates, read from Slurm cgroup paths (v1 and v2).
+- Opt-in `env_allowlist` config option: records chosen environment variables (for example `RANK`, `WORLD_SIZE`) of GPU-holding processes as `env`, with redaction. Off by default, and then `environ` is not read.
+- The `slurm-job` replay scenario.
+- Container image `ghcr.io/sv222/gpu-blackbox` (amd64 and arm64), published on release tags.
+- Helm chart (`deploy/helm/gpu-blackbox`), plain DaemonSet manifest (`deploy/kubernetes/daemonset.yaml`), hardened systemd unit (`deploy/systemd/gpu-blackbox.service`) and a node-problem-detector plugin config (`deploy/npd/gpu-blackbox-monitor.json`) that sets the `GPUFault` node condition.
+- `docs/kubernetes.md` and `docs/integrations.md`.
+- CI lints and renders the chart and builds the image.
+- `examples/` in the release tarball: 14 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
 - The release fails when the tag does not match the crate version.
 
 ### Changed
 
+- Schema v1 stays compatible: the new candidate fields are optional and left out when empty.
 - Release assets have no version in their name (`gpu-blackbox-<arch>-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` works as a stable install URL.
 - The state dir and every dir under it are created with mode 0700, and every file the daemon writes with mode 0600, whatever the umask. An existing state dir keeps its mode.
 
