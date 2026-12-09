@@ -29,6 +29,7 @@ use crate::schema::v1::{
 const MAX_WARNINGS: usize = 1000;
 const MAX_KEPT_WARNINGS: usize = 256;
 const MAX_TRIGGERS_PER_INCIDENT: usize = 1000;
+const MAX_UNWRITTEN_CLOSED: usize = 8;
 const DEVCD_WAIT_TICKS: u64 = 2;
 const PARSE_ERROR_DETAIL_MAX: usize = 256;
 const MAX_RECENT_TRIGGERS: usize = 256;
@@ -103,6 +104,7 @@ struct OpenState {
     attachments: Vec<DevcdDump>,
     backfilled: bool,
     dirty: bool,
+    write_failed: bool,
 }
 
 impl OpenState {
@@ -163,6 +165,7 @@ pub struct Engine {
     recent: Vec<RecentTrigger>,
     pending_timeout: Option<PendingTimeout>,
     open: Option<OpenState>,
+    unwritten_closed: VecDeque<OpenState>,
     skipped_open: Option<String>,
     last_stamp: Stamp,
     #[cfg(test)]
@@ -229,6 +232,7 @@ impl Engine {
             recent: Vec::new(),
             pending_timeout: None,
             open: None,
+            unwritten_closed: VecDeque::new(),
             skipped_open: None,
             last_stamp: Stamp {
                 mono_us: 0,
@@ -276,10 +280,19 @@ impl Engine {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.last_stamp = at;
             self.flush_pending(at);
+            self.retry_unwritten(at);
             let id = self.open.as_ref().map(|s| s.incident.incident_id.clone());
             if let Some(id) = id {
                 self.close_incident(&id, at);
                 self.rotate(at);
+            }
+            for lost in std::mem::take(&mut self.unwritten_closed) {
+                let id = &lost.incident.incident_id;
+                tracing::error!(
+                    incident = %id,
+                    path = %bundle_path(id),
+                    "closed incident was never written and is lost at shutdown"
+                );
             }
             for waiting in std::mem::take(&mut self.waiting_dumps) {
                 self.ignore_dump(&waiting.dump, at);
@@ -709,6 +722,7 @@ impl Engine {
     fn on_tick(&mut self, at: Stamp) {
         self.tick_seq += 1;
         self.recheck_dumps(at);
+        self.retry_unwritten(at);
         let period_ms = self.cfg.period_ms;
         let entry = RingEntry {
             seq: self.tick_seq,
@@ -1012,6 +1026,7 @@ impl Engine {
             attachments: Vec::new(),
             backfilled,
             dirty: false,
+            write_failed: false,
         };
         if let Some(dump) = sub.attachment {
             state.absorb(dump);
@@ -1086,6 +1101,15 @@ impl Engine {
                 state.dirty = true;
                 continue;
             }
+            if let Some(state) = self
+                .unwritten_closed
+                .iter_mut()
+                .find(|s| s.incident.incident_id == id)
+            {
+                state.incident.followup_count += batch.count;
+                state.incident.last_followup_at = Some(batch.last_at);
+                continue;
+            }
             let updated = self.writer.read_incident(&id).and_then(|mut incident| {
                 incident.followup_count += batch.count;
                 incident.last_followup_at = Some(batch.last_at);
@@ -1140,15 +1164,68 @@ impl Engine {
             state.incident.closed_at = Some(at);
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 self.refresh(&mut state);
-                self.persist(&mut state);
+                self.persist(&mut state)
             }));
-            if outcome.is_err() {
-                self.warn("engine_panic", format!("{id}: close write panicked"), at);
-            }
+            let unwritten = match outcome {
+                Ok(true) => None,
+                Ok(false) => Some(state),
+                Err(_) => {
+                    self.warn("engine_panic", format!("{id}: close write panicked"), at);
+                    None
+                }
+            };
             self.warnings_mark = self.warning_seq;
             self.dropped_since_mark = 0;
+            if let Some(state) = unwritten {
+                self.hold_unwritten(state, at);
+            }
         }
         self.quarantine.lift_incident(id);
+    }
+
+    fn hold_unwritten(&mut self, state: OpenState, at: Stamp) {
+        while self.unwritten_closed.len() >= MAX_UNWRITTEN_CLOSED {
+            let Some(dropped) = self.unwritten_closed.pop_front() else {
+                break;
+            };
+            let id = dropped.incident.incident_id;
+            tracing::error!(
+                incident = %id,
+                path = %bundle_path(&id),
+                waiting = MAX_UNWRITTEN_CLOSED,
+                "closed incident dropped, the queue of unwritten closed incidents is full"
+            );
+            self.warn(
+                "closed_incident_dropped",
+                format!(
+                    "{id}: never written, {MAX_UNWRITTEN_CLOSED} closed incidents already wait"
+                ),
+                at,
+            );
+        }
+        self.unwritten_closed.push_back(state);
+    }
+
+    fn retry_unwritten(&mut self, at: Stamp) {
+        if self.unwritten_closed.is_empty() {
+            return;
+        }
+        let mut written = false;
+        for mut state in std::mem::take(&mut self.unwritten_closed) {
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.persist(&mut state)));
+            match outcome {
+                Ok(true) => written = true,
+                Ok(false) => self.unwritten_closed.push_back(state),
+                Err(_) => self.warn(
+                    "engine_panic",
+                    format!("{}: retried write panicked", state.incident.incident_id),
+                    at,
+                ),
+            }
+        }
+        if written {
+            self.rotate(at);
+        }
     }
 
     fn write_open(&mut self) {
@@ -1157,11 +1234,11 @@ impl Engine {
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.refresh(&mut state);
-            self.persist(&mut state);
+            self.persist(&mut state)
         }));
         match outcome {
-            Ok(()) => {
-                state.dirty = false;
+            Ok(written) => {
+                state.dirty = !written;
                 self.open = Some(state);
             }
             Err(payload) => {
@@ -1198,7 +1275,7 @@ impl Engine {
         incident.windows = windows_of(&state.ring, state.pre.len(), self.cfg.period_ms);
     }
 
-    fn persist(&mut self, state: &mut OpenState) {
+    fn persist(&mut self, state: &mut OpenState) -> bool {
         #[cfg(test)]
         {
             if std::mem::take(&mut self.fail_next_persist) {
@@ -1215,18 +1292,40 @@ impl Engine {
             attachments: &state.attachments,
         });
         match written {
-            Ok(outcome) => state.incident.files = outcome.files,
+            Ok(outcome) => {
+                state.incident.files = outcome.files;
+                if std::mem::take(&mut state.write_failed) {
+                    let id = &state.incident.incident_id;
+                    tracing::info!(
+                        incident = %id,
+                        path = %bundle_path(id),
+                        "bundle written after an earlier write failure"
+                    );
+                }
+                true
+            }
             Err(e) => {
                 push_unique(
                     &mut state.incident.collection.errors,
                     format!("bundle write failed: {e}"),
                 );
-                let at = self.last_stamp;
-                self.warn(
-                    "bundle_write_failed",
-                    format!("{}: {e}", state.incident.incident_id),
-                    at,
-                );
+                if !std::mem::replace(&mut state.write_failed, true) {
+                    let id = state.incident.incident_id.clone();
+                    tracing::error!(
+                        incident = %id,
+                        path = %bundle_path(&id),
+                        error = %e,
+                        "cannot write the bundle, keeping the incident in memory and retrying on every tick"
+                    );
+                    let warning = Warning {
+                        code: "bundle_write_failed".to_string(),
+                        detail: format!("{id}: {e}"),
+                        at: self.last_stamp,
+                    };
+                    state.incident.collection.warnings.push(warning.clone());
+                    self.push_warning(warning, false);
+                }
+                false
             }
         }
     }
@@ -1387,6 +1486,10 @@ impl Engine {
             .map(|(gpu, _)| gpu.clone())
             .collect()
     }
+}
+
+fn bundle_path(id: &str) -> String {
+    format!("incidents/{id}")
 }
 
 fn mergeable(rec: &TriggerRec) -> Option<(&Bdf, u32, &str)> {
@@ -1866,6 +1969,43 @@ mod tests {
 
         fn has_warning(&self, code: &str) -> bool {
             self.engine.warnings().iter().any(|w| w.code == code)
+        }
+
+        fn break_store(&self) {
+            let incidents = self.dir().join("incidents");
+            fs::rename(&incidents, self.dir().join("incidents.saved")).unwrap();
+            fs::write(&incidents, b"blocked").unwrap();
+        }
+
+        fn heal_store(&self) {
+            let incidents = self.dir().join("incidents");
+            fs::remove_file(&incidents).unwrap();
+            fs::rename(self.dir().join("incidents.saved"), &incidents).unwrap();
+        }
+
+        fn jam_ring(&self, id: &str) {
+            let ring = self.dir().join("incidents").join(id).join("ring.jsonl");
+            fs::remove_file(&ring).unwrap();
+            fs::create_dir(&ring).unwrap();
+        }
+
+        fn unjam_ring(&self, id: &str) {
+            let ring = self.dir().join("incidents").join(id).join("ring.jsonl");
+            fs::remove_dir(&ring).unwrap();
+        }
+    }
+
+    fn lines_at<'a>(log: &'a str, level: &str) -> Vec<&'a str> {
+        log.lines()
+            .filter(|l| l.contains(&format!(" {level} ")))
+            .collect()
+    }
+
+    fn long_open() -> Config {
+        Config {
+            quiet_seconds: 100,
+            max_incident_seconds: 100,
+            ..Config::default()
         }
     }
 
@@ -2690,6 +2830,234 @@ mod tests {
         assert!(h.has_warning("bundle_write_failed"));
         h.ticks(3);
         assert!(h.engine.open_incident().is_none());
+    }
+
+    #[test]
+    fn open_incident_is_retried_every_tick_after_a_failed_write() {
+        let mut h = H::with(long_open());
+        h.break_store();
+        h.xid(NV_XID, 79);
+        assert!(h.engine.open_incident().is_some());
+        let base = h.engine.bundle_writes;
+        h.ticks(2);
+        assert_eq!(h.engine.bundle_writes, base + 2);
+        h.heal_store();
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, base + 3);
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Open);
+        assert!(
+            inc.collection
+                .errors
+                .iter()
+                .any(|e| e.contains("bundle write failed"))
+        );
+        assert!(
+            inc.collection
+                .warnings
+                .iter()
+                .any(|w| w.code == "bundle_write_failed")
+        );
+        h.tick();
+        assert_eq!(h.engine.bundle_writes, base + 3);
+    }
+
+    #[test]
+    fn closed_incident_is_retried_until_the_write_succeeds() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        assert_eq!(h.only().status, IncidentStatus::Open);
+        h.break_store();
+        h.ticks(3);
+        assert!(h.engine.open_incident().is_none());
+        let base = h.engine.bundle_writes;
+        h.ticks(2);
+        assert_eq!(h.engine.bundle_writes, base + 2);
+        h.heal_store();
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert!(inc.closed_at.is_some());
+        assert!(
+            inc.collection
+                .errors
+                .iter()
+                .any(|e| e.contains("bundle write failed"))
+        );
+        assert!(
+            inc.collection
+                .warnings
+                .iter()
+                .any(|w| w.code == "bundle_write_failed")
+        );
+        let written = h.engine.bundle_writes;
+        h.ticks(2);
+        assert_eq!(h.engine.bundle_writes, written);
+    }
+
+    #[test]
+    fn closed_incident_that_never_reached_disk_is_written_after_recovery() {
+        let mut h = H::new();
+        h.break_store();
+        h.xid(NV_XID, 79);
+        h.ticks(4);
+        assert!(h.engine.open_incident().is_none());
+        h.heal_store();
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.incident_id, "a1b2c3d4-1001");
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert!(inc.pinned);
+        assert!(inc.windows.post_count >= 1);
+        assert!(!h.ring(&inc.incident_id).is_empty());
+    }
+
+    #[test]
+    fn at_most_eight_closed_incidents_wait_and_the_oldest_is_dropped() {
+        let mut h = H::new();
+        h.break_store();
+        let (_, log) = crate::testlog::capture(|| {
+            for i in 0..9u32 {
+                let gpu = format!("0000:{:02x}:00", 0x10 + i);
+                h.xid(&gpu, 79);
+                h.ticks(2);
+            }
+        });
+        let dropped: Vec<&str> = lines_at(&log, "ERROR")
+            .into_iter()
+            .filter(|l| l.contains("dropped"))
+            .collect();
+        assert_eq!(dropped.len(), 1, "{log}");
+        assert!(dropped[0].contains("a1b2c3d4-1001"), "{log}");
+        assert!(h.has_warning("closed_incident_dropped"));
+        h.heal_store();
+        h.tick();
+        let expected: Vec<String> = (1002..=1009).map(|n| format!("a1b2c3d4-{n}")).collect();
+        assert_eq!(h.ids(), expected);
+        for id in &expected {
+            assert_eq!(h.incident(id).status, IncidentStatus::Closed, "{id}");
+        }
+    }
+
+    #[test]
+    fn write_failure_logs_once_per_incident_and_once_on_recovery() {
+        let mut h = H::new();
+        h.break_store();
+        let (_, log) = crate::testlog::capture(|| {
+            h.xid(NV_XID, 79);
+            h.ticks(12);
+            h.xid(NV2_XID, 79);
+            h.ticks(12);
+        });
+        let errors = lines_at(&log, "ERROR");
+        assert_eq!(errors.len(), 2, "{log}");
+        assert!(errors[0].contains("a1b2c3d4-1001"), "{log}");
+        assert!(errors[0].contains("incidents/a1b2c3d4-1001"), "{log}");
+        assert!(errors[0].contains("os error"), "{log}");
+        assert!(errors[1].contains("a1b2c3d4-1002"), "{log}");
+        assert!(lines_at(&log, "INFO").is_empty(), "{log}");
+        let (_, log) = crate::testlog::capture(|| {
+            h.heal_store();
+            h.ticks(3);
+        });
+        let infos = lines_at(&log, "INFO");
+        assert_eq!(infos.len(), 2, "{log}");
+        assert!(infos.iter().all(|l| l.contains("written")), "{log}");
+        assert!(lines_at(&log, "ERROR").is_empty(), "{log}");
+    }
+
+    #[test]
+    fn a_second_failure_after_recovery_logs_again() {
+        let mut h = H::with(long_open());
+        let (_, log) = crate::testlog::capture(|| {
+            h.xid(NV_XID, 79);
+            h.break_store();
+            h.xid(NV2_XID, 45);
+            h.ticks(3);
+            h.heal_store();
+            h.tick();
+            h.break_store();
+            h.xid("0000:97:00", 45);
+            h.ticks(3);
+        });
+        assert_eq!(lines_at(&log, "ERROR").len(), 2, "{log}");
+        assert_eq!(lines_at(&log, "INFO").len(), 1, "{log}");
+    }
+
+    #[test]
+    fn retried_incidents_keep_the_pin_and_rotation_applies_after_the_write() {
+        let cfg = Config {
+            max_incidents: 2,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.break_store();
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid(NV2_XID, 79);
+        h.ticks(2);
+        h.clock.advance_ms(120_000);
+        h.xid("0000:97:00", 79);
+        h.ticks(2);
+        h.heal_store();
+        h.tick();
+        assert_eq!(h.ids(), vec!["a1b2c3d4-1001", "a1b2c3d4-1003"]);
+        let pinned = h.incident("a1b2c3d4-1001");
+        assert!(pinned.pinned);
+        assert_eq!(pinned.status, IncidentStatus::Closed);
+        assert!(!h.incident("a1b2c3d4-1003").pinned);
+    }
+
+    #[test]
+    fn followups_to_a_waiting_closed_incident_reach_its_final_write() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        let id = h.only().incident_id;
+        h.jam_ring(&id);
+        h.ticks(2);
+        assert!(h.engine.open_incident().is_none());
+        assert_eq!(h.only().status, IncidentStatus::Open);
+        h.xid(NV_XID, 79);
+        h.tick();
+        h.unjam_ring(&id);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+        assert_eq!(inc.followup_count, 1);
+        assert!(inc.last_followup_at.is_some());
+    }
+
+    #[test]
+    fn shutdown_gives_waiting_closed_incidents_a_last_try() {
+        let mut h = H::new();
+        h.break_store();
+        h.xid(NV_XID, 79);
+        h.ticks(3);
+        assert!(h.engine.open_incident().is_none());
+        h.heal_store();
+        let at = h.now();
+        h.engine.shutdown(at);
+        let inc = h.only();
+        assert_eq!(inc.status, IncidentStatus::Closed);
+    }
+
+    #[test]
+    fn shutdown_logs_every_incident_that_stays_unwritten() {
+        let mut h = H::new();
+        h.break_store();
+        h.xid(NV_XID, 79);
+        h.ticks(3);
+        h.xid(NV2_XID, 79);
+        let at = h.now();
+        let (_, log) = crate::testlog::capture(|| h.engine.shutdown(at));
+        let lost: Vec<&str> = lines_at(&log, "ERROR")
+            .into_iter()
+            .filter(|l| l.contains("lost at shutdown"))
+            .collect();
+        assert_eq!(lost.len(), 2, "{log}");
+        assert!(lost[0].contains("a1b2c3d4-1001"), "{log}");
+        assert!(lost[1].contains("a1b2c3d4-1002"), "{log}");
     }
 
     #[test]
