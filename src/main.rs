@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -6,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 use gpu_blackbox::clock::{Clock, RealClock};
@@ -19,6 +22,8 @@ use gpu_blackbox::event::Part;
 use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
 use gpu_blackbox::replay::run_scenario;
+use gpu_blackbox::report::npd::{self, DEFAULT_SINCE_SECONDS};
+use gpu_blackbox::report::{self, render::render_markdown};
 use gpu_blackbox::scan::devices::{Majors, parse_proc_devices};
 use gpu_blackbox::scan::nvidia::read_nvidia;
 use gpu_blackbox::scan::proc::{ScanCtx, scan_processes};
@@ -46,6 +51,12 @@ struct Source {
     config: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ReportFormat {
+    Md,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
     Run {
@@ -69,6 +80,19 @@ enum Command {
         scenario_dir: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    Report {
+        bundle_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = ReportFormat::Md)]
+        format: ReportFormat,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    NpdCheck {
+        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_SINCE_SECONDS)]
+        since: u64,
     },
 }
 
@@ -150,6 +174,41 @@ fn run_replay(scenario_dir: &std::path::Path, out: &std::path::Path) -> Result<E
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_report(
+    bundle_dir: &Path,
+    format: ReportFormat,
+    out: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let loaded = report::load(bundle_dir).map_err(|e| e.to_string())?;
+    let text = match format {
+        ReportFormat::Md => render_markdown(&loaded),
+        ReportFormat::Json => report::render_json(&loaded),
+    };
+    match out {
+        Some(path) => {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        None => print!("{text}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_npd_check(state_dir: &Path, since: u64) -> Result<ExitCode, String> {
+    let now_ms = RealClock.now().wall_ms;
+    let boot_id = npd::current_boot_id();
+    let verdict = npd::check(state_dir, since, now_ms, boot_id.as_deref());
+    println!("{}", verdict.line());
+    Ok(ExitCode::from(verdict.exit_code()))
+}
+
 extern "C" fn on_terminate(_signal: libc::c_int) {
     TERMINATED.store(true, Ordering::SeqCst);
 }
@@ -211,6 +270,12 @@ fn main() -> ExitCode {
         Some(Command::Doctor { source, state_dir }) => run_doctor(&source, &state_dir),
         Some(Command::Snapshot { source }) => run_snapshot(&source),
         Some(Command::Replay { scenario_dir, out }) => run_replay(&scenario_dir, &out),
+        Some(Command::Report {
+            bundle_dir,
+            format,
+            out,
+        }) => run_report(&bundle_dir, format, out.as_deref()),
+        Some(Command::NpdCheck { state_dir, since }) => run_npd_check(&state_dir, since),
         Some(Command::Schema) => {
             print!("{}", schema_json());
             Ok(ExitCode::SUCCESS)

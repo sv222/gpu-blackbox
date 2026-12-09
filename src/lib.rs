@@ -12,6 +12,7 @@ pub mod kmsg;
 pub mod nvml;
 pub mod quarantine;
 pub mod replay;
+pub mod report;
 pub mod scan;
 pub mod schema;
 #[cfg(test)]
