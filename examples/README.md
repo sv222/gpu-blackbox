@@ -26,7 +26,7 @@ The command prints nothing on success. Then read the result:
 - `/tmp/gbb-demo/state/incidents/*/ring.jsonl` is the samples from before and after the fault, one JSON object per line.
 - `/tmp/gbb-demo/state/incidents/*/kmsg-tail.txt` is the kernel log lines around the fault.
 
-The same folder also has `environment.json`. The out dir has an `access.log` that lists every file the daemon read from the fake tree.
+Each incident folder also has `environment.json` (host and daemon details). The out dir has an `access.log` that lists every file the daemon read from the fake tree.
 
 Replay is deterministic. The same scenario always gives the same bytes.
 
