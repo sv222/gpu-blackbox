@@ -7,6 +7,8 @@ use crate::classify::PolicyConfig;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/gpu-blackbox/config.toml";
 pub const MAX_WINDOW_SECONDS: u64 = 31_536_000;
+pub const DEFAULT_HOOK_TIMEOUT_SECONDS: u64 = 30;
+pub const MAX_HOOK_TIMEOUT_SECONDS: u64 = 3600;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +72,16 @@ pub struct Config {
     pub policy: PolicyConfig,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env_allowlist: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_textfile: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_incident: Vec<String>,
+    #[serde(skip_serializing_if = "is_default_hook_timeout")]
+    pub on_incident_timeout_seconds: u64,
+}
+
+fn is_default_hook_timeout(seconds: &u64) -> bool {
+    *seconds == DEFAULT_HOOK_TIMEOUT_SECONDS
 }
 
 impl Default for Config {
@@ -100,6 +112,9 @@ impl Default for Config {
             max_leaked_threads: 4,
             policy: PolicyConfig::default(),
             env_allowlist: Vec::new(),
+            metrics_textfile: None,
+            on_incident: Vec::new(),
+            on_incident_timeout_seconds: DEFAULT_HOOK_TIMEOUT_SECONDS,
         }
     }
 }
@@ -159,6 +174,37 @@ impl Config {
                     "env_allowlist key {key:?} must match [A-Za-z_][A-Za-z0-9_]*"
                 )));
             }
+        }
+        self.validate_exports()
+    }
+
+    fn validate_exports(&self) -> Result<(), ConfigError> {
+        if let Some(path) = &self.metrics_textfile
+            && path.file_name().is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "metrics_textfile must be a path to a file".into(),
+            ));
+        }
+        if self
+            .on_incident
+            .first()
+            .is_some_and(|program| program.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "on_incident must start with a program name, got an empty string".into(),
+            ));
+        }
+        if self.on_incident.iter().any(|arg| arg.contains('\0')) {
+            return Err(ConfigError::Invalid(
+                "on_incident arguments must not contain a NUL byte".into(),
+            ));
+        }
+        if !(1..=MAX_HOOK_TIMEOUT_SECONDS).contains(&self.on_incident_timeout_seconds) {
+            return Err(ConfigError::Invalid(format!(
+                "on_incident_timeout_seconds must be from 1 to {MAX_HOOK_TIMEOUT_SECONDS}, got {}",
+                self.on_incident_timeout_seconds
+            )));
         }
         Ok(())
     }
@@ -440,5 +486,111 @@ mod tests {
         let err = Config::load(Some(&path)).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
         assert!(err.to_string().contains("c.toml"), "{err}");
+    }
+
+    #[test]
+    fn exports_are_off_by_default() {
+        let c = Config::default();
+        assert_eq!(c.metrics_textfile, None);
+        assert!(c.on_incident.is_empty());
+        assert_eq!(c.on_incident_timeout_seconds, 30);
+    }
+
+    #[test]
+    fn toml_sets_the_export_keys() {
+        let c = Config::from_toml_str(
+            "metrics_textfile = \"/var/lib/node_exporter/textfile_collector/gpu_blackbox.prom\"\n\
+             on_incident = [\"/usr/local/bin/notify\", \"--urgent\"]\n\
+             on_incident_timeout_seconds = 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.metrics_textfile,
+            Some(PathBuf::from(
+                "/var/lib/node_exporter/textfile_collector/gpu_blackbox.prom"
+            ))
+        );
+        assert_eq!(c.on_incident, vec!["/usr/local/bin/notify", "--urgent"]);
+        assert_eq!(c.on_incident_timeout_seconds, 5);
+    }
+
+    #[test]
+    fn empty_hook_program_is_error() {
+        for text in [
+            "on_incident = [\"\"]",
+            "on_incident = [\"  \"]",
+            "on_incident = [\"\", \"arg\"]",
+        ] {
+            let err = Config::from_toml_str(text).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{text}");
+            assert!(err.to_string().contains("on_incident"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_empty_hook_list_is_valid_and_means_off() {
+        let c = Config::from_toml_str("on_incident = []").unwrap();
+        assert!(c.on_incident.is_empty());
+    }
+
+    #[test]
+    fn hook_arguments_with_a_nul_byte_are_an_error() {
+        let c = Config {
+            on_incident: vec!["notify".into(), "a\0b".into()],
+            ..Config::default()
+        };
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("NUL"), "{err}");
+    }
+
+    #[test]
+    fn hook_timeout_must_be_from_1_to_3600() {
+        for bad in [0, 3601, 100_000] {
+            let text = format!("on_incident_timeout_seconds = {bad}");
+            assert!(Config::from_toml_str(&text).is_err(), "{bad}");
+        }
+        for good in [1, 30, 3600] {
+            let text = format!("on_incident_timeout_seconds = {good}");
+            let c = Config::from_toml_str(&text).unwrap();
+            assert_eq!(c.on_incident_timeout_seconds, good);
+        }
+    }
+
+    #[test]
+    fn metrics_textfile_must_name_a_file() {
+        for bad in ["\"\"", "\"/\"", "\"/var/lib/..\""] {
+            let text = format!("metrics_textfile = {bad}");
+            assert!(Config::from_toml_str(&text).is_err(), "{bad}");
+        }
+        assert!(Config::from_toml_str("metrics_textfile = \"gpu.prom\"").is_ok());
+    }
+
+    #[test]
+    fn export_keys_do_not_change_the_default_hash_but_do_change_a_used_one() {
+        let off = Config::default();
+        assert!(!serde_json::to_string(&off).unwrap().contains("on_incident"));
+        assert!(
+            !serde_json::to_string(&off)
+                .unwrap()
+                .contains("metrics_textfile")
+        );
+        let hook = Config {
+            on_incident: vec!["notify".into()],
+            ..Config::default()
+        };
+        let file = Config {
+            metrics_textfile: Some(PathBuf::from("/tmp/g.prom")),
+            ..Config::default()
+        };
+        let slow = Config {
+            on_incident_timeout_seconds: 31,
+            ..Config::default()
+        };
+        for changed in [hook, file, slow] {
+            assert_ne!(changed.hash(), off.hash());
+            let json = serde_json::to_string(&changed).unwrap();
+            let back: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, changed);
+        }
     }
 }

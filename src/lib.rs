@@ -7,6 +7,7 @@ pub mod core;
 pub mod daemon;
 pub mod doctor;
 pub mod event;
+pub mod export;
 pub mod fs;
 pub mod kmsg;
 pub mod nvml;

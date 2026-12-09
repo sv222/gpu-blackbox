@@ -13,6 +13,7 @@ use crate::core::coalesce::{Action, CoalesceCfg, Coalescer, Incoming, TriggerKey
 use crate::core::redact::Redactor;
 use crate::core::ring::{Phase, Ring, RingEntry};
 use crate::event::{Envelope, Event, NvmlEvent, PARSE_ERROR_CODE, Part, StallRecord};
+use crate::export::{EventKind, IncidentEvent};
 use crate::kmsg::KmsgRecord;
 use crate::quarantine::{QEntry, Quarantine, Target};
 use crate::scan::devcd::DevcdDump;
@@ -168,6 +169,8 @@ pub struct Engine {
     unwritten_closed: VecDeque<OpenState>,
     skipped_open: Option<String>,
     last_stamp: Stamp,
+    outbox: Vec<IncidentEvent>,
+    bundle_write_failures: u64,
     #[cfg(test)]
     bundle_writes: u64,
     #[cfg(test)]
@@ -238,6 +241,8 @@ impl Engine {
                 mono_us: 0,
                 wall_ms: 0,
             },
+            outbox: Vec::new(),
+            bundle_write_failures: 0,
             #[cfg(test)]
             bundle_writes: 0,
             #[cfg(test)]
@@ -259,6 +264,18 @@ impl Engine {
 
     pub fn open_incident(&self) -> Option<&Incident> {
         self.open.as_ref().map(|s| &s.incident)
+    }
+
+    pub fn take_events(&mut self) -> Vec<IncidentEvent> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn sources(&self) -> Vec<SourceState> {
+        self.sources.values().cloned().collect()
+    }
+
+    pub fn bundle_write_failures(&self) -> u64 {
+        self.bundle_write_failures
     }
 
     pub fn warnings(&self) -> Vec<Warning> {
@@ -1033,6 +1050,11 @@ impl Engine {
         }
         self.open = Some(state);
         self.write_open();
+        let opened = self
+            .open
+            .as_ref()
+            .map(|s| self.event_of(EventKind::Opened, &s.incident));
+        self.outbox.extend(opened);
         Placement::Incident(id, 0)
     }
 
@@ -1167,7 +1189,11 @@ impl Engine {
                 self.persist(&mut state)
             }));
             let unwritten = match outcome {
-                Ok(true) => None,
+                Ok(true) => {
+                    let closed = self.event_of(EventKind::Closed, &state.incident);
+                    self.outbox.push(closed);
+                    None
+                }
                 Ok(false) => Some(state),
                 Err(_) => {
                     self.warn("engine_panic", format!("{id}: close write panicked"), at);
@@ -1181,6 +1207,14 @@ impl Engine {
             }
         }
         self.quarantine.lift_incident(id);
+    }
+
+    fn event_of(&self, event: EventKind, incident: &Incident) -> IncidentEvent {
+        IncidentEvent::from_incident(
+            event,
+            incident,
+            self.writer.bundle_path(&incident.incident_id),
+        )
     }
 
     fn hold_unwritten(&mut self, state: OpenState, at: Stamp) {
@@ -1214,7 +1248,11 @@ impl Engine {
         for mut state in std::mem::take(&mut self.unwritten_closed) {
             let outcome = catch_unwind(AssertUnwindSafe(|| self.persist(&mut state)));
             match outcome {
-                Ok(true) => written = true,
+                Ok(true) => {
+                    written = true;
+                    let closed = self.event_of(EventKind::Closed, &state.incident);
+                    self.outbox.push(closed);
+                }
                 Ok(false) => self.unwritten_closed.push_back(state),
                 Err(_) => self.warn(
                     "engine_panic",
@@ -1305,6 +1343,7 @@ impl Engine {
                 true
             }
             Err(e) => {
+                self.bundle_write_failures += 1;
                 push_unique(
                     &mut state.incident.collection.errors,
                     format!("bundle write failed: {e}"),
@@ -3875,5 +3914,212 @@ mod tests {
         let lines = json_lines(&h.file(&inc.incident_id, "followups.jsonl"));
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["trigger"]["kind"]["kind"], "amd_process_info");
+    }
+
+    fn kinds_of(events: &[IncidentEvent]) -> Vec<EventKind> {
+        events.iter().map(|e| e.event).collect()
+    }
+
+    #[test]
+    fn an_incident_queues_an_opened_event_and_later_a_closed_event() {
+        let mut h = H::new();
+        h.ticks(3);
+        assert!(h.engine.take_events().is_empty());
+        h.xid(NV_XID, 79);
+        let opened = h.engine.take_events();
+        assert_eq!(kinds_of(&opened), vec![EventKind::Opened]);
+        let event = &opened[0];
+        assert_eq!(event.incident_id, "a1b2c3d4-1001");
+        assert_eq!(event.kind, "nvidia_xid");
+        assert_eq!(event.code, Some(79));
+        assert_eq!(event.gpu.as_deref(), Some(NV));
+        assert_eq!(
+            event.bundle_dir,
+            h.dir().join("incidents").join("a1b2c3d4-1001")
+        );
+        assert_eq!(event.at, h.engine.open_incident().unwrap().opened_at);
+        assert!(event.bundle_dir.join("incident.json").is_file());
+        assert!(h.engine.take_events().is_empty());
+        h.ticks(3);
+        let closed = h.engine.take_events();
+        assert_eq!(kinds_of(&closed), vec![EventKind::Closed]);
+        assert_eq!(closed[0].incident_id, "a1b2c3d4-1001");
+        assert_eq!(closed[0].at, h.only().closed_at.unwrap());
+        assert!(h.engine.take_events().is_empty());
+    }
+
+    #[test]
+    fn the_event_names_the_container_and_pod_of_the_first_candidate() {
+        let mut h = H::new();
+        let mut holder = proc_holding(1234, NV);
+        holder.container = ContainerRef {
+            container_id: Some("c0ffee".into()),
+            pod_uid: Some("1a2b3c4d-5e6f".into()),
+            qos: None,
+            cgroup_path: "/kubepods/pod1a2b3c4d".into(),
+        };
+        h.send(Event::Proc(snapshot_of(vec![holder])));
+        h.ticks(2);
+        h.xid(NV_XID, 79);
+        let opened = h.engine.take_events();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].container_id.as_deref(), Some("c0ffee"));
+        assert_eq!(opened[0].pod_uid.as_deref(), Some("1a2b3c4d-5e6f"));
+        h.ticks(3);
+        let closed = h.engine.take_events();
+        assert_eq!(closed[0].pod_uid.as_deref(), Some("1a2b3c4d-5e6f"));
+    }
+
+    #[test]
+    fn an_event_without_a_holder_or_code_has_empty_optional_fields() {
+        let mut h = amd_with_process();
+        h.engine.take_events();
+        h.kmsg(TIMEOUT, &AMD_DEV);
+        let opened = h.engine.take_events();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].kind, "amd_ring_timeout");
+        assert_eq!(opened[0].code, None);
+        assert_eq!(opened[0].gpu.as_deref(), Some(AMD));
+        assert_eq!(opened[0].pod_uid, None);
+        assert_eq!(opened[0].container_id, None);
+    }
+
+    #[test]
+    fn merged_triggers_and_followups_queue_no_extra_events() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        h.clock.advance_ms(1000);
+        h.xid(NV_XID, 79);
+        h.xid(NV_XID, 79);
+        h.xid(NV_XID, 45);
+        let opened = h.engine.take_events();
+        assert_eq!(kinds_of(&opened), vec![EventKind::Opened]);
+        h.ticks(4);
+        h.xid(NV_XID, 79);
+        h.tick();
+        let rest = h.engine.take_events();
+        assert_eq!(kinds_of(&rest), vec![EventKind::Closed]);
+    }
+
+    #[test]
+    fn an_nvml_first_incident_reports_the_same_kind_as_a_kmsg_first_one() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        let opened = h.engine.take_events();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].kind, "nvidia_xid");
+        assert_eq!(opened[0].code, Some(79));
+        assert_eq!(opened[0].gpu.as_deref(), Some(NV));
+    }
+
+    #[test]
+    fn shutdown_queues_the_closed_event_of_an_open_incident() {
+        let mut h = H::with(long_open());
+        h.xid(NV_XID, 79);
+        assert_eq!(kinds_of(&h.engine.take_events()), vec![EventKind::Opened]);
+        let at = h.now();
+        h.engine.shutdown(at);
+        let closed = h.engine.take_events();
+        assert_eq!(kinds_of(&closed), vec![EventKind::Closed]);
+        assert_eq!(h.only().status, IncidentStatus::Closed);
+    }
+
+    #[test]
+    fn the_closed_event_waits_until_the_bundle_is_written() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.engine.take_events();
+        h.break_store();
+        h.ticks(4);
+        assert!(h.engine.open_incident().is_none());
+        assert!(h.engine.take_events().is_empty());
+        h.heal_store();
+        h.tick();
+        let closed = h.engine.take_events();
+        assert_eq!(kinds_of(&closed), vec![EventKind::Closed]);
+        assert_eq!(closed[0].incident_id, "a1b2c3d4-1001");
+        h.ticks(2);
+        assert!(h.engine.take_events().is_empty());
+    }
+
+    #[test]
+    fn an_incident_that_could_not_be_written_still_queues_its_opened_event() {
+        let mut h = H::new();
+        h.break_store();
+        h.xid(NV_XID, 79);
+        let opened = h.engine.take_events();
+        assert_eq!(kinds_of(&opened), vec![EventKind::Opened]);
+        h.ticks(4);
+        assert!(h.engine.take_events().is_empty());
+        h.heal_store();
+        h.tick();
+        assert_eq!(kinds_of(&h.engine.take_events()), vec![EventKind::Closed]);
+    }
+
+    #[test]
+    fn a_skipped_duplicate_incident_queues_no_event() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.engine.shutdown(h.now());
+        let mut h = h.restart(BOOT, 1000);
+        h.xid(NV_XID, 79);
+        assert!(h.has_warning("duplicate_trigger_skipped"));
+        h.ticks(4);
+        assert!(h.engine.take_events().is_empty());
+    }
+
+    #[test]
+    fn each_incident_queues_its_own_pair_in_order() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.ticks(3);
+        h.clock.advance_ms(120_000);
+        h.xid(NV2_XID, 79);
+        h.ticks(3);
+        let events = h.engine.take_events();
+        let seen: Vec<(EventKind, &str)> = events
+            .iter()
+            .map(|e| (e.event, e.incident_id.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (EventKind::Opened, "a1b2c3d4-1001"),
+                (EventKind::Closed, "a1b2c3d4-1001"),
+                (EventKind::Opened, "a1b2c3d4-1002"),
+                (EventKind::Closed, "a1b2c3d4-1002"),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_bundle_writes_are_counted_per_attempt() {
+        let mut h = H::with(long_open());
+        assert_eq!(h.engine.bundle_write_failures(), 0);
+        h.break_store();
+        h.xid(NV_XID, 79);
+        assert_eq!(h.engine.bundle_write_failures(), 1);
+        h.ticks(2);
+        assert_eq!(h.engine.bundle_write_failures(), 3);
+        h.heal_store();
+        h.tick();
+        assert_eq!(h.engine.bundle_write_failures(), 3);
+        h.ticks(2);
+        assert_eq!(h.engine.bundle_write_failures(), 3);
+    }
+
+    #[test]
+    fn source_states_are_readable_from_outside() {
+        let mut h = H::new();
+        assert!(h.engine.sources().is_empty());
+        h.send(Event::SourceState(SourceState {
+            name: "nvml".into(),
+            state: "unavailable".into(),
+            detail: Some("no library".into()),
+        }));
+        let sources = h.engine.sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "nvml");
+        assert_eq!(sources[0].state, "unavailable");
     }
 }
