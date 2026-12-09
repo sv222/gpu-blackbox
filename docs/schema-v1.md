@@ -59,7 +59,9 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
 - `candidates[]`: one entry per (process, faulted GPU) pair, with the best confidence found for that pair. A process on two faulted GPUs has two entries.
   - `pid`, `comm`: process id and command name.
   - `cmdline[]`: command line after redaction.
+  - `env`: environment variables of the process, only the keys in the `env_allowlist` config option, after redaction. The field is omitted when `env_allowlist` is empty (the default), when no listed key was found, or when the process could not be read.
   - `container_id`, `pod_uid`: from the cgroup path. Null for host processes (no container) and for containers without a pod.
+  - `slurm_job_id`, `slurm_step`, `slurm_uid`: from a Slurm cgroup path. Omitted when the process is not in a Slurm job. `slurm_job_id` is the job number as a string. `slurm_step` is `batch`, `extern`, `interactive` or a step number, and is omitted if the path has no step. `slurm_uid` is the user id and is only set for cgroup v1 paths (`/slurm/uid_<uid>/job_<id>/step_<step>`). cgroup v2 paths (`/system.slice/slurmstepd.scope/job_<id>/step_<step>`) have no user id.
   - `gpu_bdf`: the GPU this candidate held. Null when the handle is on `/dev/nvidiactl` or on a device minor that does not map to a known BDF.
   - `vram_bytes`, `engines`: from fdinfo, or null. `engines` maps engine name to nanoseconds.
   - `confidence`: `line_pid`, `correlation` or `deduced`.
