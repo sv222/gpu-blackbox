@@ -1,10 +1,45 @@
 # gpu-blackbox
 
-Flight recorder for teams that run Linux GPU nodes: saves who held the GPU when it faulted.
-
-gpu-blackbox is a small daemon for NVIDIA, AMD and Intel GPUs. It keeps recent node snapshots in memory and, when the kernel reports a GPU fault, writes an evidence bundle to disk.
+Flight recorder for Linux GPU nodes. When a GPU faults, it saves what was on the GPU and what the node looked like before.
 
 ![Terminal recording: gpu-blackbox replays an Xid 79 fault and names the process and container that held the GPU](docs/demo.gif)
+
+gpu-blackbox is a small Rust daemon for NVIDIA, AMD and Intel GPUs. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
+
+## The problem
+
+- A GPU fault leaves one kernel line and no culprit.
+- The fix is a reboot or a power cycle. That destroys the state.
+- You cannot say which job or pod was on the GPU.
+- The vendor ticket has no evidence.
+
+## What you get
+
+After an NVIDIA Xid 79 ("GPU has fallen off the bus"), `gpu-blackbox report` turns the bundle into a postmortem. In short, it tells you:
+
+```
+- What: NVIDIA Xid 79 (GPU has fallen off the bus) on GPU 0000:3b:00.0 (NVIDIA H100 80GB HBM3)
+- Held the GPU: PID 4100 (python), container 0123456789ab, pod 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
+- Next action: Drain the node and reboot it. Check the PCIe link and the system event log. If it repeats, contact your hardware vendor.
+```
+
+The bundle also has the node state before and after the fault, the raw kernel lines and a checklist for the vendor ticket. See [Write a postmortem](#write-a-postmortem) and [What a bundle contains](#what-a-bundle-contains).
+
+## Features
+
+- Ring of recent snapshots and an evidence bundle written at the fault: [What a bundle contains](#what-a-bundle-contains)
+- Attribution to process, container, pod and Slurm job. Optional training rank with `env_allowlist`: [Slurm and training jobs](#slurm-and-training-jobs)
+- NVIDIA, AMD and Intel in one tool: [Triggers](#triggers)
+- Stops querying a quarantined GPU, so it does not make a hang worse: [Limits](#limits)
+- `report` writes a postmortem with the fault meaning, the next action and a vendor ticket checklist: [Write a postmortem](#write-a-postmortem)
+- `replay` demo with no GPU and no root: [Try it without a GPU](#try-it-without-a-gpu)
+- Prometheus metrics through the node-exporter textfile collector: [Metrics and alerts](#prometheus)
+- `on_incident` hook for Slack, S3 or draining a node: [Run a command on each incident](#run-a-command-on-each-incident)
+- `npd-check` for node-problem-detector, with a `GPUFault` node condition: [node-problem-detector](#node-problem-detector)
+- Helm chart, DaemonSet, container image and systemd unit: [Install on Kubernetes](#install-on-kubernetes), [Run with systemd](#run-with-systemd)
+- Private by default: no network calls, no listener, `environ` not read unless you opt in, secrets masked: [Data and privacy](#data-and-privacy)
+
+## Quick start
 
 Install on Linux x86_64 (other CPUs: see [Install](#install)):
 
@@ -18,22 +53,24 @@ Try it with no GPU and no root, from the unpacked directory ([details](#try-it-w
 cd gpu-blackbox-x86_64-unknown-linux-gnu && gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
 ```
 
+On Kubernetes, install the DaemonSet with Helm from a clone of this repository ([details](#install-on-kubernetes)):
+
+```
+helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace
+```
+
 Version 0.0.1. Linux only.
 
-## Why
+## Use it with
 
-A GPU fault leaves one kernel line and no culprit. The usual fix is a reboot or a power cycle, and that destroys the state. gpu-blackbox records the state before the fault and saves it when the fault happens. The bundle is what you attach to a vendor ticket or a postmortem.
+gpu-blackbox works next to the tools you already run. It does not replace them.
 
-It reacts to NVIDIA Xid errors such as Xid 79 (GPU fallen off the bus), uncorrectable ECC errors, AMD ring timeouts, Intel GPU hangs and fatal PCIe AER errors. It shows which process and which container held the GPU.
-
-What it records:
-
-- Which processes hold GPU handles, and which container and pod they belong to.
-- NVIDIA state from `/proc/driver/nvidia` and NVML (if the library is present).
-- AMD state: DRM fdinfo and RAS counters.
-- The raw kernel lines around the fault.
-
-It does not query a GPU while that GPU is quarantined after a fault. Some faults do not quarantine the GPU. See [Limits](#limits).
+| Tool | What it does | What gpu-blackbox adds |
+|---|---|---|
+| NVIDIA DCGM and dcgm-exporter | GPU health checks and GPU metrics | The evidence for a fault. Its textfile metrics sit next to dcgm-exporter in Prometheus ([Metrics and alerts](#prometheus)). |
+| NVIDIA NVSentinel | Detects GPU faults and remediates nodes | The bundle and the report for the remediation ticket ([Write a postmortem](#write-a-postmortem)). |
+| gpud | GPU health monitoring | What was on the GPU and what the node looked like before the fault. |
+| Kubernetes node-problem-detector | Reports node problems as node conditions | `npd-check` sets the `GPUFault` node condition ([node-problem-detector](#node-problem-detector)). |
 
 ## Try it without a GPU
 
