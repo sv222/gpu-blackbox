@@ -2,6 +2,23 @@
 
 All notable changes are listed here. The format follows Keep a Changelog. The project uses semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- `examples/` in the release tarball: 13 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
+- The release fails when the tag does not match the crate version.
+
+### Changed
+
+- Release assets have no version in their name (`gpu-blackbox-<arch>-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` works as a stable install URL.
+- The state dir and every dir under it are created with mode 0700, and every file the daemon writes with mode 0600, whatever the umask. An existing state dir keeps its mode.
+
+### Fixed
+
+- A failed bundle write (full or read-only disk) no longer loses the incident. The daemon logs one error with the bundle path, keeps the incident in memory and retries on every tick. Up to 8 closed incidents wait; the oldest is dropped with an error log line.
+- CI fuzzing builds for the gnu target.
+
 ## [0.0.1] - 2026-12-08
 
 First release.

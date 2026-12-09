@@ -290,7 +290,7 @@ impl Engine {
                 let id = &lost.incident.incident_id;
                 tracing::error!(
                     incident = %id,
-                    path = %bundle_path(id),
+                    path = %self.writer.bundle_path(id).display(),
                     "closed incident was never written and is lost at shutdown"
                 );
             }
@@ -1191,7 +1191,7 @@ impl Engine {
             let id = dropped.incident.incident_id;
             tracing::error!(
                 incident = %id,
-                path = %bundle_path(&id),
+                path = %self.writer.bundle_path(&id).display(),
                 waiting = MAX_UNWRITTEN_CLOSED,
                 "closed incident dropped, the queue of unwritten closed incidents is full"
             );
@@ -1298,7 +1298,7 @@ impl Engine {
                     let id = &state.incident.incident_id;
                     tracing::info!(
                         incident = %id,
-                        path = %bundle_path(id),
+                        path = %self.writer.bundle_path(id).display(),
                         "bundle written after an earlier write failure"
                     );
                 }
@@ -1313,7 +1313,7 @@ impl Engine {
                     let id = state.incident.incident_id.clone();
                     tracing::error!(
                         incident = %id,
-                        path = %bundle_path(&id),
+                        path = %self.writer.bundle_path(&id).display(),
                         error = %e,
                         "cannot write the bundle, keeping the incident in memory and retrying on every tick"
                     );
@@ -1486,10 +1486,6 @@ impl Engine {
             .map(|(gpu, _)| gpu.clone())
             .collect()
     }
-}
-
-fn bundle_path(id: &str) -> String {
-    format!("incidents/{id}")
 }
 
 fn mergeable(rec: &TriggerRec) -> Option<(&Bdf, u32, &str)> {

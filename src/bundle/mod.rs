@@ -353,6 +353,10 @@ impl BundleWriter {
         self.state_dir.join(INCIDENTS_DIR)
     }
 
+    pub fn bundle_path(&self, id: &str) -> PathBuf {
+        self.incidents_dir().join(id)
+    }
+
     fn incident_dir(&self, id: &str) -> io::Result<PathBuf> {
         check_id(id)?;
         Ok(self.incidents_dir().join(id))
@@ -1835,8 +1839,14 @@ mod tests {
             assert_tree_private(&state);
             assert_eq!(mode_of(&state), 0o700, "umask {mask:o}");
             assert_eq!(mode_of(&bundle_dir(&state, "aa-1")), 0o700);
-            assert_eq!(mode_of(&bundle_dir(&state, "aa-1").join("attachments")), 0o700);
-            assert_eq!(mode_of(&bundle_dir(&state, "aa-1").join("followups.jsonl")), 0o600);
+            assert_eq!(
+                mode_of(&bundle_dir(&state, "aa-1").join("attachments")),
+                0o700
+            );
+            assert_eq!(
+                mode_of(&bundle_dir(&state, "aa-1").join("followups.jsonl")),
+                0o600
+            );
             assert_eq!(mode_of(&state.join("suppressed.jsonl")), 0o600);
         }
     }

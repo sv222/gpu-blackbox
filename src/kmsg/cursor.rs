@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::bundle::create_private_file;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;

@@ -365,7 +365,7 @@ fn prepare_out(out: &Path, state_dir: &Path, access_path: &Path) -> Result<(), R
     if access_path.exists() {
         fs::remove_file(access_path).map_err(io_err(access_path))?;
     }
-    fs::create_dir_all(state_dir).map_err(io_err(state_dir))?;
+    crate::bundle::create_private_dir_all(state_dir).map_err(io_err(state_dir))?;
     fs::write(&marker, MARKER_BODY).map_err(io_err(&marker))
 }
 
