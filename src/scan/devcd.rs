@@ -175,7 +175,7 @@ pub fn save_handled(state_dir: &Path, boot_id: &str, names: &BTreeSet<String>) -
     .map_err(io::Error::other)?;
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = state_dir.join(format!("{LEDGER_FILE}.{}.{n}.tmp", std::process::id()));
-    let mut file = File::create(&tmp)?;
+    let mut file = crate::bundle::create_private_file(&tmp)?;
     file.write_all(&body)?;
     file.sync_all()?;
     drop(file);
@@ -424,6 +424,20 @@ mod tests {
         save_handled(state.path(), "boot-a", &names).unwrap();
         assert_eq!(load_handled(state.path(), "boot-a"), names);
         assert!(load_handled(state.path(), "boot-b").is_empty());
+    }
+
+    #[test]
+    fn handled_ledger_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = TempDir::new().unwrap();
+        let names: BTreeSet<String> = ["devcd1"].map(String::from).into();
+        save_handled(state.path(), "boot-a", &names).unwrap();
+        save_handled(state.path(), "boot-a", &names).unwrap();
+        let mode = std::fs::metadata(state.path().join("devcd-handled.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

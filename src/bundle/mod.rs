@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -12,6 +13,8 @@ use crate::quarantine::{QEntry, Quarantine, Target};
 use crate::scan::devcd::DevcdDump;
 use crate::schema::v1::{FileRec, Incident, IncidentStatus};
 
+const PRIVATE_DIR_MODE: u32 = 0o700;
+const PRIVATE_FILE_MODE: u32 = 0o600;
 const INCIDENTS_DIR: &str = "incidents";
 const INCIDENT_FILE: &str = "incident.json";
 const RING_FILE: &str = "ring.jsonl";
@@ -138,6 +141,33 @@ fn attachment_file_name(name: &str) -> String {
     format!("{ATTACHMENTS_DIR}/devcd-{clean}.bin")
 }
 
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path) {
+        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIR_MODE)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    Ok(file)
+}
+
 fn fsync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -145,7 +175,7 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{name}{TMP_SUFFIX}"));
     let target = dir.join(name);
-    let staged = File::create(&tmp).and_then(|mut f| {
+    let staged = create_private_file(&tmp).and_then(|mut f| {
         f.write_all(bytes)?;
         f.sync_all()
     });
@@ -181,7 +211,14 @@ fn append_json_lines(path: &Path, lines: &[serde_json::Value]) -> io::Result<()>
         serde_json::to_writer(&mut buf, line)?;
         buf.push(b'\n');
     }
-    let mut f = OpenOptions::new().append(true).create(true).open(path)?;
+    let mut f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(path)?;
+    if created {
+        f.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    }
     f.write_all(&buf)?;
     f.sync_all()?;
     if created && let Some(parent) = path.parent() {
@@ -263,7 +300,10 @@ fn kmsg_lines(tail: &[String]) -> Vec<String> {
 
 impl BundleWriter {
     pub fn new(state_dir: PathBuf, cfg: &Config) -> io::Result<Self> {
-        fs::create_dir_all(state_dir.join(INCIDENTS_DIR))?;
+        if let Some(parent) = state_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        create_private_dir_all(&state_dir.join(INCIDENTS_DIR))?;
         let writer = BundleWriter {
             state_dir,
             cfg_limits: Limits {
@@ -439,7 +479,7 @@ impl BundleWriter {
         let _guard = WriteGuard::new(&self.writing, &u.incident.incident_id);
         let plan = self.plan(u)?;
         let existed = dir.is_dir();
-        fs::create_dir_all(&dir)?;
+        create_private_dir_all(&dir)?;
         if !existed {
             fsync_dir(&self.incidents_dir())?;
         }
@@ -448,7 +488,7 @@ impl BundleWriter {
                 Some((sub, file)) => {
                     let sub_dir = dir.join(sub);
                     if !sub_dir.is_dir() {
-                        fs::create_dir(&sub_dir)?;
+                        create_private_dir_all(&sub_dir)?;
                         fsync_dir(&dir)?;
                     }
                     let unchanged = sub == ATTACHMENTS_DIR
@@ -1754,5 +1794,64 @@ mod tests {
         assert!(sweep.pinned_over_budget);
         assert!(w.exists("aa-6"));
         assert!((1..=4).all(|n| w.exists(&format!("aa-{n}"))));
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn assert_tree_private(dir: &Path) {
+        assert_eq!(mode_of(dir) & 0o077, 0, "{}", dir.display());
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_tree_private(&path);
+            } else {
+                assert_eq!(mode_of(&path), 0o600, "{}", path.display());
+            }
+        }
+    }
+
+    fn run_with_umask(mask: libc::mode_t, f: impl FnOnce()) {
+        let old = unsafe { libc::umask(mask) };
+        f();
+        unsafe { libc::umask(old) };
+    }
+
+    #[test]
+    fn new_state_dir_and_files_are_private_under_any_umask() {
+        for mask in [0o000, 0o022, 0o077] {
+            let base = tempfile::tempdir().unwrap();
+            let state = base.path().join("nested").join("state");
+            run_with_umask(mask, || {
+                let w = writer(&state, Config::default());
+                let mut parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+                parts.attachments = vec![dump("devcd1", 16)];
+                w.write(&parts.update()).unwrap();
+                w.write(&parts.update()).unwrap();
+                w.append_followups("aa-1", &[json!({"a": 1})]).unwrap();
+                w.append_suppressed(&[json!({"a": 1})]).unwrap();
+            });
+            assert_tree_private(&state);
+            assert_eq!(mode_of(&state), 0o700, "umask {mask:o}");
+            assert_eq!(mode_of(&bundle_dir(&state, "aa-1")), 0o700);
+            assert_eq!(mode_of(&bundle_dir(&state, "aa-1").join("attachments")), 0o700);
+            assert_eq!(mode_of(&bundle_dir(&state, "aa-1").join("followups.jsonl")), 0o600);
+            assert_eq!(mode_of(&state.join("suppressed.jsonl")), 0o600);
+        }
+    }
+
+    #[test]
+    fn existing_state_dir_mode_is_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let state = base.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        let w = writer(&state, Config::default());
+        w.write(&Parts::new(incident("aa-1", IncidentStatus::Open, 1, false)).update())
+            .unwrap();
+        assert_eq!(mode_of(&state), 0o755);
+        assert_eq!(mode_of(&state.join("incidents")), 0o700);
+        assert_tree_private(&state.join("incidents"));
     }
 }

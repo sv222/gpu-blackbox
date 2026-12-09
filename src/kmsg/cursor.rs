@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::bundle::create_private_file;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -58,7 +59,7 @@ impl KmsgCursor {
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
         let tmp = state_dir.join(tmp_name());
         let body = serde_json::to_vec(self).map_err(io::Error::other)?;
-        let mut file = File::create(&tmp)?;
+        let mut file = create_private_file(&tmp)?;
         file.write_all(&body)?;
         file.sync_all()?;
         drop(file);
@@ -165,6 +166,23 @@ mod tests {
         assert_eq!(KmsgCursor::load(dir.path()), None);
         fs::write(dir.path().join(CURSOR_FILE), "not json").unwrap();
         assert_eq!(KmsgCursor::load(dir.path()), None);
+    }
+
+    #[test]
+    fn cursor_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = KmsgCursor {
+            boot_id: "abc-123".into(),
+            last_seq: 1,
+        };
+        cursor.save(dir.path()).unwrap();
+        cursor.save(dir.path()).unwrap();
+        let mode = fs::metadata(dir.path().join(CURSOR_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
