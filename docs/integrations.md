@@ -80,6 +80,8 @@ Each run gets these environment variables:
 | `GBB_CODE` | fault code, for example `79` |
 | `GBB_GPU` | PCI address of the GPU |
 | `GBB_POD_UID` | pod UID of the first candidate (may be empty) |
+| `GBB_CONTAINER_ID` | container ID of the first candidate (may be empty) |
+| `GBB_SLURM_JOB_ID` | Slurm job ID of the first candidate (may be empty) |
 | `GBB_HOSTNAME` | node name |
 
 The hook runs in its own thread with stdin closed. Its output goes to the daemon log. The daemon kills it after `on_incident_timeout_seconds`. At most 4 hooks run at one time. More events are dropped, with a warning in the log. A slow or broken hook never blocks the daemon.

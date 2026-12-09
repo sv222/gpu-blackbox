@@ -182,6 +182,9 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `stall_min_ms` | 5000 | Lower bound for the stall threshold. |
 | `max_leaked_threads` | 4 | Stuck threads the daemon leaves behind at one time. |
 | `env_allowlist` | `[]` | Environment variable names to record for processes that hold a GPU. Empty means `environ` is never read. See [Slurm and training jobs](#slurm-and-training-jobs). |
+| `metrics_textfile` | none | Path of a Prometheus text file. Written every tick. Off when unset. See [Metrics and alerts](#metrics-and-alerts). |
+| `on_incident` | `[]` | Command to run on each incident event: program then arguments, no shell. Empty means off. |
+| `on_incident_timeout_seconds` | 30 | The command is killed after this long. From 1 to 3600. |
 
 Time values in seconds (`ring_seconds`, `quiet_seconds`, `max_incident_seconds`, `chronic_seconds`) must not exceed 31536000. The Xid trigger set and quarantine scope can be changed under `[policy]` (`trigger_xids`, `xid_quarantine`).
 
@@ -223,6 +226,22 @@ env_allowlist = ["RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_
 ```
 
 The values are stored in `env` of each candidate. See [Data and privacy](#data-and-privacy).
+
+## Metrics and alerts
+
+### Prometheus
+
+Set `metrics_textfile` to a `.prom` file in the node_exporter textfile collector directory. The daemon rewrites it on every tick (atomic rename, mode 0644). Metrics: `gpu_blackbox_incidents_total{kind,code}`, `gpu_blackbox_incident_open`, `gpu_blackbox_last_incident_timestamp_seconds`, `gpu_blackbox_quarantined_gpus`, `gpu_blackbox_source_up{source}`, `gpu_blackbox_warnings`, `gpu_blackbox_bundle_write_failures_total`, `gpu_blackbox_build_info{version}`. Counters count since the daemon started. The file stays after the daemon stops: alert on `node_textfile_mtime_seconds` to catch a stale file.
+
+### Run a command on each incident
+
+`on_incident = ["/usr/local/bin/notify", "--urgent"]` runs the command when an incident opens and when it closes. It runs as the daemon user with the daemon environment, stdin closed, no shell. Variables: `GBB_EVENT` (opened or closed), `GBB_INCIDENT_ID`, `GBB_BUNDLE_DIR`, `GBB_KIND`, `GBB_CODE`, `GBB_GPU`, `GBB_POD_UID`, `GBB_CONTAINER_ID`, `GBB_SLURM_JOB_ID`, `GBB_HOSTNAME`. Kind, code and GPU come from the first trigger, pod, container and Slurm job from the first candidate. A missing value is an empty string.
+
+The command never blocks the daemon. It is killed after `on_incident_timeout_seconds`. At most 4 run at once, and extra events are dropped with a warning. Output goes to the log, 4 KiB per stream. The log shows only the program name, not the arguments. Arguments show in `ps`, so keep secrets in the service environment. Examples for a Slack webhook and an S3 upload are in [docs/integrations.md](docs/integrations.md).
+
+### node-problem-detector
+
+`gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active quarantine) or 2 (state dir unreadable). `deploy/npd/gpu-blackbox-monitor.json` runs it as a custom plugin and sets the `GPUFault` node condition.
 
 ## What a bundle contains
 
@@ -486,7 +505,7 @@ Read this before you trust a bundle.
 - The daemon writes bundles only under the state dir. The default is `/var/lib/gpu-blackbox`. Change it with `--state-dir`. The layout is shown in [What a bundle contains](#what-a-bundle-contains).
 - The daemon creates the state dir and every directory under it with mode `0700`. It creates every file it writes with mode `0600`. This does not depend on the umask. An existing state dir keeps its mode, so the daemon does not change it. In practice, only root can read a bundle.
 - If the pstore pmsg device can be opened (`pmsg_path`, default `/dev/pmsg0`), the daemon also appends short status lines to it. A line has 8 characters of the boot id, a counter, a time, the state of each GPU, the id of the open incident and a warning count. It has no process data. The mode of that device is set by the system, not by the daemon.
-- The daemon makes no network calls and opens no listener. It reads local files and the kernel log, and writes the files above. Logs go to stderr.
+- The daemon itself makes no network calls and opens no listener. It reads local files and the kernel log, and writes the files above. Logs go to stderr. Two opt-in keys add output: `metrics_textfile` writes one more file, and `on_incident` runs a command you chose. That command is your code and may use the network. Both are off by default.
 - `GBB_ACCESS_LOG` is a test hook. It is off by default. It only has an effect together with the hidden `--fixture-fs` test option, which reads a fixture tree under `--root` instead of the real system. Then the daemon writes one numbered line per file access to the path in the variable, and the file is emptied at start. A normal run ignores it. The tests use it to check that the daemon does not read a quarantined GPU.
 
 ### Delete stored data

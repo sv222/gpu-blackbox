@@ -11,6 +11,8 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - Slurm attribution: `slurm_job_id`, `slurm_step` and `slurm_uid` on incident candidates, read from Slurm cgroup paths (v1 and v2).
 - Opt-in `env_allowlist` config option: records chosen environment variables (for example `RANK`, `WORLD_SIZE`) of GPU-holding processes as `env`, with redaction. Off by default, and then `environ` is not read.
 - The `slurm-job` replay scenario.
+- `metrics_textfile`: Prometheus text-format metrics (incidents by kind and code, open incident, quarantined GPUs, source state, warnings, bundle write failures) written to a file on every tick, for the node_exporter textfile collector. Off by default.
+- `on_incident` and `on_incident_timeout_seconds`: run a command (no shell) when an incident opens and when it closes, with `GBB_*` variables. At most 4 run at once, killed after the timeout. Off by default.
 - Container image `ghcr.io/sv222/gpu-blackbox` (amd64 and arm64), published on release tags.
 - Helm chart (`deploy/helm/gpu-blackbox`), plain DaemonSet manifest (`deploy/kubernetes/daemonset.yaml`), hardened systemd unit (`deploy/systemd/gpu-blackbox.service`) and a node-problem-detector plugin config (`deploy/npd/gpu-blackbox-monitor.json`) that sets the `GPUFault` node condition.
 - `docs/kubernetes.md` and `docs/integrations.md`.
