@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -719,4 +719,244 @@ fn pmsg_lines_follow_the_engine_state() {
     let text = fs::read_to_string(&pmsg).unwrap();
     assert!(text.lines().all(|l| l.len() < 512), "{text}");
     assert!(text.lines().count() >= 3, "{text}");
+}
+
+fn metrics_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn metrics_textfile_is_written_every_tick_and_counts_the_incident() {
+    let metrics = TempDir::new().unwrap();
+    let prom = metrics.path().join("gpu_blackbox.prom");
+    let mut node = Node::new(&format!("metrics_textfile = \"{}\"\n", prom.display()));
+    let mut daemon = node.spawn(&[]);
+    wait_until("the first metrics file", Duration::from_secs(15), || {
+        metrics_text(&prom).contains("gpu_blackbox_build_info")
+    });
+    node.wait_ready(None);
+    let text = metrics_text(&prom);
+    assert!(text.contains("gpu_blackbox_incident_open 0\n"), "{text}");
+    assert!(!text.contains("gpu_blackbox_incidents_total"), "{text}");
+    node.send(4, XID79);
+    wait_until("the incident counter", Duration::from_secs(20), || {
+        metrics_text(&prom)
+            .contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\"} 1\n")
+    });
+    let text = metrics_text(&prom);
+    assert!(text.contains("gpu_blackbox_quarantined_gpus 1\n"), "{text}");
+    let stamped: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("gpu_blackbox_last_incident_timestamp_seconds "))
+        .unwrap_or_else(|| panic!("{text}"))
+        .parse()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(now.abs_diff(stamped) < 60, "{stamped} vs {now}");
+    assert!(
+        text.contains(&format!(
+            "gpu_blackbox_build_info{{version=\"{}\"}} 1\n",
+            gpu_blackbox::VERSION
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("gpu_blackbox_source_up{source=\"kmsg\"} 1\n"),
+        "{text}"
+    );
+    wait_until("nvml reported down", Duration::from_secs(10), || {
+        metrics_text(&prom).contains("gpu_blackbox_source_up{source=\"nvml\"} 0\n")
+    });
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    wait_until(
+        "the incident closed in the metrics",
+        Duration::from_secs(10),
+        || metrics_text(&prom).contains("gpu_blackbox_incident_open 0\n"),
+    );
+    let mode = fs::metadata(&prom).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+    let names: Vec<String> = fs::read_dir(metrics.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, vec!["gpu_blackbox.prom"]);
+}
+
+fn hook_script(node: &Node, body: &str) -> PathBuf {
+    let path = node.work.path().join("hook.sh");
+    fs::write(&path, format!("{body}\n")).unwrap();
+    path
+}
+
+#[test]
+fn on_incident_hook_runs_for_opened_and_closed_with_the_incident_environment() {
+    let mut node = Node::new("");
+    let script = hook_script(
+        &node,
+        "echo \"$GBB_EVENT $GBB_INCIDENT_ID $GBB_KIND $GBB_CODE $GBB_GPU $GBB_HOSTNAME $GBB_BUNDLE_DIR $(grep -c '\"status\": \"closed\"' \"$GBB_BUNDLE_DIR/incident.json\")\" >> \"$1\"",
+    );
+    let out = node.work.path().join("events.txt");
+    fs::write(
+        node.work.path().join("config.toml"),
+        format!(
+            "period_ms = {PERIOD_MS}\nquiet_seconds = 2\nnvml_lib = \"{NO_NVML_LIB}\"\non_incident = [\"/bin/sh\", \"{}\", \"{}\"]\non_incident_timeout_seconds = 10\n",
+            script.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    wait_until("two hook lines", Duration::from_secs(20), || {
+        fs::read_to_string(&out).is_ok_and(|t| t.lines().count() >= 2)
+    });
+    let text = fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let bundle = node.state().join("incidents").join(&id);
+    let prefix = |event: &str| {
+        format!(
+            "{event} {id} nvidia_xid 79 0000:03:00.0 gpu-node-e2e {}",
+            bundle.display()
+        )
+    };
+    let opened = lines
+        .iter()
+        .find(|l| l.starts_with("opened "))
+        .unwrap_or_else(|| panic!("{text}\n{}", daemon.log()));
+    let closed = lines
+        .iter()
+        .find(|l| l.starts_with("closed "))
+        .unwrap_or_else(|| panic!("{text}\n{}", daemon.log()));
+    assert_eq!(*opened, format!("{} 0", prefix("opened")));
+    assert_eq!(*closed, format!("{} 1", prefix("closed")));
+    assert_eq!(lines.len(), 2, "{text}");
+    let log = daemon.log();
+    assert!(log.contains("on_incident hook finished"), "{log}");
+}
+
+#[test]
+fn a_slow_hook_is_killed_at_the_timeout_and_the_daemon_keeps_working() {
+    let mut node = Node::new("");
+    let pidfile = node.work.path().join("hook.pid");
+    let script = hook_script(&node, "echo $$ > \"$1\"\nexec sleep 60");
+    fs::write(
+        node.work.path().join("config.toml"),
+        format!(
+            "period_ms = {PERIOD_MS}\nquiet_seconds = 2\nnvml_lib = \"{NO_NVML_LIB}\"\non_incident = [\"/bin/sh\", \"{}\", \"{}\"]\non_incident_timeout_seconds = 1\n",
+            script.display(),
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    wait_until("the hook to time out", Duration::from_secs(20), || {
+        daemon.log().contains("on_incident hook timed out")
+    });
+    let incident = node.wait_for_status(&id, "closed");
+    assert_eq!(incident["triggers"][0]["code"], 79);
+    wait_until("both hooks to time out", Duration::from_secs(20), || {
+        daemon.log().matches("on_incident hook timed out").count() == 2
+    });
+    let pid: i32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        "the hook process to be gone",
+        Duration::from_secs(10),
+        || process_gone(pid),
+    );
+    assert!(daemon.running(), "{}", daemon.log());
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+}
+
+#[test]
+fn an_empty_hook_program_is_a_config_error() {
+    let node = Node::new("on_incident = [\"\"]\n");
+    let mut daemon = node.spawn(&[]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "daemon did not exit");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2));
+    wait_until("the error on stderr", Duration::from_secs(5), || {
+        daemon.log().contains("on_incident")
+    });
+    assert!(!node.state().exists());
+}
+
+fn process_gone(pid: i32) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim().chars().next())
+        .is_none_or(|state| matches!(state, 'Z' | 'X'))
+}
+
+#[test]
+fn sigterm_gives_running_hooks_a_few_seconds_then_kills_them() {
+    let mut node = Node::new("");
+    let pids = node.work.path().join("hook.pid");
+    let script = hook_script(&node, "echo $$ > \"$1.$GBB_EVENT\"\nexec sleep 600");
+    fs::write(
+        node.work.path().join("config.toml"),
+        format!(
+            "period_ms = {PERIOD_MS}\nquiet_seconds = 2\nnvml_lib = \"{NO_NVML_LIB}\"\non_incident = [\"/bin/sh\", \"{}\", \"{}\"]\non_incident_timeout_seconds = 3600\n",
+            script.display(),
+            pids.display()
+        ),
+    )
+    .unwrap();
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let opened_pid = pids.with_extension("pid.opened");
+    let closed_pid = pids.with_extension("pid.closed");
+    let read_pid = |path: &Path| fs::read_to_string(path).ok()?.trim().parse::<i32>().ok();
+    wait_until("the opened hook to start", Duration::from_secs(10), || {
+        read_pid(&opened_pid).is_some()
+    });
+    let started = Instant::now();
+    daemon.signal(Signal::SIGTERM);
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "daemon still running; log:\n{}",
+            daemon.log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0), "{}", daemon.log());
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert!(started.elapsed() < Duration::from_secs(12));
+    assert_eq!(node.incident(&id).unwrap()["status"], "closed");
+    for path in [&opened_pid, &closed_pid] {
+        let pid = read_pid(path).unwrap_or_else(|| panic!("no pid in {path:?}"));
+        wait_until(
+            "the hook process to be gone",
+            Duration::from_secs(5),
+            || process_gone(pid),
+        );
+    }
+    let log = daemon.log();
+    assert!(log.contains("stopping on_incident hooks"), "{log}");
 }
