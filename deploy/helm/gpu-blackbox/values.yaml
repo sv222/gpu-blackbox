@@ -1,0 +1,74 @@
+image:
+  repository: ghcr.io/sv222/gpu-blackbox
+  # empty means the chart appVersion
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# NVIDIA container runtime class. It injects libnvidia-ml.so into the pod. Set "" to turn it off.
+runtimeClassName: nvidia
+
+# Set to {} to run on nodes without GPUs. Use this only for tests.
+nodeSelector:
+  nvidia.com/gpu.present: "true"
+
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+
+affinity: {}
+
+priorityClassName: system-node-critical
+
+terminationGracePeriodSeconds: 30
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+# Container arguments. The image entrypoint is gpu-blackbox.
+args:
+  - run
+  - --state-dir
+  - /var/lib/gpu-blackbox
+
+nvidia:
+  visibleDevices: all
+  driverCapabilities: utility
+
+# Where bundles are stored on the node. The daemon creates it with mode 0700.
+stateHostPath: /var/lib/gpu-blackbox
+
+# Contents of /etc/gpu-blackbox/config.toml (TOML). Empty means all defaults.
+config: ""
+
+metrics:
+  textfile:
+    # Writes a Prometheus textfile into the node-exporter textfile collector directory.
+    enabled: false
+    # Host directory that node-exporter reads (--collector.textfile.directory).
+    hostPath: /var/lib/node_exporter/textfile_collector
+    fileName: gpu_blackbox.prom
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+env: []
+
+podAnnotations: {}
+podLabels: {}

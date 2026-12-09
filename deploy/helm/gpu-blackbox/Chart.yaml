@@ -1,0 +1,16 @@
+apiVersion: v2
+name: gpu-blackbox
+description: Flight recorder for Linux GPU nodes. Saves who held the GPU when it faulted.
+type: application
+version: 0.1.0
+appVersion: "0.0.1"
+kubeVersion: ">=1.24.0-0"
+home: https://github.com/sv222/gpu-blackbox
+sources:
+  - https://github.com/sv222/gpu-blackbox
+keywords:
+  - gpu
+  - nvidia
+  - xid
+  - nvml
+  - observability

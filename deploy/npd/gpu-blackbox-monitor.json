@@ -1,0 +1,33 @@
+{
+  "plugin": "custom",
+  "pluginConfig": {
+    "invoke_interval": "30s",
+    "timeout": "10s",
+    "max_output_length": 80,
+    "concurrency": 1,
+    "enable_message_change_based_condition_update": true
+  },
+  "source": "gpu-blackbox-monitor",
+  "metricsReporting": true,
+  "conditions": [
+    {
+      "type": "GPUFault",
+      "reason": "NoGPUFaultRecorded",
+      "message": "no GPU fault recorded by gpu-blackbox"
+    }
+  ],
+  "rules": [
+    {
+      "type": "permanent",
+      "condition": "GPUFault",
+      "reason": "GPUFaultRecorded",
+      "path": "/usr/local/bin/gpu-blackbox",
+      "args": [
+        "npd-check",
+        "--state-dir",
+        "/var/lib/gpu-blackbox"
+      ],
+      "timeout": "10s"
+    }
+  ]
+}
