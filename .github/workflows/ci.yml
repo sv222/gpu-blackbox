@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -42,4 +45,4 @@ jobs:
         with:
           tool: cargo-fuzz
       - name: Fuzz kmsg_classify for 60 seconds
-        run: cargo +nightly fuzz run kmsg_classify -- -max_total_time=60
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu kmsg_classify -- -max_total_time=60
