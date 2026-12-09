@@ -33,6 +33,40 @@ jobs:
         shell: bash
         run: cargo run --locked -- schema | diff - docs/schema/incident-v1.json
 
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Helm lint
+        run: helm lint deploy/helm/gpu-blackbox
+      - name: Helm template
+        run: |
+          helm template gpu-blackbox deploy/helm/gpu-blackbox > /dev/null
+          helm template gpu-blackbox deploy/helm/gpu-blackbox --set runtimeClassName= --set nodeSelector=null --set metrics.textfile.enabled=true > /dev/null
+      - name: Plain manifest matches the chart
+        run: helm template gpu-blackbox deploy/helm/gpu-blackbox | diff - deploy/kubernetes/daemonset.yaml
+      - name: Check NPD config is valid JSON
+        run: python3 -m json.tool deploy/npd/gpu-blackbox-monitor.json > /dev/null
+      - name: Verify systemd unit
+        run: |
+          sed 's#/usr/local/bin/gpu-blackbox#/bin/true#' deploy/systemd/gpu-blackbox.service > /tmp/gpu-blackbox.service
+          systemd-analyze verify /tmp/gpu-blackbox.service
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: gpu-blackbox:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run image
+        run: |
+          docker run --rm gpu-blackbox:ci --version
+          docker run --rm gpu-blackbox:ci replay /usr/share/gpu-blackbox/examples/scenarios/xid79-single --out /tmp/gbb
+
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
