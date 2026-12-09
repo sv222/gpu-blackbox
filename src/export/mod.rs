@@ -46,6 +46,7 @@ pub struct IncidentEvent {
     pub gpu: Option<String>,
     pub container_id: Option<String>,
     pub pod_uid: Option<String>,
+    pub slurm_job_id: Option<String>,
     pub at: Stamp,
 }
 
@@ -68,6 +69,7 @@ impl IncidentEvent {
                 .map(|bdf| bdf.as_str().to_string()),
             container_id: candidate.and_then(|c| c.container_id.clone()),
             pod_uid: candidate.and_then(|c| c.pod_uid.clone()),
+            slurm_job_id: candidate.and_then(|c| c.slurm_job_id.clone()),
             at,
         }
     }
@@ -203,6 +205,7 @@ mod tests {
             gpu: None,
             container_id: None,
             pod_uid: None,
+            slurm_job_id: None,
             at: Stamp {
                 mono_us: 0,
                 wall_ms,

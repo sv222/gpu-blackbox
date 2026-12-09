@@ -40,6 +40,7 @@ pub fn env_of(event: &IncidentEvent, hostname: &str) -> Env {
         ("GBB_GPU", text(&event.gpu)),
         ("GBB_POD_UID", text(&event.pod_uid)),
         ("GBB_CONTAINER_ID", text(&event.container_id)),
+        ("GBB_SLURM_JOB_ID", text(&event.slurm_job_id)),
         ("GBB_HOSTNAME", OsString::from(hostname)),
     ]
 }
@@ -340,6 +341,7 @@ mod tests {
             gpu: Some("0000:3b:00.0".to_string()),
             container_id: Some("0123abcd".to_string()),
             pod_uid: Some("1a2b3c4d-5e6f".to_string()),
+            slurm_job_id: Some("4242".to_string()),
             at: Stamp {
                 mono_us: 0,
                 wall_ms: 1_765_180_812_000,
@@ -354,6 +356,7 @@ mod tests {
             gpu: None,
             container_id: None,
             pod_uid: None,
+            slurm_job_id: None,
             kind: "amd_ring_timeout".to_string(),
             ..event()
         }
@@ -417,7 +420,8 @@ mod tests {
         assert_eq!(get("GBB_POD_UID"), "1a2b3c4d-5e6f");
         assert_eq!(get("GBB_CONTAINER_ID"), "0123abcd");
         assert_eq!(get("GBB_HOSTNAME"), "gpu-node-01");
-        assert_eq!(env.len(), 9);
+        assert_eq!(get("GBB_SLURM_JOB_ID"), "4242");
+        assert_eq!(env.len(), 10);
     }
 
     #[test]
@@ -425,7 +429,7 @@ mod tests {
         let env: std::collections::BTreeMap<&str, OsString> =
             env_of(&bare_event(), "h").into_iter().collect();
         assert_eq!(env["GBB_EVENT"], "closed");
-        for key in ["GBB_CODE", "GBB_GPU", "GBB_POD_UID", "GBB_CONTAINER_ID"] {
+        for key in ["GBB_CODE", "GBB_GPU", "GBB_POD_UID", "GBB_CONTAINER_ID", "GBB_SLURM_JOB_ID"] {
             assert_eq!(env[key], "", "{key}");
         }
     }
@@ -473,7 +477,8 @@ mod tests {
              GBB_HOSTNAME=gpu-node-01\n\
              GBB_INCIDENT_ID=6f1c2a9e-2001\n\
              GBB_KIND=nvidia_xid\n\
-             GBB_POD_UID=1a2b3c4d-5e6f\n"
+             GBB_POD_UID=1a2b3c4d-5e6f\n\
+             GBB_SLURM_JOB_ID=4242\n"
         );
     }
 
