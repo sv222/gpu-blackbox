@@ -1,0 +1,122 @@
+{
+  "incident_id": "6f1c2a9e-2001",
+  "summary": {
+    "headline": "NVIDIA Xid 79 (GPU has fallen off the bus) on GPU 0000:3b:00.0 (NVIDIA H100 80GB HBM3)",
+    "status": "closed",
+    "opened_at": "2025-12-08 08:00:12 UTC",
+    "closed_at": "2025-12-08 08:00:25 UTC",
+    "duration_seconds": 13,
+    "hostname": "gpu-node-01",
+    "kernel": "6.8.0-45-generic",
+    "boot_id": "6f1c2a9e-0000-4000-8000-000000000001",
+    "nvidia_driver": "550.54.15",
+    "daemon_version": "replay",
+    "gpus": [
+      {
+        "bdf": "0000:3b:00.0",
+        "model": "NVIDIA H100 80GB HBM3"
+      }
+    ],
+    "trigger_count": 1,
+    "followup_count": 0,
+    "related_to": null,
+    "quarantine": [
+      {
+        "target": "gpu:0000:3b:00.0",
+        "reason": "nvidia_xid:79",
+        "until": "boot"
+      }
+    ]
+  },
+  "holders": {
+    "candidates": [
+      {
+        "gpu": "0000:3b:00.0",
+        "pid": 4100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "pod_uid": "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "vram_bytes": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "faults": [
+    {
+      "kind": "nvidia_xid",
+      "code": 79,
+      "gpus": [
+        "0000:3b:00.0"
+      ],
+      "occurrences": 1,
+      "title": "Xid 79: GPU has fallen off the bus",
+      "meaning": "The driver can no longer reach the GPU over PCI Express. Often a failed PCIe link, sometimes failing GPU hardware.",
+      "likely_cause": "hardware",
+      "next_action": "Drain the node and reboot it. Check the PCIe link and the system event log. If it repeats, contact your hardware vendor.",
+      "known": true,
+      "reference": "https://docs.nvidia.com/deploy/xid-errors/"
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2025-12-08 08:00:00 UTC",
+      "wall_ms": 1765180800000,
+      "event": "First ring sample (3 samples before the fault)"
+    },
+    {
+      "at": "2025-12-08 08:00:12 UTC",
+      "wall_ms": 1765180812000,
+      "event": "Incident opened"
+    },
+    {
+      "at": "2025-12-08 08:00:12 UTC",
+      "wall_ms": 1765180812000,
+      "event": "Trigger: NVIDIA Xid 79 on 0000:3b:00.0 (seen by kmsg, nvml)"
+    },
+    {
+      "at": "2025-12-08 08:00:25 UTC",
+      "wall_ms": 1765180825000,
+      "event": "Last ring sample (3 samples after the fault)"
+    },
+    {
+      "at": "2025-12-08 08:00:25 UTC",
+      "wall_ms": 1765180825000,
+      "event": "Incident closed"
+    }
+  ],
+  "data_quality": {
+    "environment_file": "present",
+    "warnings": [],
+    "sources_not_ok": [],
+    "errors": [],
+    "truncated": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 7
+      }
+    ],
+    "triggers_dropped": 0,
+    "backfilled_triggers": 0
+  },
+  "vendor_ticket": {
+    "files": [
+      "incident.json",
+      "environment.json",
+      "kmsg-tail.txt",
+      "ring.jsonl"
+    ],
+    "steps": [
+      "Attach the files above from the bundle directory. The bundle is already redacted, but read it before you send it.",
+      "Say which GPU model, driver version and kernel the node runs. The summary above has them.",
+      "Say what the node did after the fault: reset, reboot, drain, or nothing.",
+      "NVIDIA: run `nvidia-bug-report.sh` as root on the node and attach the archive. Run it before a reset or reboot if you can."
+    ]
+  }
+}
