@@ -10,11 +10,12 @@ use crate::actors::persist::{Persister, Publisher, spawn_persister};
 use crate::actors::supervisor::{Supervisor, join_bounded, record_stall, run_supervised};
 use crate::actors::{ActorCtx, ActorKind, Heartbeat, SharedTables, write_lock};
 use crate::bundle::{BundleWriter, Sweep};
-use crate::clock::{Clock, RealClock};
+use crate::clock::{Clock, RealClock, Stamp};
 use crate::config::{Config, ConfigError};
-use crate::core::engine::Engine;
+use crate::core::engine::{Engine, PmsgState};
 use crate::core::redact::Redactor;
 use crate::event::{Envelope, Event};
+use crate::export::Exports;
 use crate::fs::{FixtureFs, RealFs, RootFs};
 use crate::quarantine::{InFlight, Quarantine};
 use crate::scan::devices::{Majors, parse_proc_devices};
@@ -31,6 +32,7 @@ const STARTUP_NVIDIA_ACTOR: &str = "startup-nvidia";
 const SHUTDOWN_DRAIN_MS: u64 = 10_000;
 const PERSIST_EVERY_MS: u64 = 1000;
 const PERSISTER_JOIN_MS: u64 = 1000;
+const SHUTDOWN_HOOK_WAIT_MS: u64 = 5000;
 
 const ACTORS: [ActorKind; 7] = [
     ActorKind::Kmsg,
@@ -152,20 +154,49 @@ fn read_startup_nvidia(
     }
 }
 
-fn tick(engine: &mut Engine, clock: &dyn Clock, shared: &SharedTables) {
+fn tick(engine: &mut Engine, clock: &dyn Clock, shared: &SharedTables) -> PmsgState {
     let at = clock.now();
     engine.handle(Envelope {
         at,
         event: Event::Tick,
     });
-    shared.set_pmsg(engine.pmsg_state(at));
+    let state = engine.pmsg_state(at);
+    shared.set_pmsg(state.clone());
+    state
+}
+
+#[derive(Clone, Copy)]
+struct Pump<'a> {
+    publisher: Publisher<'a>,
+    exports: &'a Exports,
+}
+
+impl Pump<'_> {
+    fn handle(&self, engine: &mut Engine, envelope: Envelope) {
+        self.publisher.handle(engine, envelope);
+        self.exports.drain(engine);
+    }
+
+    fn tick(&self, engine: &mut Engine, clock: &dyn Clock) {
+        let state = tick(engine, clock, self.publisher.shared);
+        self.exports.drain(engine);
+        self.exports.publish(engine, &state);
+    }
+
+    fn shutdown(&self, engine: &mut Engine, at: Stamp) {
+        engine.shutdown(at);
+        self.exports.drain(engine);
+        let state = engine.pmsg_state(at);
+        self.exports
+            .finish(engine, &state, Duration::from_millis(SHUTDOWN_HOOK_WAIT_MS));
+    }
 }
 
 fn engine_loop(
     engine: &mut Engine,
     rx: &Receiver<Envelope>,
     clock: &dyn Clock,
-    publisher: Publisher<'_>,
+    pump: Pump<'_>,
     period: Duration,
     stop: &AtomicBool,
 ) {
@@ -174,7 +205,7 @@ fn engine_loop(
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_tick {
-            tick(engine, clock, publisher.shared);
+            pump.tick(engine, clock);
             next_tick += period;
             let after = Instant::now();
             if next_tick <= after {
@@ -184,7 +215,7 @@ fn engine_loop(
         }
         let wait = (next_tick - now).min(Duration::from_millis(STOP_POLL_MS));
         match rx.recv_timeout(wait) {
-            Ok(envelope) => publisher.handle(engine, envelope),
+            Ok(envelope) => pump.handle(engine, envelope),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if !disconnected {
@@ -200,13 +231,13 @@ fn engine_loop(
 fn drain_pending(
     engine: &mut Engine,
     rx: &Receiver<Envelope>,
-    publisher: Publisher<'_>,
+    pump: Pump<'_>,
     within: Duration,
 ) -> bool {
     let deadline = Instant::now() + within;
     loop {
         match rx.try_recv() {
-            Ok(envelope) => publisher.handle(engine, envelope),
+            Ok(envelope) => pump.handle(engine, envelope),
             Err(_) => return true,
         }
         if Instant::now() >= deadline {
@@ -219,7 +250,7 @@ fn wind_down(
     engine: &mut Engine,
     rx: &Receiver<Envelope>,
     clock: &dyn Clock,
-    publisher: Publisher<'_>,
+    pump: Pump<'_>,
     actor_stop: &AtomicBool,
     supervisor_thread: JoinHandle<()>,
     within: Duration,
@@ -228,7 +259,7 @@ fn wind_down(
     let deadline = Instant::now() + within;
     while !supervisor_thread.is_finished() && Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(JOIN_POLL_MS)) {
-            Ok(envelope) => publisher.handle(engine, envelope),
+            Ok(envelope) => pump.handle(engine, envelope),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -237,15 +268,10 @@ fn wind_down(
     if join_bounded(vec![supervisor_thread], left) > 0 {
         tracing::warn!("supervisor did not stop in time, leaving it behind");
     }
-    if !drain_pending(
-        engine,
-        rx,
-        publisher,
-        Duration::from_millis(SHUTDOWN_DRAIN_MS),
-    ) {
+    if !drain_pending(engine, rx, pump, Duration::from_millis(SHUTDOWN_DRAIN_MS)) {
         tracing::warn!("events still queued at stop, the cursor keeps them for the next start");
     }
-    engine.shutdown(clock.now());
+    pump.shutdown(engine, clock.now());
 }
 
 pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
@@ -279,6 +305,9 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
         quarantine.clone(),
         redactor,
     );
+    let exports =
+        Exports::new(&cfg, quarantine.clone(), &node.hostname).map_err(DaemonError::Spawn)?;
+    exports.publish(&engine, &engine.pmsg_state(clock.now()));
 
     let shared = Arc::new(SharedTables::new(
         read_majors(&*fs, &cfg),
@@ -335,17 +364,20 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
         "gpu-blackbox running"
     );
 
-    let publisher = Publisher {
-        shared: &shared,
-        cfg: &cfg,
+    let pump = Pump {
+        publisher: Publisher {
+            shared: &shared,
+            cfg: &cfg,
+        },
+        exports: &exports,
     };
-    engine_loop(&mut engine, &rx, &*clock, publisher, period, &stop);
+    engine_loop(&mut engine, &rx, &*clock, pump, period, &stop);
 
     wind_down(
         &mut engine,
         &rx,
         &*clock,
-        publisher,
+        pump,
         &actor_stop,
         supervisor_thread,
         Duration::from_millis(SUPERVISOR_JOIN_MS),
@@ -360,7 +392,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     use tempfile::TempDir;
 
@@ -371,11 +403,18 @@ mod tests {
         SharedTables::new(Majors::default(), "boot".to_string(), None)
     }
 
-    macro_rules! publisher {
+    fn test_exports() -> Exports {
+        Exports::new(&Config::default(), Quarantine::new(), "test-host").unwrap()
+    }
+
+    macro_rules! pump {
         () => {
-            Publisher {
-                shared: &test_shared(),
-                cfg: &Config::default(),
+            Pump {
+                publisher: Publisher {
+                    shared: &test_shared(),
+                    cfg: &Config::default(),
+                },
+                exports: &test_exports(),
             }
         };
     }
@@ -454,13 +493,17 @@ mod tests {
     }
 
     fn test_engine(state: &Path) -> Engine {
+        test_engine_with(state, Quarantine::new())
+    }
+
+    fn test_engine_with(state: &Path, quarantine: Quarantine) -> Engine {
         let fs: Arc<dyn RootFs> = Arc::new(FixtureFs::new(basic_root()));
         let cfg = Config::default();
         let node = read_node(&*fs);
         let environment = build_environment(&*fs, None, &cfg, crate::VERSION);
         let writer = BundleWriter::new(state.to_path_buf(), &cfg).unwrap();
         let redactor = Redactor::new(&cfg).unwrap();
-        Engine::new(cfg, node, environment, writer, Quarantine::new(), redactor)
+        Engine::new(cfg, node, environment, writer, quarantine, redactor)
     }
 
     fn xid79_envelope(seq: u64) -> Envelope {
@@ -509,7 +552,7 @@ mod tests {
             &mut engine,
             &rx,
             &RealClock,
-            publisher!(),
+            pump!(),
             &actor_stop,
             late_actor,
             Duration::from_secs(5),
@@ -547,7 +590,7 @@ mod tests {
                 &mut engine,
                 &rx,
                 &RealClock,
-                publisher!(),
+                pump!(),
                 &actor_stop,
                 stuck,
                 Duration::from_millis(300),
@@ -583,14 +626,18 @@ mod tests {
         tx.send(xid79_envelope(10_051)).unwrap();
         let shared = test_shared();
         let cfg = Config::default();
-        let publisher = Publisher {
-            shared: &shared,
-            cfg: &cfg,
+        let exports = test_exports();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
         };
         assert!(drain_pending(
             &mut engine,
             &rx,
-            publisher,
+            pump,
             Duration::from_secs(60)
         ));
         engine.shutdown(RealClock.now());
@@ -610,11 +657,15 @@ mod tests {
         }
         let shared = test_shared();
         let cfg = Config::default();
-        let publisher = Publisher {
-            shared: &shared,
-            cfg: &cfg,
+        let exports = test_exports();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
         };
-        assert!(!drain_pending(&mut engine, &rx, publisher, Duration::ZERO));
+        assert!(!drain_pending(&mut engine, &rx, pump, Duration::ZERO));
         assert_eq!(shared.progress.last_handled(), Some(1));
         assert_eq!(rx.try_iter().count(), 49);
     }
@@ -664,7 +715,7 @@ mod tests {
             &mut engine,
             &rx,
             &RealClock,
-            publisher!(),
+            pump!(),
             &AtomicBool::new(false),
             done,
             Duration::from_secs(10),
@@ -746,11 +797,15 @@ mod tests {
             })
         };
         let cfg = Config::default();
-        let publisher = Publisher {
-            shared: &shared,
-            cfg: &cfg,
+        let exports = test_exports();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
         };
-        engine_loop(engine, rx, &RealClock, publisher, period, &stop);
+        engine_loop(engine, rx, &RealClock, pump, period, &stop);
         stopper.join().unwrap();
     }
 
@@ -802,5 +857,205 @@ mod tests {
             Err(DaemonError::Io { .. })
         ));
         assert!(open_fs(&o, None).is_ok());
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn read_or_empty(path: &Path) -> String {
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn incident_events_reach_the_hook_with_the_incident_fields() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let out = dir.path().join("events.txt");
+        let script = dir.path().join("hook.sh");
+        fs::write(
+            &script,
+            "echo \"$GBB_EVENT $GBB_INCIDENT_ID $GBB_KIND $GBB_CODE $GBB_GPU $GBB_HOSTNAME\" >> \"$1\"\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            on_incident: vec![
+                "/bin/sh".to_string(),
+                script.to_string_lossy().into_owned(),
+                out.to_string_lossy().into_owned(),
+            ],
+            ..Config::default()
+        };
+        let exports = Exports::new(&cfg, Quarantine::new(), "gpu-node-e2e").unwrap();
+        let shared = test_shared();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
+        };
+        let mut engine = test_engine(&state);
+        pump.handle(&mut engine, xid79_envelope(7));
+        pump.shutdown(&mut engine, RealClock.now());
+        let id = incident_files(&state)[0]["incident_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let text = fs::read_to_string(&out).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec![
+                format!("closed {id} nvidia_xid 79 0000:03:00.0 gpu-node-e2e"),
+                format!("opened {id} nvidia_xid 79 0000:03:00.0 gpu-node-e2e"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hook_that_never_ends_does_not_slow_the_engine() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            on_incident: vec!["/bin/sleep".to_string(), "60".to_string()],
+            on_incident_timeout_seconds: 120,
+            ..Config::default()
+        };
+        let exports = Exports::new(&cfg, Quarantine::new(), "h").unwrap();
+        let shared = test_shared();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
+        };
+        let mut engine = test_engine(&dir.path().join("state"));
+        let started = Instant::now();
+        pump.handle(&mut engine, xid79_envelope(7));
+        for _ in 0..5 {
+            pump.tick(&mut engine, &RealClock);
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(incident_files(&dir.path().join("state")).len(), 1);
+        let state = engine.pmsg_state(RealClock.now());
+        exports.finish(&engine, &state, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn every_tick_rewrites_the_metrics_file_and_shutdown_leaves_the_final_state() {
+        let dir = TempDir::new().unwrap();
+        let prom = dir.path().join("gpu_blackbox.prom");
+        let quarantine = Quarantine::new();
+        let cfg = Config {
+            metrics_textfile: Some(prom.clone()),
+            ..Config::default()
+        };
+        let exports = Exports::new(&cfg, quarantine.clone(), "h").unwrap();
+        let shared = test_shared();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
+        };
+        let mut engine = test_engine_with(&dir.path().join("state"), quarantine);
+        pump.tick(&mut engine, &RealClock);
+        wait_until("the first metrics file", || {
+            read_or_empty(&prom).contains("gpu_blackbox_incident_open 0\n")
+        });
+        assert!(!read_or_empty(&prom).contains("gpu_blackbox_incidents_total"));
+        pump.handle(&mut engine, xid79_envelope(7));
+        pump.tick(&mut engine, &RealClock);
+        wait_until("the incident in the metrics file", || {
+            read_or_empty(&prom).contains("gpu_blackbox_incident_open 1\n")
+        });
+        let text = read_or_empty(&prom);
+        assert!(
+            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\"} 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("gpu_blackbox_quarantined_gpus 1\n"), "{text}");
+        assert!(
+            text.contains("gpu_blackbox_last_incident_timestamp_seconds "),
+            "{text}"
+        );
+        pump.shutdown(&mut engine, RealClock.now());
+        let text = read_or_empty(&prom);
+        assert!(text.contains("gpu_blackbox_incident_open 0\n"), "{text}");
+        assert!(text.contains("gpu_blackbox_incidents_total{"), "{text}");
+    }
+
+    #[test]
+    fn a_metrics_path_that_cannot_be_written_never_stops_the_engine() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            metrics_textfile: Some(dir.path().join("absent").join("m.prom")),
+            ..Config::default()
+        };
+        let exports = Exports::new(&cfg, Quarantine::new(), "h").unwrap();
+        let shared = test_shared();
+        let pump = Pump {
+            publisher: Publisher {
+                shared: &shared,
+                cfg: &cfg,
+            },
+            exports: &exports,
+        };
+        let state = dir.path().join("state");
+        let mut engine = test_engine(&state);
+        pump.handle(&mut engine, xid79_envelope(7));
+        for _ in 0..3 {
+            pump.tick(&mut engine, &RealClock);
+        }
+        pump.shutdown(&mut engine, RealClock.now());
+        assert_eq!(incident_files(&state).len(), 1);
+    }
+
+    #[test]
+    fn run_writes_the_metrics_file_at_start_and_at_stop() {
+        let dir = TempDir::new().unwrap();
+        let prom = dir.path().join("out.prom");
+        let config = dir.path().join("c.toml");
+        fs::write(
+            &config,
+            format!(
+                "nvml_lib = '/nonexistent.so'\nmetrics_textfile = '{}'\n",
+                prom.display()
+            ),
+        )
+        .unwrap();
+        let mut o = opts(basic_root(), dir.path().join("state"), dir.path());
+        o.config = Some(config);
+        run(o, Arc::new(AtomicBool::new(true))).unwrap();
+        let text = fs::read_to_string(&prom).unwrap();
+        assert!(text.contains("gpu_blackbox_incident_open 0\n"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "gpu_blackbox_build_info{{version=\"{}\"}} 1\n",
+                crate::VERSION
+            )),
+            "{text}"
+        );
+        let mode = fs::metadata(&prom).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[test]
+    fn an_invalid_hook_config_stops_the_daemon_before_it_starts() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("c.toml");
+        fs::write(&config, "on_incident = [\"\"]\n").unwrap();
+        let mut o = opts(basic_root(), dir.path().join("state"), dir.path());
+        o.config = Some(config);
+        let err = run(o, Arc::new(AtomicBool::new(true))).unwrap_err();
+        assert!(matches!(err, DaemonError::Config(_)), "{err}");
+        assert!(!dir.path().join("state").exists());
     }
 }

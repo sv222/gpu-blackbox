@@ -1,10 +1,25 @@
+pub mod hook;
+pub mod metrics;
+
+use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::classify::TriggerKind;
 use crate::clock::Stamp;
+use crate::config::Config;
+use crate::core::engine::{Engine, PmsgState};
+use crate::quarantine::{Quarantine, Target};
 use crate::schema::v1::Incident;
+use hook::HookRunner;
+use metrics::{Sample, TextfileWriter};
 
+const KNOWN_SOURCES: [&str; 3] = ["kmsg", "nvml", "pmsg"];
+const SOURCE_DOWN: &str = "unavailable";
 const UNKNOWN_KIND: &str = "unknown";
+const TEXTFILE_FLUSH_MS: u64 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
@@ -68,9 +83,169 @@ fn kind_tag(kind: &TriggerKind) -> String {
         .unwrap_or_else(|| UNKNOWN_KIND.to_string())
 }
 
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct Tally {
+    incidents: BTreeMap<(String, Option<u32>), u64>,
+    last_opened_unix_s: Option<i64>,
+}
+
+impl Tally {
+    fn record(&mut self, event: &IncidentEvent) {
+        if event.event != EventKind::Opened {
+            return;
+        }
+        *self
+            .incidents
+            .entry((event.kind.clone(), event.code))
+            .or_insert(0) += 1;
+        self.last_opened_unix_s = Some(event.at.wall_ms.div_euclid(1000));
+    }
+}
+
+pub struct Exports {
+    quarantine: Quarantine,
+    hostname: String,
+    hooks: Option<HookRunner>,
+    textfile: Option<TextfileWriter>,
+    tally: Mutex<Tally>,
+}
+
+impl Exports {
+    pub fn new(cfg: &Config, quarantine: Quarantine, hostname: &str) -> io::Result<Exports> {
+        let textfile = match &cfg.metrics_textfile {
+            Some(path) => Some(TextfileWriter::spawn(path.clone())?),
+            None => None,
+        };
+        let hooks = HookRunner::new(
+            cfg.on_incident.clone(),
+            Duration::from_secs(cfg.on_incident_timeout_seconds),
+        );
+        Ok(Exports {
+            quarantine,
+            hostname: hostname.to_string(),
+            hooks,
+            textfile,
+            tally: Mutex::new(Tally::default()),
+        })
+    }
+
+    pub fn drain(&self, engine: &mut Engine) {
+        for event in engine.take_events() {
+            locked(&self.tally).record(&event);
+            if let Some(hooks) = &self.hooks {
+                hooks.dispatch(&event, &self.hostname);
+            }
+        }
+    }
+
+    pub fn publish(&self, engine: &Engine, state: &PmsgState) {
+        if let Some(textfile) = &self.textfile {
+            textfile.submit(self.render(engine, state));
+        }
+    }
+
+    pub fn finish(&self, engine: &Engine, state: &PmsgState, hook_grace: Duration) {
+        if let Some(textfile) = &self.textfile {
+            textfile.finish(
+                self.render(engine, state),
+                Duration::from_millis(TEXTFILE_FLUSH_MS),
+            );
+        }
+        if let Some(hooks) = &self.hooks {
+            hooks.finish(hook_grace);
+        }
+    }
+
+    fn render(&self, engine: &Engine, state: &PmsgState) -> String {
+        let quarantined_gpus = self
+            .quarantine
+            .snapshot()
+            .into_iter()
+            .filter(|(target, _)| matches!(target, Target::Gpu(_)))
+            .count();
+        let mut sources: BTreeMap<String, bool> = KNOWN_SOURCES
+            .iter()
+            .map(|name| ((*name).to_string(), true))
+            .collect();
+        for source in engine.sources() {
+            sources.insert(source.name, source.state != SOURCE_DOWN);
+        }
+        let sources: Vec<(String, bool)> = sources.into_iter().collect();
+        let tally = locked(&self.tally);
+        metrics::render(&Sample {
+            version: crate::VERSION,
+            incidents: &tally.incidents,
+            incident_open: !state.open_incident.is_empty(),
+            last_incident_unix_s: tally.last_opened_unix_s,
+            quarantined_gpus,
+            sources: &sources,
+            warnings: u64::from(state.warnings),
+            bundle_write_failures: engine.bundle_write_failures(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opened(kind: &str, code: Option<u32>, wall_ms: i64) -> IncidentEvent {
+        IncidentEvent {
+            event: EventKind::Opened,
+            incident_id: "id".to_string(),
+            bundle_dir: PathBuf::from("/x"),
+            kind: kind.to_string(),
+            code,
+            gpu: None,
+            container_id: None,
+            pod_uid: None,
+            at: Stamp {
+                mono_us: 0,
+                wall_ms,
+            },
+        }
+    }
+
+    #[test]
+    fn nothing_is_enabled_by_default() {
+        let exports = Exports::new(&Config::default(), Quarantine::new(), "h").unwrap();
+        assert!(exports.hooks.is_none());
+        assert!(exports.textfile.is_none());
+    }
+
+    #[test]
+    fn a_hook_and_a_textfile_are_enabled_only_by_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            metrics_textfile: Some(dir.path().join("m.prom")),
+            on_incident: vec!["/bin/true".to_string()],
+            ..Config::default()
+        };
+        let exports = Exports::new(&cfg, Quarantine::new(), "h").unwrap();
+        assert!(exports.hooks.is_some());
+        assert!(exports.textfile.is_some());
+    }
+
+    #[test]
+    fn the_tally_counts_opened_events_by_kind_and_code() {
+        let mut tally = Tally::default();
+        tally.record(&opened("nvidia_xid", Some(79), 1_700_000_000_999));
+        tally.record(&opened("nvidia_xid", Some(79), 1_700_000_005_000));
+        tally.record(&opened("nvidia_xid", Some(45), 1_700_000_003_000));
+        tally.record(&opened("amd_ring_timeout", None, 1_700_000_004_000));
+        let mut closed = opened("nvidia_xid", Some(79), 1_800_000_000_000);
+        closed.event = EventKind::Closed;
+        tally.record(&closed);
+        assert_eq!(tally.incidents.len(), 3);
+        assert_eq!(tally.incidents[&("nvidia_xid".to_string(), Some(79))], 2);
+        assert_eq!(tally.incidents[&("nvidia_xid".to_string(), Some(45))], 1);
+        assert_eq!(tally.incidents[&("amd_ring_timeout".to_string(), None)], 1);
+        assert_eq!(tally.last_opened_unix_s, Some(1_700_000_004));
+    }
 
     #[test]
     fn the_kind_label_is_the_trigger_tag_used_in_the_bundle() {
