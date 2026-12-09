@@ -429,7 +429,13 @@ mod tests {
         let env: std::collections::BTreeMap<&str, OsString> =
             env_of(&bare_event(), "h").into_iter().collect();
         assert_eq!(env["GBB_EVENT"], "closed");
-        for key in ["GBB_CODE", "GBB_GPU", "GBB_POD_UID", "GBB_CONTAINER_ID", "GBB_SLURM_JOB_ID"] {
+        for key in [
+            "GBB_CODE",
+            "GBB_GPU",
+            "GBB_POD_UID",
+            "GBB_CONTAINER_ID",
+            "GBB_SLURM_JOB_ID",
+        ] {
             assert_eq!(env[key], "", "{key}");
         }
     }

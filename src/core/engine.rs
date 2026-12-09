@@ -3957,6 +3957,7 @@ mod tests {
             pod_uid: Some("1a2b3c4d-5e6f".into()),
             qos: None,
             cgroup_path: "/kubepods/pod1a2b3c4d".into(),
+            ..ContainerRef::default()
         };
         h.send(Event::Proc(snapshot_of(vec![holder])));
         h.ticks(2);
