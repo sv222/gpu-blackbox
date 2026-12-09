@@ -204,6 +204,7 @@ scenario_tests! {
     restart_same_boot => "restart-same-boot",
     container_renamed_dev => "container-renamed-dev",
     cgroup_v1 => "cgroup-v1",
+    slurm_job => "slurm-job",
 }
 
 #[test]
@@ -594,6 +595,88 @@ fn cgroup_v1_paths_give_pod_uid_and_container_id() {
         docker["container_id"],
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
     );
+}
+
+#[test]
+fn slurm_job_candidate_has_job_fields_and_allowlisted_redacted_env() {
+    let out = replay("slurm-job");
+    let incident = only_incident(out.path());
+    assert_eq!(candidates(&incident).len(), 1);
+    let c = candidate(&incident, 6100);
+    assert_eq!(c["confidence"], "correlation");
+    assert_eq!(c["slurm_job_id"], "4711");
+    assert_eq!(c["slurm_step"], "0");
+    assert!(c.get("slurm_uid").is_none());
+    assert!(c["pod_uid"].is_null());
+    assert_eq!(
+        c["env"],
+        serde_json::json!({
+            "API_TOKEN": "<redacted>",
+            "CUDA_VISIBLE_DEVICES": "0",
+            "LOCAL_RANK": "0",
+            "NCCL_DEBUG_FILE": "/home/<redacted>/nccl/%h.%p.log",
+            "RANK": "2",
+            "SLURM_JOB_ID": "4711",
+            "SLURM_PROCID": "2",
+            "WORLD_SIZE": "8"
+        })
+    );
+    let id = incident["incident_id"].as_str().unwrap();
+    let dir = incident_dir(out.path(), id);
+    let ring = jsonl(&dir.join("ring.jsonl"));
+    let scanned = ring[0]["procs"]["data"]["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pid"] == 6100)
+        .unwrap();
+    assert_eq!(scanned["container"]["slurm_job_id"], "4711");
+    assert_eq!(scanned["env"]["API_TOKEN"], "<redacted>");
+    assert_eq!(scanned["env"]["RANK"], "2");
+}
+
+#[test]
+fn slurm_job_bundle_never_holds_secrets_or_unlisted_env() {
+    let out = replay("slurm-job");
+    for (name, bytes) in collect(out.path()) {
+        let text = String::from_utf8_lossy(&bytes);
+        for needle in ["tok-1234567890", "hunter2", "s3cr3t-value", "/usr/bin:/bin"] {
+            assert!(!text.contains(needle), "{name} holds {needle}");
+        }
+    }
+}
+
+#[test]
+fn slurm_job_reads_environ_only_for_gpu_holders() {
+    let out = replay("slurm-job");
+    let paths: Vec<String> = access_lines(out.path())
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        paths.contains(&"/proc/6100/environ".to_string()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"/proc/6200/environ".to_string()),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.contains(&"/proc/6300/environ".to_string()),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn default_config_never_reads_environ() {
+    for name in ["xid79-single", "cgroup-v1", "mps", "container-renamed-dev"] {
+        let out = replay(name);
+        let paths: Vec<String> = access_lines(out.path())
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert!(!paths.iter().any(|p| p.contains("environ")), "{name}");
+    }
 }
 
 fn write_scenario(toml: &str, kmsg: &str) -> TempDir {

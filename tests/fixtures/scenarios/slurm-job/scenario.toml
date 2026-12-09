@@ -1,0 +1,20 @@
+boot_id = "5e8b3a71-0000-4000-8000-000000000014"
+start_wall_ms = 1765180800000
+period_ms = 5000
+config = "config.toml"
+
+[[step]]
+at_ms = 0
+snapshot = "roots/node"
+
+[[step]]
+at_ms = 12000
+kmsg = "kmsg/xid79.txt"
+
+[[step]]
+at_ms = 12500
+nvml = { device = "0000:3b:00.0", event = "xid", code = 79 }
+
+[[step]]
+at_ms = 120000
+end = true

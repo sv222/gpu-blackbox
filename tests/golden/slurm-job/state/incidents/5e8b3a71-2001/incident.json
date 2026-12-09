@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "incident_id": "5e8b3a71-2001",
+  "status": "closed",
+  "pinned": true,
+  "related_to": null,
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 12000000,
+    "wall_ms": 1765180812000
+  },
+  "closed_at": {
+    "mono_us": 25000000,
+    "wall_ms": 1765180825000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "5e8b3a71-0000-4000-8000-000000000014",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
+      "code": 79,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg",
+        "nvml"
+      ],
+      "kmsg_seq": 2001,
+      "kmsg_ts_usec": 11998120,
+      "received_at": {
+        "mono_us": 12000000,
+        "wall_ms": 1765180812000
+      },
+      "event_time_us": 11998120,
+      "backfilled": false,
+      "raw": [
+        "4,2001,11998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus.",
+        "nvml nvidia_xid:79"
+      ]
+    }
+  ],
+  "windows": {
+    "pre_count": 3,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 0,
+      "wall_ms": 1765180800000
+    },
+    "last_at": {
+      "mono_us": 25000000,
+      "wall_ms": 1765180825000
+    }
+  },
+  "attribution": {
+    "candidates": [
+      {
+        "pid": 6100,
+        "comm": "python",
+        "cmdline": [
+          "/home/<redacted>/venv/bin/python"
+        ],
+        "env": {
+          "API_TOKEN": "<redacted>",
+          "CUDA_VISIBLE_DEVICES": "0",
+          "LOCAL_RANK": "0",
+          "NCCL_DEBUG_FILE": "/home/<redacted>/nccl/%h.%p.log",
+          "RANK": "2",
+          "SLURM_JOB_ID": "4711",
+          "SLURM_PROCID": "2",
+          "WORLD_SIZE": "8"
+        },
+        "container_id": null,
+        "pod_uid": null,
+        "slurm_job_id": "4711",
+        "slurm_step": "0",
+        "gpu_bdf": "0000:3b:00.0",
+        "vram_bytes": null,
+        "engines": null,
+        "confidence": "correlation",
+        "via_mps": false,
+        "first_seen": {
+          "mono_us": 0,
+          "wall_ms": 1765180800000
+        },
+        "last_seen": {
+          "mono_us": 10000000,
+          "wall_ms": 1765180810000
+        },
+        "exited_before_trigger": false
+      }
+    ],
+    "unattributed": []
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 20
+      },
+      {
+        "rule": "secret_arg",
+        "count": 7
+      }
+    ],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 526
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 78
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 11488
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+env_allowlist = [
+  "RANK",
+  "LOCAL_RANK",
+  "WORLD_SIZE",
+  "SLURM_JOB_ID",
+  "SLURM_PROCID",
+  "CUDA_VISIBLE_DEVICES",
+  "NCCL_DEBUG_FILE",
+  "API_TOKEN",
+  "MISSING_KEY",
+]
