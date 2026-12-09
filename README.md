@@ -1,14 +1,30 @@
 # gpu-blackbox
 
-A flight recorder for GPUs. It records what happened when a GPU fails on a Linux node: NVIDIA Xid errors such as Xid 79 (GPU fallen off the bus), uncorrectable ECC errors, AMD ring timeouts, Intel GPU hangs and fatal PCIe AER errors. It shows which process and which container held the GPU.
+Flight recorder for teams that run Linux GPU nodes: saves who held the GPU when it faulted.
 
-It is a small Linux daemon. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
+gpu-blackbox is a small daemon for NVIDIA, AMD and Intel GPUs. It keeps recent node snapshots in memory and, when the kernel reports a GPU fault, writes an evidence bundle to disk.
 
-Version 0.0.1. Linux only. Vendors: NVIDIA, AMD, Intel (kernel log triggers).
+![Terminal recording: gpu-blackbox replays an Xid 79 fault and names the process and container that held the GPU](docs/demo.gif)
+
+Install on Linux x86_64 (other CPUs: see [Install](#install)):
+
+```
+curl -fsSL https://github.com/sv222/gpu-blackbox/releases/latest/download/gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz | tar -xz && sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
+```
+
+Try it with no GPU and no root, from the unpacked directory ([details](#try-it-without-a-gpu)):
+
+```
+cd gpu-blackbox-x86_64-unknown-linux-gnu && gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
+```
+
+Version 0.0.1. Linux only.
 
 ## Why
 
 A GPU fault leaves one kernel line and no culprit. The usual fix is a reboot or a power cycle, and that destroys the state. gpu-blackbox records the state before the fault and saves it when the fault happens. The bundle is what you attach to a vendor ticket or a postmortem.
+
+It reacts to NVIDIA Xid errors such as Xid 79 (GPU fallen off the bus), uncorrectable ECC errors, AMD ring timeouts, Intel GPU hangs and fatal PCIe AER errors. It shows which process and which container held the GPU.
 
 What it records:
 
@@ -17,17 +33,61 @@ What it records:
 - AMD state: DRM fdinfo and RAS counters.
 - The raw kernel lines around the fault.
 
-It never asks a faulted GPU for data after the fault. See [Limits](#limits).
+It does not query a GPU while that GPU is quarantined after a fault. Some faults do not quarantine the GPU. See [Limits](#limits).
+
+## Try it without a GPU
+
+You need a Linux machine. You do not need a GPU or root. The `replay` command runs the daemon logic on a recorded scenario: kernel log lines and a fake `/proc` tree. It writes the bundle that the daemon would write.
+
+The release tarball has 13 scenarios under `examples/scenarios/`. Run this from the unpacked directory:
+
+```
+gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
+ls /tmp/gbb-demo/state/incidents/*/
+jq '.attribution.candidates[0] | {pid, comm, container_id, pod_uid, confidence}' /tmp/gbb-demo/state/incidents/*/incident.json
+```
+
+`replay` prints nothing on success. It writes `<out>/state/incidents/<id>/` (the same layout as a real state dir) and `<out>/access.log`. A second run with the same `--out` replaces the earlier output. Without `jq`, open `incident.json` in an editor.
+
+- [`examples/README.md`](examples/README.md) lists the scenarios and what each one shows.
+- To see a bundle without any download, open the sample on GitHub: [`tests/golden/xid79-single/state/incidents/6f1c2a9e-2001/`](https://github.com/sv222/gpu-blackbox/tree/main/tests/golden/xid79-single/state/incidents/6f1c2a9e-2001/).
+
+The scenarios live in `tests/fixtures/scenarios/` in this repository. The tarball has a copy.
 
 ## Install
 
-1. Download the release tarball for your CPU (`x86_64` or `aarch64`) and the `SHA256SUMS` file from the releases page.
-2. Check the checksum: `sha256sum -c SHA256SUMS --ignore-missing`.
-3. Unpack it and copy `gpu-blackbox` to a directory on `PATH`, for example `/usr/local/bin`.
+Release assets have the same names for every version. Use the file for your CPU: `x86_64` or `aarch64`.
+
+The one-line install is at the top of this page. To check the download before you install:
+
+```
+base=https://github.com/sv222/gpu-blackbox/releases/latest/download
+curl -fsSLO $base/gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO $base/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz
+sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
+```
+
+For `aarch64`, use `gpu-blackbox-aarch64-unknown-linux-gnu` in each name. The tarball unpacks to one directory with `gpu-blackbox`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md`, `CHANGELOG.md` and `examples/`.
+
+### Build from source
+
+You need Rust 1.100 or newer.
+
+```
+git clone https://github.com/sv222/gpu-blackbox
+cd gpu-blackbox
+cargo build --release --locked
+```
+
+The binary is `target/release/gpu-blackbox`.
+
+### Requirements
 
 The binary is dynamically linked against glibc only. It is built for a glibc 2.28 baseline (RHEL 8 era). It needs Linux kernel 4.18 or newer, with cgroup v1, hybrid or v2. NVML is loaded at run time with `dlopen` if the library is found. If it is not found, the daemon works with kernel log sources only.
 
-Run it as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. There is no systemd unit or container image in 0.0.1.
+Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. There is no systemd unit or container image in 0.0.1. `replay` needs no root.
 
 ## First run: doctor
 
@@ -90,7 +150,7 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `max_total_bytes` | 1073741824 | Total cap for all bundles. |
 | `max_devcd_bytes` | 16777216 | Cap for one devcoredump attachment. |
 | `read_cap_bytes` | 65536 | Cap for each file read. |
-| `cmdline_policy` | `"argv0"` | `argv0`, `full` or `none`. See [Privacy](#privacy). |
+| `cmdline_policy` | `"argv0"` | `argv0`, `full` or `none`. See [Data and privacy](#data-and-privacy). |
 | `redact_home` | true | Replace `/home/<user>` with `/home/<redacted>`. |
 | `redact_extra` | `[]` | Extra regexes to redact. |
 | `nvml_lib` | none | Path to `libnvidia-ml.so` if it is not on the default search path. |
@@ -133,7 +193,8 @@ Each incident gets a directory under the state dir:
 
 The bundle is written when the incident opens. While it is open, it is rewritten at most once per tick. It is written again when the incident closes. An incident left open by a crash is marked `interrupted` at the next start.
 
-The `incident.json` of the test scenario `xid79-single` (one Xid 79, seen by kmsg and NVML):
+<details>
+<summary>Sample <code>incident.json</code> of the test scenario <code>xid79-single</code> (one Xid 79, seen by kmsg and NVML)</summary>
 
 ```json
 {
@@ -263,6 +324,8 @@ The `incident.json` of the test scenario `xid79-single` (one Xid 79, seen by kms
 }
 ```
 
+</details>
+
 The full field list is in [`docs/schema-v1.md`](docs/schema-v1.md). The machine-readable schema is [`docs/schema/incident-v1.json`](docs/schema/incident-v1.json).
 
 ## Triggers
@@ -332,14 +395,22 @@ Read this before you trust a bundle.
 - Silent hangs are not detected. If the kernel prints no line and no counter changes, there is no trigger.
 - A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind at one time. A thread that returns later gives its place back. An actor panic restarts the actor up to 3 times. If a left-behind thread blocks process teardown, the daemon does not hide that.
 - NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
+- If a bundle write fails (disk full, read-only file system), the daemon logs one `error` line per incident. The line names the path and the OS error. The incident stays dirty and the write is retried on every tick. A closed incident whose last write failed stays in memory and is retried on every tick. At most 8 such closed incidents wait. When a 9th arrives, the oldest is dropped with an `error` log line. When a write works again, one `info` line says the bundle was written.
 - The `snapshot` command has no stall guard. It can hang on a wedged driver. Use the daemon (`run`) on nodes you suspect. Its output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
-- The GPU is not queried after a fault. A quarantined GPU shows `skipped: quarantined` for driver data. After a trigger, the bundle only has what the ring already held.
+- The daemon does not query a GPU while that GPU is quarantined. With the default policy:
+  - Xid 79, 119, 120 and 154 (scope `boot`): no queries until reboot.
+  - Xid 48, 62, 63, 64, 74, 92, 94 and 95 (scope `incident`): no queries until the incident closes.
+  - Xid 13, 31, 43, 45 and 61 (scope `none`): there is no quarantine, so the GPU is queried as usual. These are application-level faults and the GPU is usually fine.
+  - AMD and Intel faults, and fatal PCIe AER, have their own scopes. See [Triggers](#triggers).
+  - A quarantined GPU shows `skipped: quarantined` for driver data. For such a GPU, the bundle only has what the ring already held. The one read that can still happen is the devcoredump data, as described under [Triggers](#triggers).
 - The time of a kernel record is kernel time since boot. It is not converted to wall time. Both are stored.
-- Masking of secrets in `cmdline` has gaps. See [Privacy](#privacy).
+- Masking of secrets in `cmdline` has gaps. See [Data and privacy](#data-and-privacy).
 - An override in `[policy] xid_quarantine` only works for a code that is also in `trigger_xids`.
 
-## Privacy
+## Data and privacy
+
+### What is stored
 
 - `environ` is never read.
 - `cmdline` default is `argv0`: only the program path is stored. With `full`, the value of a flag is masked when the flag name contains token, secret, password, passwd, key or credential (`--token X`, `--api-key=X`). The same holds for `KEY=VALUE` pairs and `--env=KEY=VALUE`. URL passwords (`https://user:pass@host`) and `Authorization` or `X-` secret header values are masked too. The rules also run inside a `sh -c` string. With `none`, no command line is stored.
@@ -348,7 +419,33 @@ Read this before you trust a bundle.
 - `collection.redacted[]` in `incident.json` lists each rule that was applied and how many times.
 - A bundle still holds host names, process names and raw kernel lines. Check it before you share it.
 
-Limits of secret masking under the `full` policy:
+### Where data lives and who can read it
+
+- The daemon writes bundles only under the state dir. The default is `/var/lib/gpu-blackbox`. Change it with `--state-dir`. The layout is shown in [What a bundle contains](#what-a-bundle-contains).
+- The daemon creates the state dir and every directory under it with mode `0700`. It creates every file it writes with mode `0600`. This does not depend on the umask. An existing state dir keeps its mode, so the daemon does not change it. In practice, only root can read a bundle.
+- If the pstore pmsg device can be opened (`pmsg_path`, default `/dev/pmsg0`), the daemon also appends short status lines to it. A line has 8 characters of the boot id, a counter, a time, the state of each GPU, the id of the open incident and a warning count. It has no process data. The mode of that device is set by the system, not by the daemon.
+- The daemon makes no network calls and opens no listener. It reads local files and the kernel log, and writes the files above. Logs go to stderr.
+- `GBB_ACCESS_LOG` is a test hook. It is off by default. It only has an effect together with the hidden `--fixture-fs` test option, which reads a fixture tree under `--root` instead of the real system. Then the daemon writes one numbered line per file access to the path in the variable, and the file is emptied at start. A normal run ignores it. The tests use it to check that the daemon does not read a quarantined GPU.
+
+### Delete stored data
+
+Stop the daemon before you delete (send SIGTERM). A running daemon can write a bundle again.
+
+```
+sudo rm -rf /var/lib/gpu-blackbox/incidents/<incident_id>
+sudo rm -rf /var/lib/gpu-blackbox
+```
+
+The command with `incidents/<incident_id>` removes one bundle. The other command removes all stored data. The daemon creates the state dir again at the next start. What removal changes:
+
+- Removing a bundle does not stop the daemon from seeing new faults. A later fault of the same kind on the same GPU opens a new incident, because the earlier bundle is gone.
+- `kmsg-cursor.json` records the last kernel log record that the daemon handled in this boot. If you remove it, the next start has no cursor. The daemon then reads the old records still in the kernel log as backfill, up to `max_backfill_incidents`. A fault that is still in `dmesg` can make a new bundle with `backfilled: true` and no pre-fault data. If you remove only a bundle and keep the cursor, that fault does not come back. After a reboot, the cursor of the old boot is ignored.
+- `devcd-handled.json` lists the devcoredump entries that the daemon has handled in this boot. If you remove it, entries that are still in `/sys/class/devcoredump` are handled again at the next start.
+- At start, the daemon restores `boot` and `until_recovery` quarantines from the bundles of the current boot. If you remove such a bundle, the quarantine is gone after a restart. The daemon may then query a GPU that faulted earlier in the same boot.
+- Removing `suppressed.jsonl` only removes the record of suppressed triggers.
+
+### Limits of secret masking under the `full` policy
+
 
 - The default `argv0` policy keeps only `argv[0]`, so it has none of the gaps below. Use `full` only when you need the arguments.
 - Short flags with a secret are not masked: `mysql -pSECRET`, `curl -u user:pass`.
@@ -366,4 +463,12 @@ Limits of secret masking under the `full` policy:
 
 ## License
 
-MIT OR Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+gpu-blackbox is dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). You can choose either one.
+
+Why two licenses: it is the usual choice for Rust projects. Apache-2.0 gives a patent grant. MIT works with GPLv2 code, which Apache-2.0 does not.
+
+There is no paid plan and no open-core split. All of it is under `MIT OR Apache-2.0`.
+
+### Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
