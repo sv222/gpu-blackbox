@@ -33,7 +33,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 ### Fixed
 
 - A failed bundle write (full or read-only disk) no longer loses the incident. The daemon logs one error with the bundle path, keeps the incident in memory and retries on every tick. Up to 8 closed incidents wait; the oldest is dropped with an error log line.
-- `snapshot` and `doctor` stop after `--timeout SECONDS` (default 30) when a GPU driver read is stuck. `snapshot` prints an error and exits with code 3. `doctor` shows the stuck check as failed, runs the other checks and exits with code 3.
+- `snapshot` and `doctor` stop after `--timeout SECONDS` (default 30) when a GPU driver read is stuck. `snapshot` prints an error and exits with code 3. `doctor` shows the stuck check as failed, marks the checks that have no time left as not run, and exits with code 3.
 - CI fuzzing builds for the gnu target.
 
 ## [0.0.1] - 2026-12-08

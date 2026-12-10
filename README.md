@@ -174,9 +174,9 @@ The exit code is 0 if `kmsg` works, and 1 if not. Other failed checks are normal
 
 ### Stuck driver reads
 
-A wedged GPU driver can block a read of `/proc/driver/nvidia` or an NVML call for ever. `doctor` runs each check on its own thread. `--timeout SECONDS` (default 30) is the total time for all checks. Each check gets the time that is left, but at least 1 second.
+A wedged GPU driver can block a read of `/proc/driver/nvidia` or an NVML call for ever. `doctor` runs each check on its own thread. `--timeout SECONDS` (default 30) is the total time for all checks. Each check gets the time that is left. When no time is left, the checks that have not started are not run.
 
-A check that does not finish is shown as failed, with the detail `timed out (driver read stuck)` and the fix `check dmesg for GPU errors; the driver may need a reset`. The other checks still run. If any check timed out, the exit code is 3, whatever `kmsg` says.
+A check that does not finish is shown as failed, with the detail `timed out (driver read stuck)` and the fix `check dmesg for GPU errors; the driver may need a reset`. The checks after it get the time that is left. A check that has no time left is shown as failed with the detail `not run: timeout reached`. A check that panics is shown as failed with the detail `check panicked`. If any check timed out or was not run, the exit code is 3, whatever `kmsg` says.
 
 `snapshot` reads the node on a worker thread. If it does not finish within `--timeout` seconds, it prints `snapshot timed out after N s: a GPU driver read is stuck` to stderr and exits with code 3. Both commands leave the stuck thread behind. A thread in an uninterruptible kernel wait can delay the end of the process.
 
@@ -293,8 +293,10 @@ How it works:
 
 - The daemon appends one JSON line per GPU to `gpu-history.jsonl` in the state dir when an incident opens. The line has the time, boot id, incident id, PCI address, GPU UUID, model, trigger kind, code and a `hardware` flag. The file has mode 0600. At 1 MiB it moves to `gpu-history.jsonl.1`, and the old `.1` file is replaced. Bundle rotation does not touch it, so the history stays after old bundles are deleted. A write error is logged and does not stop the daemon.
 - `history` reads both ledger files. It also reads every bundle under `incidents/` that is not in the ledger yet, so bundles from before this version count. The UUID of such a bundle comes from its `environment.json`, if the UUID is there. Lines and bundles that cannot be parsed are skipped and counted as `skipped`.
-- A GPU is identified by its UUID (NVIDIA, from `/proc/driver/nvidia/gpus/<bdf>/information`). If the UUID is not known, the PCI address is used. AMD and Intel GPUs use the PCI address only. A GPU that moves to another slot keeps its history only when its UUID is known.
-- `--days N` is the time window. The default is 30.
+- A GPU is identified by its UUID (NVIDIA, from `/proc/driver/nvidia/gpus/<bdf>/information`). If the UUID is not known, the PCI address is used. AMD and Intel GPUs use the PCI address only. A record without a UUID (for example from a bundle written before this version) joins a UUID group when its PCI address was seen with exactly one UUID in the data. If the address was seen with two or more UUIDs, the card in that slot was changed, and the record stays in its own group by address. A GPU that moves to another slot keeps its history only when its UUID is known.
+- `--days N` is the time window. The default is 30. A record dated more than 1 day in the future is ignored and counted as `skipped`.
+- `history` opens the files with `O_NOFOLLOW` and `O_NONBLOCK` and reads only regular files. A symlink, a FIFO, a device, or a file over the cap (4 MiB for `incident.json` and `environment.json`, 16 MiB for a ledger file) is not read and counts as `skipped`. A symlinked incident dir is not followed.
+- The counts in `codes` are numbers of different incidents.
 
 The verdict uses the incidents in the window. A fault counts as hardware when the fault table says its likely cause is `hardware` (for example Xid 48, 79, 95), for an AMD RAS uncorrectable error, and for a fatal PCIe AER error. Application faults, driver faults, ring timeouts and hangs do not count.
 
@@ -305,6 +307,8 @@ The verdict uses the incidents in the window. A fault counts as hardware when th
 | `ok` | Anything else. |
 
 The table is sorted with `replace` first, then by the number of incidents. With `--format json` you get `window_days`, `skipped` and a `gpus` array with stable keys (`id`, `uuid`, `bdfs`, `model`, `incidents`, `hardware_incidents`, `boots`, `hardware_boots`, `first_at_ms`, `last_at_ms`, `first_at`, `last_at`, `codes`, `verdict`).
+
+A group that is not a known GPU can reach `watch` at most and never sets the exit code to 1. This holds for the group `no-gpu` (incidents with no GPU) and for a group whose only id is a PCI address that only PCIe AER errors name (for example a root port).
 
 The exit code is 0 when no GPU has the verdict `replace`, 1 when at least one has, and 2 when the state dir cannot be read. A cron job or a node check can use this.
 
@@ -328,8 +332,9 @@ A node that faults may need a reboot or a rebuild, and the bundle on its disk ca
 #!/bin/sh
 set -eu
 [ "$GBB_EVENT" = closed ] || exit 0
-archive=$(mktemp /tmp/gbb-XXXXXX.tar.gz)
-trap 'rm -f "$archive"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+archive="$work/bundle.tar.gz"
 tar -C "$(dirname "$GBB_BUNDLE_DIR")" -czf "$archive" "$(basename "$GBB_BUNDLE_DIR")"
 aws s3 cp --only-show-errors "$archive" "s3://my-gpu-bundles/$GBB_HOSTNAME/$GBB_INCIDENT_ID.tar.gz"
 ```
@@ -345,8 +350,8 @@ To upload to an HTTP endpoint, replace the last line with `curl --fail --silent 
 
 Notes:
 
-- The hook runs as the same user as the daemon, which is root in the usual setup. Do not put keys in the script or in the `on_incident` arguments. Use an instance role, or a root-only credentials file (mode 0600) that the script reads.
-- The hook timeout applies: the hook is killed after `on_incident_timeout_seconds` (default 30). Set it high enough for a slow upload.
+- The hook runs as the same user as the daemon, which is root in the usual setup. Do not put keys in the script or in the `on_incident` arguments. Use an instance role, or a root-only credentials file (mode 0600) outside `/root` and `/home`. The shipped systemd unit sets `ProtectHome=yes`, so `/root/.aws` is not visible to the hook.
+- The hook timeout applies: the hook is killed after `on_incident_timeout_seconds` (default 30). Set it high enough for a slow upload. A killed hook cannot run its `trap`. The archive is in a private temp dir. With `PrivateTmp=yes` in the systemd unit, that dir is removed when the service stops.
 - The hook runs on both events. The `closed` check makes the upload run once per incident, when the bundle is complete.
 - A bundle holds host names, process names and raw kernel lines. See [Data and privacy](#data-and-privacy) before you send it off the node.
 
