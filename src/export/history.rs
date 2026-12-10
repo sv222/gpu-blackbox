@@ -277,6 +277,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fifo_at_the_ledger_path_does_not_block_the_record() {
+        let dir = TempDir::new().unwrap();
+        nix::unistd::mkfifo(
+            &dir.path().join(LEDGER_FILE),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let ledger = HistoryLedger::new(path, "boot-1".to_string(), identities());
+            ledger.record(&event(EventKind::Opened, "i1"));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the ledger blocked on a FIFO");
+    }
+
+    #[test]
     fn a_write_error_does_not_panic() {
         let ledger = HistoryLedger::new(
             PathBuf::from("/nonexistent-gbb-dir/deeper"),

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -187,20 +187,6 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     fsync_dir(dir)
 }
 
-fn ends_with_newline(path: &Path) -> io::Result<bool> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    if f.metadata()?.len() == 0 {
-        return Ok(true);
-    }
-    f.seek(SeekFrom::End(-1))?;
-    let mut last = [0u8; 1];
-    f.read_exact(&mut last)?;
-    Ok(last[0] == b'\n')
-}
-
 fn append_json_lines(path: &Path, lines: &[serde_json::Value]) -> io::Result<()> {
     append_lines(path, lines)
 }
@@ -210,23 +196,34 @@ pub(crate) fn append_lines<T: serde::Serialize>(path: &Path, lines: &[T]) -> io:
         return Ok(());
     }
     let created = fs::symlink_metadata(path).is_err();
+    let f = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    f.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
     let mut buf = Vec::new();
-    if !created && !ends_with_newline(path)? {
-        buf.push(b'\n');
+    if meta.len() > 0 {
+        let mut last = [0u8; 1];
+        f.read_exact_at(&mut last, meta.len() - 1)?;
+        if last[0] != b'\n' {
+            buf.push(b'\n');
+        }
     }
     for line in lines {
         serde_json::to_writer(&mut buf, line)?;
         buf.push(b'\n');
     }
-    let mut f = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(PRIVATE_FILE_MODE)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    if created {
-        f.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-    }
+    let mut f = f;
     f.write_all(&buf)?;
     f.sync_all()?;
     if created && let Some(parent) = path.parent() {
@@ -1871,5 +1868,52 @@ mod tests {
         assert_eq!(mode_of(&state), 0o755);
         assert_eq!(mode_of(&state.join("incidents")), 0o700);
         assert_tree_private(&state.join("incidents"));
+    }
+
+    #[test]
+    fn append_lines_never_blocks_on_a_fifo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(append_lines(&worker_path, &[json!({"a": 1})]));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("append_lines blocked on a FIFO");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn append_lines_refuses_a_symlink_and_leaves_its_target_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "keep\n").unwrap();
+        let link = dir.path().join("ledger.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(append_lines(&link, &[json!({"a": 1})]).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn append_lines_tightens_the_mode_of_an_existing_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        fs::write(&path, "{\"a\":0}\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        append_lines(&path, &[json!({"a": 1})]).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":0}\n{\"a\":1}\n");
+    }
+
+    #[test]
+    fn append_lines_closes_a_torn_last_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        fs::write(&path, "{\"a\":").unwrap();
+        append_lines(&path, &[json!({"a": 1})]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":\n{\"a\":1}\n");
     }
 }
