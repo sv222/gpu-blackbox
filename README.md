@@ -171,6 +171,14 @@ It prints a table with the columns `NAME`, `OK`, `DETAIL` and `FIX`. The checks 
 
 The exit code is 0 if `kmsg` works, and 1 if not. Other failed checks are normal on nodes without that hardware. For example, `amdgpu_ras` fails on an NVIDIA node.
 
+### Stuck driver reads
+
+A wedged GPU driver can block a read of `/proc/driver/nvidia` or an NVML call for ever. `doctor` runs each check on its own thread. `--timeout SECONDS` (default 30) is the total time for all checks. Each check gets the time that is left, but at least 1 second.
+
+A check that does not finish is shown as failed, with the detail `timed out (driver read stuck)` and the fix `check dmesg for GPU errors; the driver may need a reset`. The other checks still run. If any check timed out, the exit code is 3, whatever `kmsg` says.
+
+`snapshot` reads the node on a worker thread. If it does not finish within `--timeout` seconds, it prints `snapshot timed out after N s: a GPU driver read is stuck` to stderr and exits with code 3. Both commands leave the stuck thread behind. A thread in an uninterruptible kernel wait can delay the end of the process.
+
 ## Run
 
 ```
@@ -185,9 +193,9 @@ sudo gpu-blackbox run [--root DIR] [--state-dir DIR] [--config FILE]
 
 Other commands:
 
-- `gpu-blackbox snapshot [--root DIR] [--config FILE]` prints one ring entry as JSON.
+- `gpu-blackbox snapshot [--root DIR] [--config FILE] [--timeout SECONDS]` prints one ring entry as JSON. It stops after `--timeout` seconds (default 30) if a driver read is stuck.
 - `gpu-blackbox schema` prints the JSON Schema of `incident.json`.
-- `gpu-blackbox doctor [--root DIR] [--config FILE] [--state-dir DIR]` as above.
+- `gpu-blackbox doctor [--root DIR] [--config FILE] [--state-dir DIR] [--timeout SECONDS]` as above.
 
 ### Config
 
@@ -514,7 +522,7 @@ Read this before you trust a bundle.
 - A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind at one time. A thread that returns later gives its place back. An actor panic restarts the actor up to 3 times. If a left-behind thread blocks process teardown, the daemon does not hide that.
 - NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
 - If a bundle write fails (disk full, read-only file system), the daemon logs one `error` line per incident. The line names the path and the OS error. The incident stays dirty and the write is retried on every tick. A closed incident whose last write failed stays in memory and is retried on every tick. At most 8 such closed incidents wait. When a 9th arrives, the oldest is dropped with an `error` log line. When a write works again, one `info` line says the bundle was written.
-- The `snapshot` command has no stall guard. It can hang on a wedged driver. Use the daemon (`run`) on nodes you suspect. Its output is redacted with the same rules as bundles.
+- `snapshot` and `doctor` stop after `--timeout` seconds (default 30) when a driver read is stuck, and exit with code 3. The stuck thread is left behind. See [Stuck driver reads](#stuck-driver-reads). The `snapshot` output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The daemon does not query a GPU while that GPU is quarantined. With the default policy:
   - Xid 79, 119, 120 and 154 (scope `boot`): no queries until reboot.

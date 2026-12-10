@@ -319,3 +319,90 @@ fn replay_writes_state_and_access_log() {
     ]);
     assert_eq!(missing.status.code(), Some(2));
 }
+
+fn make_fifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+}
+
+#[test]
+fn snapshot_stops_after_the_timeout_when_a_driver_read_is_stuck() {
+    let root = TempDir::new().unwrap();
+    copy_tree(&basic_root(), root.path());
+    make_fifo(
+        &root
+            .path()
+            .join("proc/driver/nvidia/gpus/0000%3A3b%3A00.0/information"),
+    );
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let started = std::time::Instant::now();
+    let out = run(&[
+        "snapshot",
+        "--root",
+        path_arg(root.path()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--timeout",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "snapshot timed out after 1 s: a GPU driver read is stuck"
+    );
+}
+
+#[test]
+fn doctor_reports_a_stuck_check_and_exits_3_after_the_table() {
+    let root = root_with_kmsg();
+    make_fifo(&root.path().join("dev/pmsg0"));
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let state = TempDir::new().unwrap();
+    let out = run(&[
+        "doctor",
+        "--root",
+        path_arg(root.path()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--state-dir",
+        path_arg(state.path()),
+        "--timeout",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let table = String::from_utf8(out.stdout).unwrap();
+    let pmsg = table.lines().find(|l| l.starts_with("pmsg")).unwrap();
+    assert!(pmsg.contains("no"), "{pmsg}");
+    assert!(pmsg.contains("timed out (driver read stuck)"), "{pmsg}");
+    assert!(
+        pmsg.contains("check dmesg for GPU errors; the driver may need a reset"),
+        "{pmsg}"
+    );
+    let kmsg = table.lines().find(|l| l.starts_with("kmsg")).unwrap();
+    assert!(kmsg.contains("yes"), "{kmsg}");
+    let state_dir = table.lines().find(|l| l.starts_with("state_dir")).unwrap();
+    assert!(state_dir.contains("yes"), "{state_dir}");
+}
+
+#[test]
+fn a_zero_timeout_is_rejected() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = run(&[
+        "snapshot",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--timeout",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}
