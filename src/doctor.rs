@@ -20,7 +20,9 @@ const PROC_FD_PROBE: &str = "/proc/1/fd";
 const COUNTER_SUFFIX: &str = "_err_count";
 const TIMEOUT_DETAIL: &str = "timed out (driver read stuck)";
 const TIMEOUT_FIX: &str = "check dmesg for GPU errors; the driver may need a reset";
-const MIN_CHECK_SECONDS: u64 = 1;
+const NOT_RUN_DETAIL: &str = "not run: timeout reached";
+const NOT_RUN_FIX: &str = "raise --timeout, or fix the stuck check above first";
+const PANIC_DETAIL: &str = "check panicked";
 const KMSG_PERM_FIX: &str = "run as root or grant CAP_SYSLOG; check kernel.dmesg_restrict";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,19 +264,34 @@ fn doctor_jobs(
 }
 
 fn run_jobs(jobs: Vec<Job>, timeout: Duration) -> Report {
-    let started = Instant::now();
-    let floor = Duration::from_secs(MIN_CHECK_SECONDS);
+    let deadline = Instant::now() + timeout;
     let mut checks = Vec::with_capacity(jobs.len());
     let mut timed_out = false;
     for (name, run) in jobs {
-        let left = timeout.saturating_sub(started.elapsed()).max(floor);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            checks.push(Check::fail(name, NOT_RUN_DETAIL, NOT_RUN_FIX));
+            continue;
+        }
         let check = match run_bounded(&format!("gbb-doctor-{name}"), left, run) {
             Bounded::Done(check) => check,
             Bounded::TimedOut => {
                 timed_out = true;
                 timed_out_check(name)
             }
-            Bounded::Failed(reason) => Check::fail(name, reason, TIMEOUT_FIX),
+            Bounded::Panicked => Check {
+                name,
+                ok: false,
+                detail: PANIC_DETAIL.to_string(),
+                fix: None,
+            },
+            Bounded::Failed(reason) => Check {
+                name,
+                ok: false,
+                detail: reason,
+                fix: None,
+            },
         };
         checks.push(check);
     }
@@ -338,6 +355,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, mpsc};
+    use std::thread;
 
     use tempfile::TempDir;
 
@@ -421,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_check_fails_with_the_timeout_text_and_later_checks_still_run() {
+    fn a_stuck_check_fails_with_the_timeout_text_and_the_rest_are_not_run() {
         let dir = TempDir::new().unwrap();
         copy_tree(&basic_root(), dir.path());
         fs::create_dir_all(dir.path().join("dev")).unwrap();
@@ -435,7 +453,7 @@ mod tests {
             probe,
             Duration::from_secs(1),
         );
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(3));
         assert!(report.timed_out);
         assert_eq!(report.checks.len(), 8);
         let nvml = by_name(&report.checks, "nvml");
@@ -446,8 +464,41 @@ mod tests {
             Some("check dmesg for GPU errors; the driver may need a reset")
         );
         assert!(by_name(&report.checks, "kmsg").ok);
-        assert!(by_name(&report.checks, "state_dir").ok);
-        assert!(by_name(&report.checks, "devcoredump").detail != "timed out (driver read stuck)");
+        for name in ["drm", "amdgpu_ras", "devcoredump", "pmsg", "state_dir"] {
+            let check = by_name(&report.checks, name);
+            assert!(!check.ok, "{name}");
+            assert_eq!(check.detail, "not run: timeout reached", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_timeout_is_a_total_deadline() {
+        let slow: Job = (
+            "slow",
+            Box::new(|| {
+                thread::sleep(Duration::from_millis(600));
+                Check::pass("slow", "done")
+            }),
+        );
+        let quick: Job = ("quick", Box::new(|| Check::pass("quick", "done")));
+        let report = run_jobs(vec![slow, quick], Duration::from_millis(300));
+        assert!(report.timed_out);
+        assert_eq!(report.checks[0].detail, "timed out (driver read stuck)");
+        assert_eq!(report.checks[1].detail, "not run: timeout reached");
+        let roomy: Job = ("quick", Box::new(|| Check::pass("quick", "done")));
+        assert!(!run_jobs(vec![roomy], Duration::from_secs(5)).timed_out);
+    }
+
+    #[test]
+    fn a_panicking_check_fails_without_a_driver_fix() {
+        let boom: Job = ("boom", Box::new(|| panic!("boom")));
+        let after: Job = ("after", Box::new(|| Check::pass("after", "done")));
+        let report = run_jobs(vec![boom, after], Duration::from_secs(5));
+        assert!(!report.timed_out);
+        assert!(!report.checks[0].ok);
+        assert_eq!(report.checks[0].detail, "check panicked");
+        assert_eq!(report.checks[0].fix, None);
+        assert!(report.checks[1].ok);
     }
 
     #[test]
@@ -462,14 +513,6 @@ mod tests {
         );
         assert!(!report.timed_out);
         assert_eq!(report.checks.len(), 8);
-    }
-
-    #[test]
-    fn every_check_gets_at_least_one_second_after_the_deadline_passed() {
-        let quick: Job = ("quick", Box::new(|| Check::pass("quick", "done")));
-        let report = run_jobs(vec![quick], Duration::ZERO);
-        assert!(!report.timed_out);
-        assert!(report.checks[0].ok);
     }
 
     fn file_set(root: &Path) -> Vec<PathBuf> {

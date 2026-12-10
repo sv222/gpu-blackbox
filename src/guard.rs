@@ -9,6 +9,7 @@ pub const STUCK_EXIT_CODE: u8 = 3;
 pub enum Bounded<T> {
     Done(T),
     TimedOut,
+    Panicked,
     Failed(String),
 }
 
@@ -29,9 +30,7 @@ where
     match rx.recv_timeout(timeout) {
         Ok(value) => Bounded::Done(value),
         Err(mpsc::RecvTimeoutError::Timeout) => Bounded::TimedOut,
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Bounded::Failed(format!("the {name} thread panicked"))
-        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Bounded::Panicked,
     }
 }
 
@@ -62,8 +61,8 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_job_is_reported_as_failed() {
+    fn a_panicking_job_is_reported_as_panicked() {
         let out: Bounded<()> = run_bounded("t", Duration::from_secs(5), || panic!("boom"));
-        assert!(matches!(out, Bounded::Failed(m) if m.contains("panicked")));
+        assert_eq!(out, Bounded::Panicked);
     }
 }

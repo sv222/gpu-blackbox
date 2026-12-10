@@ -173,7 +173,8 @@ fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry
 
 fn exit_now(code: u8) -> ! {
     let _ = std::io::stdout().flush();
-    std::process::exit(i32::from(code))
+    let _ = std::io::stderr().flush();
+    unsafe { libc::_exit(i32::from(code)) }
 }
 
 fn run_doctor(source: &Source, state_dir: &Path, timeout: u64) -> Result<ExitCode, String> {
@@ -213,6 +214,7 @@ fn run_snapshot(source: &Source, timeout: u64) -> Result<ExitCode, String> {
             eprintln!("snapshot timed out after {timeout} s: a GPU driver read is stuck");
             exit_now(STUCK_EXIT_CODE)
         }
+        Bounded::Panicked => Err("the snapshot worker panicked".to_string()),
         Bounded::Failed(reason) => Err(reason),
     }
 }

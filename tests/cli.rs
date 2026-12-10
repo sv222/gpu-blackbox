@@ -387,7 +387,10 @@ fn doctor_reports_a_stuck_check_and_exits_3_after_the_table() {
     let kmsg = table.lines().find(|l| l.starts_with("kmsg")).unwrap();
     assert!(kmsg.contains("yes"), "{kmsg}");
     let state_dir = table.lines().find(|l| l.starts_with("state_dir")).unwrap();
-    assert!(state_dir.contains("yes"), "{state_dir}");
+    assert!(
+        state_dir.contains("not run: timeout reached"),
+        "{state_dir}"
+    );
 }
 
 #[test]
