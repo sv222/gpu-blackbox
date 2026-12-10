@@ -1,15 +1,14 @@
 pub mod summary;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::report::faults;
+use crate::safe_read::{DirState, FileRead, dir_state, read_regular_capped};
 use crate::schema::v1::Incident;
 
 pub const LEDGER_FILE: &str = "gpu-history.jsonl";
@@ -126,47 +125,17 @@ pub struct Loaded {
     pub skipped: u64,
 }
 
-pub const BUNDLE_FILE_CAP: u64 = 4 * 1024 * 1024;
+pub use crate::safe_read::BUNDLE_FILE_CAP;
 pub const LEDGER_FILE_CAP: u64 = 16 * 1024 * 1024;
 
-enum FileRead {
-    Missing,
-    Text(String),
-    Skipped,
-}
-
-fn read_capped(path: &Path, cap: u64) -> io::Result<FileRead> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileRead::Missing),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(FileRead::Skipped),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > cap {
-        return Ok(FileRead::Skipped);
-    }
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Ok(FileRead::Skipped);
-    }
-    Ok(FileRead::Text(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-fn read_ledger_file(path: &Path, loaded: &mut Loaded) -> Result<(), String> {
-    let text = match read_capped(path, LEDGER_FILE_CAP) {
-        Ok(FileRead::Text(text)) => text,
-        Ok(FileRead::Missing) => return Ok(()),
-        Ok(FileRead::Skipped) => {
+fn read_ledger_file(path: &Path, loaded: &mut Loaded) {
+    let text = match read_regular_capped(path, LEDGER_FILE_CAP) {
+        FileRead::Text(text) => text,
+        FileRead::Missing => return,
+        FileRead::Skipped => {
             loaded.skipped += 1;
-            return Ok(());
+            return;
         }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     for raw in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Line>(raw) {
@@ -174,15 +143,14 @@ fn read_ledger_file(path: &Path, loaded: &mut Loaded) -> Result<(), String> {
             Err(_) => loaded.skipped += 1,
         }
     }
-    Ok(())
 }
 
 fn environment_identities(dir: &Path, skipped: &mut u64) -> BTreeMap<String, GpuIdentity> {
     let mut map = BTreeMap::new();
-    let text = match read_capped(&dir.join(ENVIRONMENT_FILE), BUNDLE_FILE_CAP) {
-        Ok(FileRead::Text(text)) => text,
-        Ok(FileRead::Missing) => return map,
-        Ok(FileRead::Skipped) | Err(_) => {
+    let text = match read_regular_capped(&dir.join(ENVIRONMENT_FILE), BUNDLE_FILE_CAP) {
+        FileRead::Text(text) => text,
+        FileRead::Missing => return map,
+        FileRead::Skipped => {
             *skipped += 1;
             return map;
         }
@@ -228,23 +196,33 @@ fn brief_of(incident: &Incident) -> Vec<TriggerBrief> {
         .collect()
 }
 
-fn read_bundles(state_dir: &Path, loaded: &mut Loaded) -> Result<(), String> {
+fn read_bundles(state_dir: &Path, loaded: &mut Loaded) {
     let dir = state_dir.join(INCIDENTS_DIR);
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    match dir_state(&dir) {
+        DirState::Missing => return,
+        DirState::Other => {
+            loaded.skipped += 1;
+            return;
+        }
+        DirState::Plain => {}
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        loaded.skipped += 1;
+        return;
     };
     let known: BTreeSet<String> = loaded.lines.iter().map(|l| l.incident_id.clone()).collect();
     for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let Ok(entry) = entry else {
+            loaded.skipped += 1;
+            continue;
+        };
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let text = match read_capped(&entry.path().join(INCIDENT_FILE), BUNDLE_FILE_CAP) {
-            Ok(FileRead::Text(text)) => text,
-            Ok(FileRead::Missing) => continue,
-            Ok(FileRead::Skipped) | Err(_) => {
+        let text = match read_regular_capped(&entry.path().join(INCIDENT_FILE), BUNDLE_FILE_CAP) {
+            FileRead::Text(text) => text,
+            FileRead::Missing => continue,
+            FileRead::Skipped => {
                 loaded.skipped += 1;
                 continue;
             }
@@ -266,7 +244,6 @@ fn read_bundles(state_dir: &Path, loaded: &mut Loaded) -> Result<(), String> {
             (UNKNOWN_KIND, None),
         ));
     }
-    Ok(())
 }
 
 pub fn load(state_dir: &Path) -> Result<Loaded, String> {
@@ -275,9 +252,9 @@ pub fn load(state_dir: &Path) -> Result<Loaded, String> {
         return Err(format!("{} is not a directory", state_dir.display()));
     }
     let mut loaded = Loaded::default();
-    read_ledger_file(&state_dir.join(ROTATED_FILE), &mut loaded)?;
-    read_ledger_file(&state_dir.join(LEDGER_FILE), &mut loaded)?;
-    read_bundles(state_dir, &mut loaded)?;
+    read_ledger_file(&state_dir.join(ROTATED_FILE), &mut loaded);
+    read_ledger_file(&state_dir.join(LEDGER_FILE), &mut loaded);
+    read_bundles(state_dir, &mut loaded);
     Ok(loaded)
 }
 
@@ -676,6 +653,32 @@ mod load_tests {
         fifo(&state.path().join("incidents/inc-1/environment.json"));
         let loaded = load(state.path()).unwrap();
         assert_eq!(loaded.lines.len(), 1);
+        assert_eq!(loaded.skipped, 1);
+    }
+
+    #[test]
+    fn a_socket_at_the_ledger_path_is_skipped_not_an_error() {
+        let state = TempDir::new().unwrap();
+        let _socket =
+            std::os::unix::net::UnixListener::bind(state.path().join(LEDGER_FILE)).unwrap();
+        let loaded = load(state.path()).unwrap();
+        assert!(loaded.lines.is_empty());
+        assert_eq!(loaded.skipped, 1);
+    }
+
+    #[test]
+    fn a_symlinked_incidents_dir_is_not_followed() {
+        let state = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let incident = incident_json("inc-1", "boot-a", T0, &[(xid(79), Some("0000:3b:00.0"))]);
+        write_bundle(elsewhere.path(), "inc-1", &incident, None);
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("incidents"),
+            state.path().join("incidents"),
+        )
+        .unwrap();
+        let loaded = load(state.path()).unwrap();
+        assert!(loaded.lines.is_empty());
         assert_eq!(loaded.skipped, 1);
     }
 

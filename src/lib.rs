@@ -16,6 +16,7 @@ pub mod nvml;
 pub mod quarantine;
 pub mod replay;
 pub mod report;
+pub mod safe_read;
 pub mod scan;
 pub mod schema;
 #[cfg(test)]

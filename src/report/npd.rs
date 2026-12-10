@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::faults;
 use crate::quarantine::Target;
+use crate::safe_read::{BUNDLE_FILE_CAP, DirState, FileRead, dir_state, read_regular_capped};
 use crate::schema::v1::{Incident, IncidentStatus};
 
 pub const MAX_LINE_BYTES: usize = 80;
@@ -70,6 +71,9 @@ fn token(text: &str) -> String {
 
 fn load_all(state_dir: &Path) -> Result<Vec<Stored>, String> {
     let dir = state_dir.join(INCIDENTS_DIR);
+    if dir_state(&dir) != DirState::Plain {
+        return Err(format!("{}: not a plain directory", dir.display()));
+    }
     let entries = fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut found = Vec::new();
     for entry in entries {
@@ -78,12 +82,14 @@ fn load_all(state_dir: &Path) -> Result<Vec<Stored>, String> {
         if !is_dir {
             continue;
         }
-        let Ok(bytes) = fs::read(entry.path().join(INCIDENT_FILE)) else {
+        let FileRead::Text(text) =
+            read_regular_capped(&entry.path().join(INCIDENT_FILE), BUNDLE_FILE_CAP)
+        else {
             continue;
         };
         let (Ok(incident), Ok(raw)) = (
-            serde_json::from_slice::<Incident>(&bytes),
-            serde_json::from_slice::<Value>(&bytes),
+            serde_json::from_str::<Incident>(&text),
+            serde_json::from_str::<Value>(&text),
         ) else {
             continue;
         };
@@ -201,4 +207,71 @@ pub fn current_boot_id() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::history::testutil::incident_json;
+
+    const OPENED_MS: i64 = 1_800_000_000_000;
+
+    fn write_bundle(state: &Path, id: &str) {
+        let dir = state.join("incidents").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let triggers = [(
+            json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+            Some("0000:3b:00.0"),
+        )];
+        let value = incident_json(id, "boot-a", OPENED_MS, &triggers);
+        fs::write(dir.join("incident.json"), value.to_string()).unwrap();
+    }
+
+    fn check_now(state: &Path) -> Verdict {
+        check(state, 900, OPENED_MS + 1000, Some("boot-b"))
+    }
+
+    #[test]
+    fn a_plain_bundle_is_found() {
+        let state = TempDir::new().unwrap();
+        write_bundle(state.path(), "inc-1");
+        assert!(matches!(check_now(state.path()), Verdict::Problem(_)));
+    }
+
+    #[test]
+    fn a_fifo_symlink_or_oversize_incident_json_is_ignored_without_blocking() {
+        let state = TempDir::new().unwrap();
+        let incidents = state.path().join("incidents");
+        for name in ["fifo", "link", "big"] {
+            fs::create_dir_all(incidents.join(name)).unwrap();
+        }
+        nix::unistd::mkfifo(
+            &incidents.join("fifo/incident.json"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/dev/zero", incidents.join("link/incident.json")).unwrap();
+        let big = fs::File::create(incidents.join("big/incident.json")).unwrap();
+        big.set_len(BUNDLE_FILE_CAP + 1).unwrap();
+        assert_eq!(check_now(state.path()), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_symlinked_incidents_dir_is_unknown() {
+        let state = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        write_bundle(elsewhere.path(), "inc-1");
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("incidents"),
+            state.path().join("incidents"),
+        )
+        .unwrap();
+        assert!(matches!(check_now(state.path()), Verdict::Unknown(_)));
+    }
 }
