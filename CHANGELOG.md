@@ -11,6 +11,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - `gpu-blackbox history [--state-dir DIR] [--days N] [--format text|json]`: shows which physical GPU keeps failing across boots, grouped by GPU UUID, with a verdict `replace`, `watch` or `ok`. Exit code 1 when a GPU is `replace`, 2 when the state dir is unreadable.
 - GPU history ledger `gpu-history.jsonl` in the state dir: one line per GPU when an incident opens, mode 0600, rotated at 1 MiB to `gpu-history.jsonl.1`, not removed with old bundles.
 - The NVIDIA GPU UUID is read from `/proc/driver/nvidia/gpus/<bdf>/information` and stored as `uuid` in the `gpus` list of `environment.json` and in `ring.jsonl`.
+- README example of an `on_incident` hook that uploads the closed bundle to S3.
 - Slurm attribution: `slurm_job_id`, `slurm_step` and `slurm_uid` on incident candidates, read from Slurm cgroup paths (v1 and v2).
 - Opt-in `env_allowlist` config option: records chosen environment variables (for example `RANK`, `WORLD_SIZE`) of GPU-holding processes as `env`, with redaction. Off by default, and then `environ` is not read.
 - The `slurm-job` replay scenario.

@@ -320,6 +320,36 @@ Set `metrics_textfile` to a `.prom` file in the node_exporter textfile collector
 
 The command never blocks the daemon. It is killed after `on_incident_timeout_seconds`. At most 4 run at once, and extra events are dropped with a warning. Output goes to the log, 4 KiB per stream. The log shows only the program name, not the arguments. Arguments show in `ps`, so keep secrets in the service environment. Examples for a Slack webhook and an S3 upload are in [docs/integrations.md](docs/integrations.md).
 
+#### Send bundles off the node
+
+A node that faults may need a reboot or a rebuild, and the bundle on its disk can be lost. This hook script packs the bundle when the incident closes and uploads it to S3. Save it as `/usr/local/libexec/gbb-upload.sh` and make it executable:
+
+```sh
+#!/bin/sh
+set -eu
+[ "$GBB_EVENT" = closed ] || exit 0
+archive=$(mktemp /tmp/gbb-XXXXXX.tar.gz)
+trap 'rm -f "$archive"' EXIT
+tar -C "$(dirname "$GBB_BUNDLE_DIR")" -czf "$archive" "$(basename "$GBB_BUNDLE_DIR")"
+aws s3 cp --only-show-errors "$archive" "s3://my-gpu-bundles/$GBB_HOSTNAME/$GBB_INCIDENT_ID.tar.gz"
+```
+
+Turn it on in the config:
+
+```toml
+on_incident = ["/usr/local/libexec/gbb-upload.sh"]
+on_incident_timeout_seconds = 120
+```
+
+To upload to an HTTP endpoint, replace the last line with `curl --fail --silent --show-error --upload-file "$archive" "https://bundles.example.com/$GBB_HOSTNAME/$GBB_INCIDENT_ID.tar.gz"`. It works the same way.
+
+Notes:
+
+- The hook runs as the same user as the daemon, which is root in the usual setup. Do not put keys in the script or in the `on_incident` arguments. Use an instance role, or a root-only credentials file (mode 0600) that the script reads.
+- The hook timeout applies: the hook is killed after `on_incident_timeout_seconds` (default 30). Set it high enough for a slow upload.
+- The hook runs on both events. The `closed` check makes the upload run once per incident, when the bundle is complete.
+- A bundle holds host names, process names and raw kernel lines. See [Data and privacy](#data-and-privacy) before you send it off the node.
+
 ### node-problem-detector
 
 `gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active quarantine) or 2 (state dir unreadable). `deploy/npd/gpu-blackbox-monitor.json` runs it as a custom plugin and sets the `GPUFault` node condition.
