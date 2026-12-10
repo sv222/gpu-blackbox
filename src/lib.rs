@@ -10,6 +10,7 @@ pub mod event;
 pub mod export;
 pub mod fs;
 pub mod guard;
+pub mod history;
 pub mod kmsg;
 pub mod nvml;
 pub mod quarantine;

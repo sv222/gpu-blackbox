@@ -339,6 +339,7 @@ mod tests {
             kind: "nvidia_xid".to_string(),
             code: Some(79),
             gpu: Some("0000:3b:00.0".to_string()),
+            triggers: Vec::new(),
             container_id: Some("0123abcd".to_string()),
             pod_uid: Some("1a2b3c4d-5e6f".to_string()),
             slurm_job_id: Some("4242".to_string()),

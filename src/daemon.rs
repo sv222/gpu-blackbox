@@ -16,6 +16,7 @@ use crate::core::engine::{Engine, PmsgState};
 use crate::core::redact::Redactor;
 use crate::event::{Envelope, Event};
 use crate::export::Exports;
+use crate::export::history::{HistoryLedger, identities_of};
 use crate::fs::{FixtureFs, RealFs, RootFs};
 use crate::quarantine::{InFlight, Quarantine};
 use crate::scan::devices::{Majors, parse_proc_devices};
@@ -305,8 +306,13 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
         quarantine.clone(),
         redactor,
     );
-    let exports =
-        Exports::new(&cfg, quarantine.clone(), &node.hostname).map_err(DaemonError::Spawn)?;
+    let exports = Exports::new(&cfg, quarantine.clone(), &node.hostname)
+        .map_err(DaemonError::Spawn)?
+        .with_history(HistoryLedger::new(
+            opts.state_dir.clone(),
+            node.boot_id.clone(),
+            identities_of(table.as_ref()),
+        ));
     exports.publish(&engine, &engine.pmsg_state(clock.now()));
 
     let shared = Arc::new(SharedTables::new(

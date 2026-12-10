@@ -960,3 +960,48 @@ fn sigterm_gives_running_hooks_a_few_seconds_then_kills_them() {
     let log = daemon.log();
     assert!(log.contains("stopping on_incident hooks"), "{log}");
 }
+
+#[test]
+fn the_history_ledger_gets_a_line_with_the_gpu_uuid_when_an_incident_opens() {
+    let mut node = Node::new("");
+    node.put_in_root(
+        "proc/driver/nvidia/gpus/0000%3A03%3A00.0/information",
+        "Model: \t NVIDIA H100 80GB HBM3\nIRQ:   \t 99\nGPU UUID: \t GPU-00000000-0000-4000-8000-0000000000aa\nDevice Minor: \t 0\n",
+    );
+    let mut daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    let ledger = node.state().join("gpu-history.jsonl");
+    wait_until("a ledger line", Duration::from_secs(10), || {
+        fs::read_to_string(&ledger).is_ok_and(|t| !t.trim().is_empty())
+    });
+    let text = fs::read_to_string(&ledger).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}\n{}", daemon.log());
+    let line = &lines[0];
+    assert_eq!(line["incident_id"], id.as_str());
+    assert_eq!(line["boot_id"], BOOT_ID);
+    assert_eq!(line["gpu_bdf"], "0000:03:00.0");
+    assert_eq!(line["gpu_uuid"], "GPU-00000000-0000-4000-8000-0000000000aa");
+    assert_eq!(line["model"], "NVIDIA H100 80GB HBM3");
+    assert_eq!(line["kind"], "nvidia_xid");
+    assert_eq!(line["code"], 79);
+    assert!(line["at_ms"].as_i64().unwrap() > 1_600_000_000_000);
+    let mode = fs::metadata(&ledger).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    node.wait_for_status(&id, "closed");
+    assert_eq!(daemon.terminate().code(), Some(0), "{}", daemon.log());
+    let after = fs::read_to_string(&ledger).unwrap();
+    assert_eq!(after.lines().count(), 1, "{after}");
+    let env: Value =
+        serde_json::from_slice(&fs::read(node.incident_file(&id, "environment.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        env["gpus"][0]["uuid"],
+        "GPU-00000000-0000-4000-8000-0000000000aa"
+    );
+}

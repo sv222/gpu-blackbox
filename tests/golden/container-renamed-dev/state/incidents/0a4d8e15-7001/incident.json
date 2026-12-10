@@ -104,7 +104,7 @@
   "files": [
     {
       "name": "environment.json",
-      "bytes": 770
+      "bytes": 1002
     },
     {
       "name": "kmsg-tail.txt",
@@ -112,7 +112,7 @@
     },
     {
       "name": "ring.jsonl",
-      "bytes": 12930
+      "bytes": 14330
     }
   ]
 }

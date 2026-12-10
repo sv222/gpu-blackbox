@@ -406,3 +406,115 @@ fn a_zero_timeout_is_rejected() {
     ]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+fn history_bundle(state: &Path, id: &str, boot: &str, opened_ms: i64, code: u32, uuid: &str) {
+    let dir = state.join("incidents").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let stamp = |ms: i64| serde_json::json!({"mono_us": 1, "wall_ms": ms});
+    let incident = serde_json::json!({
+        "schema_version": 1,
+        "incident_id": id,
+        "status": "closed",
+        "pinned": false,
+        "related_to": null,
+        "followup_count": 0,
+        "last_followup_at": null,
+        "suppressed_before": 0,
+        "quarantine": [],
+        "opened_at": stamp(opened_ms),
+        "closed_at": stamp(opened_ms + 1000),
+        "node": {"hostname": "h", "boot_id": boot, "kernel": "6.8"},
+        "triggers": [{
+            "kind": {"kind": "nvidia_xid", "code": code, "pid": null, "name": null},
+            "code": code,
+            "gpu_bdf": "0000:3b:00.0",
+            "source": ["kmsg"],
+            "kmsg_seq": null,
+            "kmsg_ts_usec": null,
+            "received_at": stamp(opened_ms),
+            "event_time_us": 0,
+            "backfilled": false,
+            "raw": []
+        }],
+        "windows": {"pre_count": 0, "post_count": 0, "period_ms": 5000, "first_at": null, "last_at": null},
+        "attribution": {"candidates": [], "unattributed": []},
+        "collection": {"sources": [], "warnings": [], "errors": [], "redacted": [], "truncated": []},
+        "files": []
+    });
+    fs::write(dir.join("incident.json"), incident.to_string()).unwrap();
+    let env = serde_json::json!({"gpus": [{"bdf": "0000:3b:00.0", "model": "NVIDIA H100", "uuid": uuid}]});
+    fs::write(dir.join("environment.json"), env.to_string()).unwrap();
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn history_exits_1_for_a_gpu_to_replace_and_prints_json() {
+    let state = TempDir::new().unwrap();
+    let day = 86_400_000;
+    history_bundle(state.path(), "a", "boot-1", now_ms() - 2 * day, 79, "GPU-1");
+    history_bundle(state.path(), "b", "boot-2", now_ms() - day, 79, "GPU-1");
+    let out = run(&[
+        "history",
+        "--state-dir",
+        path_arg(state.path()),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["window_days"], 30);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["gpus"][0]["id"], "GPU-1");
+    assert_eq!(json["gpus"][0]["verdict"], "replace");
+    assert_eq!(json["gpus"][0]["boots"], 2);
+
+    let text = run(&["history", "--state-dir", path_arg(state.path())]);
+    assert_eq!(text.status.code(), Some(1));
+    let table = String::from_utf8(text.stdout).unwrap();
+    assert!(table.starts_with("GPU"), "{table}");
+    assert!(table.contains("replace"), "{table}");
+}
+
+#[test]
+fn history_exits_0_when_nothing_is_to_replace_and_honours_days() {
+    let state = TempDir::new().unwrap();
+    let day = 86_400_000;
+    history_bundle(
+        state.path(),
+        "a",
+        "boot-1",
+        now_ms() - 40 * day,
+        79,
+        "GPU-1",
+    );
+    history_bundle(state.path(), "b", "boot-2", now_ms() - day, 79, "GPU-1");
+    let out = run(&["history", "--state-dir", path_arg(state.path())]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8(out.stdout).unwrap().contains("watch"));
+    let wide = run(&[
+        "history",
+        "--state-dir",
+        path_arg(state.path()),
+        "--days",
+        "60",
+    ]);
+    assert_eq!(wide.status.code(), Some(1));
+}
+
+#[test]
+fn history_on_a_missing_state_dir_exits_2() {
+    let state = TempDir::new().unwrap();
+    let out = run(&[
+        "history",
+        "--state-dir",
+        path_arg(&state.path().join("nope")),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}

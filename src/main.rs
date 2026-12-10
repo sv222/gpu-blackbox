@@ -21,6 +21,8 @@ use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_guarded, render_table};
 use gpu_blackbox::event::Part;
 use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
 use gpu_blackbox::guard::{Bounded, DEFAULT_TIMEOUT_SECONDS, STUCK_EXIT_CODE, run_bounded};
+use gpu_blackbox::history::summary::{render_json, render_text, summarize};
+use gpu_blackbox::history::{self, DEFAULT_DAYS};
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
 use gpu_blackbox::replay::run_scenario;
 use gpu_blackbox::report::npd::{self, DEFAULT_SINCE_SECONDS};
@@ -58,6 +60,12 @@ enum ReportFormat {
     Json,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum HistoryFormat {
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
     Run {
@@ -92,6 +100,14 @@ enum Command {
         format: ReportFormat,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    History {
+        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_DAYS)]
+        days: u64,
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Text)]
+        format: HistoryFormat,
     },
     NpdCheck {
         #[arg(long, default_value = DEFAULT_STATE_DIR)]
@@ -241,6 +257,20 @@ fn run_npd_check(state_dir: &Path, since: u64) -> Result<ExitCode, String> {
     Ok(ExitCode::from(verdict.exit_code()))
 }
 
+fn run_history(state_dir: &Path, days: u64, format: HistoryFormat) -> Result<ExitCode, String> {
+    let loaded = history::load(state_dir)?;
+    let summary = summarize(&loaded, days, RealClock.now().wall_ms);
+    match format {
+        HistoryFormat::Text => print!("{}", render_text(&summary)),
+        HistoryFormat::Json => print!("{}", render_json(&summary)),
+    }
+    Ok(if summary.any_replace() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 extern "C" fn on_terminate(_signal: libc::c_int) {
     TERMINATED.store(true, Ordering::SeqCst);
 }
@@ -312,6 +342,11 @@ fn main() -> ExitCode {
             out,
         }) => run_report(&bundle_dir, format, out.as_deref()),
         Some(Command::NpdCheck { state_dir, since }) => run_npd_check(&state_dir, since),
+        Some(Command::History {
+            state_dir,
+            days,
+            format,
+        }) => run_history(&state_dir, days, format),
         Some(Command::Schema) => {
             print!("{}", schema_json());
             Ok(ExitCode::SUCCESS)

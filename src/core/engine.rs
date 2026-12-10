@@ -1817,6 +1817,7 @@ mod tests {
                     bdf: bdf(b),
                     minor: i as u32,
                     model: None,
+                    uuid: None,
                     skipped: None,
                 })
                 .collect(),
