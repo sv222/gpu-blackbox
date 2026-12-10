@@ -10,6 +10,8 @@ const REPLACE_BOOTS: usize = 2;
 const REPLACE_INCIDENTS: usize = 3;
 const WATCH_INCIDENTS: usize = 3;
 const NO_GPU: &str = "no-gpu";
+const PORT_KIND: &str = "pcie_aer";
+const FUTURE_SLACK_MS: i64 = DAY_MS;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -77,14 +79,55 @@ pub fn verdict_of(incidents: usize, hardware_incidents: usize, hardware_boots: u
     }
 }
 
-fn group_key(line: &Line) -> String {
-    line.gpu_uuid
-        .clone()
-        .or_else(|| line.gpu_bdf.clone())
-        .unwrap_or_else(|| NO_GPU.to_string())
+struct Identity<'a> {
+    uuid_of_bdf: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    known_gpus: BTreeSet<&'a str>,
 }
 
-fn summarize_group(id: String, lines: &[&Line]) -> GpuSummary {
+impl<'a> Identity<'a> {
+    fn of(lines: &[&'a Line]) -> Identity<'a> {
+        let mut uuid_of_bdf: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut known_gpus = BTreeSet::new();
+        for line in lines {
+            let Some(bdf) = line.gpu_bdf.as_deref() else {
+                continue;
+            };
+            if let Some(uuid) = line.gpu_uuid.as_deref() {
+                uuid_of_bdf.entry(bdf).or_default().insert(uuid);
+            }
+            if line.gpu_uuid.is_some() || line.model.is_some() || line.kind != PORT_KIND {
+                known_gpus.insert(bdf);
+            }
+        }
+        Identity {
+            uuid_of_bdf,
+            known_gpus,
+        }
+    }
+
+    fn key(&self, line: &Line) -> String {
+        if let Some(uuid) = &line.gpu_uuid {
+            return uuid.clone();
+        }
+        let Some(bdf) = line.gpu_bdf.as_deref() else {
+            return NO_GPU.to_string();
+        };
+        match self.uuid_of_bdf.get(bdf) {
+            Some(uuids) if uuids.len() == 1 => uuids.iter().next().unwrap_or(&bdf).to_string(),
+            _ => bdf.to_string(),
+        }
+    }
+
+    fn is_gpu(&self, summary: &GpuSummary) -> bool {
+        summary.uuid.is_some()
+            || summary
+                .bdfs
+                .iter()
+                .any(|b| self.known_gpus.contains(b.as_str()))
+    }
+}
+
+fn summarize_group(id: String, lines: &[&Line], identity: &Identity) -> GpuSummary {
     let incidents: BTreeSet<&str> = lines.iter().map(|l| l.incident_id.as_str()).collect();
     let boots: BTreeSet<&str> = lines.iter().map(|l| l.boot_id.as_str()).collect();
     let hardware: Vec<&&Line> = lines.iter().filter(|l| l.is_hardware()).collect();
@@ -92,13 +135,19 @@ fn summarize_group(id: String, lines: &[&Line]) -> GpuSummary {
         hardware.iter().map(|l| l.incident_id.as_str()).collect();
     let hardware_boots: BTreeSet<&str> = hardware.iter().map(|l| l.boot_id.as_str()).collect();
     let bdfs: BTreeSet<String> = lines.iter().filter_map(|l| l.gpu_bdf.clone()).collect();
-    let mut codes: BTreeMap<(String, Option<u32>), u64> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, Option<u32>), BTreeSet<&str>> = BTreeMap::new();
     for line in lines {
-        *codes.entry((line.kind.clone(), line.code)).or_insert(0) += 1;
+        seen.entry((line.kind.clone(), line.code))
+            .or_default()
+            .insert(line.incident_id.as_str());
     }
-    let mut codes: Vec<CodeCount> = codes
+    let mut codes: Vec<CodeCount> = seen
         .into_iter()
-        .map(|((kind, code), count)| CodeCount { kind, code, count })
+        .map(|((kind, code), ids)| CodeCount {
+            kind,
+            code,
+            count: ids.len() as u64,
+        })
         .collect();
     codes.sort_by(|a, b| {
         b.count
@@ -108,7 +157,7 @@ fn summarize_group(id: String, lines: &[&Line]) -> GpuSummary {
     });
     let first = lines.iter().map(|l| l.at_ms).min().unwrap_or(0);
     let last = lines.iter().map(|l| l.at_ms).max().unwrap_or(0);
-    GpuSummary {
+    let mut summary = GpuSummary {
         uuid: lines.iter().find_map(|l| l.gpu_uuid.clone()),
         model: lines.iter().rev().find_map(|l| l.model.clone()),
         bdfs: bdfs.into_iter().collect(),
@@ -127,7 +176,11 @@ fn summarize_group(id: String, lines: &[&Line]) -> GpuSummary {
             hardware_boots.len(),
         ),
         id,
+    };
+    if summary.verdict == Verdict::Replace && !identity.is_gpu(&summary) {
+        summary.verdict = Verdict::Watch;
     }
+    summary
 }
 
 pub fn summarize(loaded: &Loaded, days: u64, now_ms: i64) -> Summary {
@@ -135,13 +188,24 @@ pub fn summarize(loaded: &Loaded, days: u64, now_ms: i64) -> Summary {
         .unwrap_or(i64::MAX)
         .saturating_mul(DAY_MS);
     let oldest = now_ms.saturating_sub(window_ms);
+    let latest = now_ms.saturating_add(FUTURE_SLACK_MS);
+    let mut skipped = loaded.skipped;
+    let mut valid: Vec<&Line> = Vec::new();
+    for line in &loaded.lines {
+        if line.at_ms > latest {
+            skipped += 1;
+        } else {
+            valid.push(line);
+        }
+    }
+    let identity = Identity::of(&valid);
     let mut groups: BTreeMap<String, Vec<&Line>> = BTreeMap::new();
-    for line in loaded.lines.iter().filter(|l| l.at_ms >= oldest) {
-        groups.entry(group_key(line)).or_default().push(line);
+    for line in valid.iter().filter(|l| l.at_ms >= oldest) {
+        groups.entry(identity.key(line)).or_default().push(line);
     }
     let mut gpus: Vec<GpuSummary> = groups
         .into_iter()
-        .map(|(id, lines)| summarize_group(id, &lines))
+        .map(|(id, lines)| summarize_group(id, &lines, &identity))
         .collect();
     gpus.sort_by(|a, b| {
         a.verdict
@@ -151,7 +215,7 @@ pub fn summarize(loaded: &Loaded, days: u64, now_ms: i64) -> Summary {
     });
     Summary {
         window_days: days,
-        skipped: loaded.skipped,
+        skipped,
         gpus,
     }
 }
@@ -344,8 +408,8 @@ mod tests {
         let l = loaded(vec![
             line("a", "b1", 3, Some("GPU-1"), "0000:3b:00.0", 79),
             line("b", "b2", 2, Some("GPU-1"), "0000:86:00.0", 79),
-            line("c", "b2", 2, None, "0000:3b:00.0", 13),
-            line("d", "b2", 2, None, "0000:3b:00.0", 13),
+            line("c", "b2", 2, None, "0000:5e:00.0", 13),
+            line("d", "b2", 2, None, "0000:5e:00.0", 13),
         ]);
         let s = summarize(&l, 30, NOW);
         assert_eq!(s.gpus.len(), 2);
@@ -353,7 +417,7 @@ mod tests {
         assert_eq!(by_uuid.bdfs, ["0000:3b:00.0", "0000:86:00.0"]);
         assert_eq!(by_uuid.uuid.as_deref(), Some("GPU-1"));
         assert_eq!(by_uuid.incidents, 2);
-        let by_bdf = s.gpus.iter().find(|g| g.id == "0000:3b:00.0").unwrap();
+        let by_bdf = s.gpus.iter().find(|g| g.id == "0000:5e:00.0").unwrap();
         assert_eq!(by_bdf.uuid, None);
         assert_eq!(by_bdf.incidents, 2);
         assert_eq!(
@@ -364,6 +428,133 @@ mod tests {
                 count: 2
             }]
         );
+    }
+
+    #[test]
+    fn a_line_without_a_uuid_joins_the_only_uuid_seen_on_its_bdf() {
+        let l = loaded(vec![
+            line("old", "b1", 3, None, "0000:3b:00.0", 79),
+            line("new", "b2", 1, Some("GPU-1"), "0000:3b:00.0", 79),
+        ]);
+        let s = summarize(&l, 30, NOW);
+        assert_eq!(s.gpus.len(), 1);
+        assert_eq!(s.gpus[0].id, "GPU-1");
+        assert_eq!(s.gpus[0].incidents, 2);
+        assert_eq!(s.gpus[0].verdict, Verdict::Replace);
+    }
+
+    #[test]
+    fn a_bdf_seen_with_two_uuids_keeps_its_uuidless_lines_apart() {
+        let l = loaded(vec![
+            line("old", "b1", 5, None, "0000:3b:00.0", 79),
+            line("a", "b2", 4, Some("GPU-1"), "0000:3b:00.0", 79),
+            line("b", "b3", 1, Some("GPU-2"), "0000:3b:00.0", 79),
+        ]);
+        let s = summarize(&l, 30, NOW);
+        let ids: Vec<&str> = s.gpus.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(s.gpus.len(), 3, "{ids:?}");
+        assert!(ids.contains(&"0000:3b:00.0"));
+        assert!(s.gpus.iter().all(|g| g.incidents == 1));
+        assert!(!s.any_replace());
+    }
+
+    #[test]
+    fn the_uuid_map_uses_lines_outside_the_window_too() {
+        let l = loaded(vec![
+            line("recent", "b2", 1, None, "0000:3b:00.0", 79),
+            line("ancient", "b0", 90, Some("GPU-1"), "0000:3b:00.0", 79),
+        ]);
+        let s = summarize(&l, 30, NOW);
+        assert_eq!(s.gpus.len(), 1);
+        assert_eq!(s.gpus[0].id, "GPU-1");
+    }
+
+    #[test]
+    fn codes_count_distinct_incidents() {
+        let l = loaded(vec![
+            line("a", "b1", 3, Some("GPU-1"), "x:00", 79),
+            line("a", "b1", 3, Some("GPU-1"), "x:00", 79),
+            line("b", "b1", 2, Some("GPU-1"), "x:00", 79),
+        ]);
+        let s = summarize(&l, 30, NOW);
+        assert_eq!(s.gpus[0].codes[0].count, 2);
+        assert_eq!(s.gpus[0].incidents, 2);
+    }
+
+    fn aer(id: &str, boot: &str, bdf: Option<&str>, model: Option<&str>) -> Line {
+        Line {
+            at_ms: NOW - DAY_MS,
+            boot_id: boot.to_string(),
+            incident_id: id.to_string(),
+            gpu_bdf: bdf.map(str::to_string),
+            gpu_uuid: None,
+            model: model.map(str::to_string),
+            kind: "pcie_aer".to_string(),
+            code: None,
+            hardware: Some(true),
+        }
+    }
+
+    #[test]
+    fn the_no_gpu_group_never_reaches_replace() {
+        let lines = (0..4)
+            .map(|i| {
+                let mut l = aer(&format!("i{i}"), &format!("b{i}"), None, None);
+                l.kind = "amd_ras".to_string();
+                l
+            })
+            .collect();
+        let s = summarize(&loaded(lines), 30, NOW);
+        assert_eq!(s.gpus[0].id, "no-gpu");
+        assert_eq!(s.gpus[0].verdict, Verdict::Watch);
+        assert!(!s.any_replace());
+    }
+
+    #[test]
+    fn a_pci_port_known_only_from_aer_never_reaches_replace() {
+        let lines = vec![
+            aer("a", "b1", Some("0000:3a:00.0"), None),
+            aer("b", "b2", Some("0000:3a:00.0"), None),
+        ];
+        let s = summarize(&loaded(lines), 30, NOW);
+        assert_eq!(s.gpus[0].verdict, Verdict::Watch);
+        assert!(!s.any_replace());
+    }
+
+    #[test]
+    fn an_aer_on_a_known_gpu_can_reach_replace() {
+        let lines = vec![
+            aer("a", "b1", Some("0000:3b:00.0"), Some("NVIDIA H100")),
+            aer("b", "b2", Some("0000:3b:00.0"), Some("NVIDIA H100")),
+        ];
+        let s = summarize(&loaded(lines), 30, NOW);
+        assert_eq!(s.gpus[0].verdict, Verdict::Replace);
+    }
+
+    #[test]
+    fn a_port_bdf_is_a_gpu_when_another_kind_names_it() {
+        let mut other = line("c", "b3", 1, None, "0000:3a:00.0", 79);
+        other.model = None;
+        let lines = vec![
+            aer("a", "b1", Some("0000:3a:00.0"), None),
+            aer("b", "b2", Some("0000:3a:00.0"), None),
+            other,
+        ];
+        let s = summarize(&loaded(lines), 30, NOW);
+        assert_eq!(s.gpus[0].verdict, Verdict::Replace);
+    }
+
+    #[test]
+    fn lines_dated_more_than_a_day_ahead_are_skipped_and_counted() {
+        let mut ahead = line("future", "b9", 0, Some("GPU-1"), "x:00", 79);
+        ahead.at_ms = NOW + 2 * DAY_MS;
+        let mut near = line("near", "b8", 0, Some("GPU-1"), "x:00", 79);
+        near.at_ms = NOW + DAY_MS / 2;
+        let mut l = loaded(vec![ahead, near]);
+        l.skipped = 1;
+        let s = summarize(&l, 30, NOW);
+        assert_eq!(s.skipped, 2);
+        assert_eq!(s.gpus[0].incidents, 1);
     }
 
     #[test]
