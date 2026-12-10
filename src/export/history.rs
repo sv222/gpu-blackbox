@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{EventKind, IncidentEvent};
+use crate::bundle::append_lines;
 use crate::history::{
     GpuIdentity, LEDGER_FILE, LEDGER_MAX_BYTES, Line, ROTATED_FILE, lines_for_incident,
 };
@@ -14,6 +15,7 @@ pub struct HistoryLedger {
     dir: PathBuf,
     boot_id: String,
     identities: BTreeMap<String, GpuIdentity>,
+    failing: AtomicBool,
 }
 
 pub fn identities_of(table: Option<&NvidiaTable>) -> BTreeMap<String, GpuIdentity> {
@@ -45,6 +47,7 @@ impl HistoryLedger {
             dir,
             boot_id,
             identities,
+            failing: AtomicBool::new(false),
         }
     }
 
@@ -61,7 +64,9 @@ impl HistoryLedger {
             (&event.kind, event.code),
         );
         for line in lines {
-            if let Err(e) = self.append(&line) {
+            let result = self.append(&line);
+            let first_failure = self.note_result(result.is_ok());
+            if let (Err(e), true) = (&result, first_failure) {
                 tracing::error!(
                     path = %self.dir.join(LEDGER_FILE).display(),
                     error = %e,
@@ -71,22 +76,23 @@ impl HistoryLedger {
         }
     }
 
+    fn note_result(&self, ok: bool) -> bool {
+        if ok {
+            self.failing.store(false, Ordering::Relaxed);
+            false
+        } else {
+            !self.failing.swap(true, Ordering::Relaxed)
+        }
+    }
+
     fn append(&self, line: &Line) -> io::Result<()> {
         let path = self.dir.join(LEDGER_FILE);
         self.rotate_if_full(&path)?;
-        let mut text = serde_json::to_string(line).map_err(io::Error::other)?;
-        text.push('\n');
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(text.as_bytes())?;
-        file.flush()
+        append_lines(&path, std::slice::from_ref(line))
     }
 
     fn rotate_if_full(&self, path: &Path) -> io::Result<()> {
-        match fs::metadata(path) {
+        match fs::symlink_metadata(path) {
             Ok(meta) if meta.len() > LEDGER_MAX_BYTES => {
                 fs::rename(path, self.dir.join(ROTATED_FILE))
             }
@@ -224,6 +230,50 @@ mod tests {
         .unwrap();
         ledger(&dir).record(&event(EventKind::Opened, "i1"));
         assert!(!dir.path().join(ROTATED_FILE).exists());
+    }
+
+    #[test]
+    fn a_planted_symlink_is_never_followed() {
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(LEDGER_FILE)).unwrap();
+        ledger(&dir).record(&event(EventKind::Opened, "i1"));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn a_torn_last_line_is_closed_before_the_next_line() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(LEDGER_FILE), "{\"at_ms\":1,\"boot").unwrap();
+        ledger(&dir).record(&event(EventKind::Opened, "i1"));
+        let text = fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(serde_json::from_str::<Line>(lines[0]).is_err());
+        assert_eq!(
+            serde_json::from_str::<Line>(lines[1]).unwrap().incident_id,
+            "i1"
+        );
+    }
+
+    #[test]
+    fn the_line_keeps_the_documented_key_order() {
+        let dir = TempDir::new().unwrap();
+        ledger(&dir).record(&event(EventKind::Opened, "i1"));
+        let text = fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
+        assert!(text.starts_with("{\"at_ms\":1700000000000,\"boot_id\":\"boot-1\""));
+    }
+
+    #[test]
+    fn a_failure_is_logged_once_until_a_write_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let ledger = ledger(&dir);
+        assert!(ledger.note_result(false));
+        assert!(!ledger.note_result(false));
+        assert!(!ledger.note_result(false));
+        assert!(!ledger.note_result(true));
+        assert!(ledger.note_result(false));
     }
 
     #[test]

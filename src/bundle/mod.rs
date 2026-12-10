@@ -188,7 +188,10 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn ends_with_newline(path: &Path) -> io::Result<bool> {
-    let mut f = File::open(path)?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     if f.metadata()?.len() == 0 {
         return Ok(true);
     }
@@ -199,10 +202,14 @@ fn ends_with_newline(path: &Path) -> io::Result<bool> {
 }
 
 fn append_json_lines(path: &Path, lines: &[serde_json::Value]) -> io::Result<()> {
+    append_lines(path, lines)
+}
+
+pub(crate) fn append_lines<T: serde::Serialize>(path: &Path, lines: &[T]) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    let created = !path.exists();
+    let created = fs::symlink_metadata(path).is_err();
     let mut buf = Vec::new();
     if !created && !ends_with_newline(path)? {
         buf.push(b'\n');
@@ -215,6 +222,7 @@ fn append_json_lines(path: &Path, lines: &[serde_json::Value]) -> io::Result<()>
         .append(true)
         .create(true)
         .mode(PRIVATE_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     if created {
         f.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
