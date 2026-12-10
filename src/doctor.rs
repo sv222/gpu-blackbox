@@ -1,11 +1,14 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{AT_FDCWD, AtFlags};
 use nix::unistd::{AccessFlags, faccessat};
 
 use crate::config::Config;
 use crate::fs::RootFs;
+use crate::guard::{Bounded, run_bounded};
 use crate::kmsg::device::open_source;
 use crate::nvml::nvml_device_count;
 
@@ -15,6 +18,11 @@ const DRM_DIR: &str = "/sys/class/drm";
 const DEVCD_DIR: &str = "/sys/class/devcoredump";
 const PROC_FD_PROBE: &str = "/proc/1/fd";
 const COUNTER_SUFFIX: &str = "_err_count";
+const TIMEOUT_DETAIL: &str = "timed out (driver read stuck)";
+const TIMEOUT_FIX: &str = "check dmesg for GPU errors; the driver may need a reset";
+const NOT_RUN_DETAIL: &str = "not run: timeout reached";
+const NOT_RUN_FIX: &str = "raise --timeout, or fix the stuck check above first";
+const PANIC_DETAIL: &str = "check panicked";
 const KMSG_PERM_FIX: &str = "run as root or grant CAP_SYSLOG; check kernel.dmesg_restrict";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,31 +209,112 @@ fn state_dir_check(dir: &Path) -> Check {
     }
 }
 
-fn doctor_probing(
-    fs: &dyn RootFs,
-    cfg: &Config,
-    state_dir: &Path,
-    nvml_probe: NvmlProbe,
-) -> Vec<Check> {
-    let cards = drm_cards(fs);
+pub type NvmlProbeFn = dyn Fn(Option<&Path>) -> Result<u32, String> + Send + Sync;
+
+type Job = (&'static str, Box<dyn FnOnce() -> Check + Send>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub checks: Vec<Check>,
+    pub timed_out: bool,
+}
+
+fn timed_out_check(name: &'static str) -> Check {
+    Check::fail(name, TIMEOUT_DETAIL, TIMEOUT_FIX)
+}
+
+fn doctor_jobs(
+    fs: Arc<dyn RootFs>,
+    cfg: Arc<Config>,
+    state_dir: PathBuf,
+    probe: Arc<NvmlProbeFn>,
+) -> Vec<Job> {
+    let job = |name: &'static str, run: Box<dyn FnOnce() -> Check + Send>| -> Job { (name, run) };
     vec![
-        check_kmsg(fs, cfg),
-        check_proc_fd(fs),
-        check_nvml(cfg, nvml_probe),
-        check_drm(&cards),
-        check_amdgpu_ras(fs, &cards),
-        check_devcoredump(fs),
-        check_pmsg(fs, cfg),
-        state_dir_check(state_dir),
+        job("kmsg", {
+            let (fs, cfg) = (fs.clone(), cfg.clone());
+            Box::new(move || check_kmsg(&*fs, &cfg))
+        }),
+        job("proc_fd", {
+            let fs = fs.clone();
+            Box::new(move || check_proc_fd(&*fs))
+        }),
+        job("nvml", {
+            let cfg = cfg.clone();
+            Box::new(move || check_nvml(&cfg, &*probe))
+        }),
+        job("drm", {
+            let fs = fs.clone();
+            Box::new(move || check_drm(&drm_cards(&*fs)))
+        }),
+        job("amdgpu_ras", {
+            let fs = fs.clone();
+            Box::new(move || check_amdgpu_ras(&*fs, &drm_cards(&*fs)))
+        }),
+        job("devcoredump", {
+            let fs = fs.clone();
+            Box::new(move || check_devcoredump(&*fs))
+        }),
+        job("pmsg", {
+            let (fs, cfg) = (fs.clone(), cfg.clone());
+            Box::new(move || check_pmsg(&*fs, &cfg))
+        }),
+        job("state_dir", Box::new(move || state_dir_check(&state_dir))),
     ]
 }
 
-pub fn doctor_with_state_dir(fs: &dyn RootFs, cfg: &Config, state_dir: &Path) -> Vec<Check> {
-    doctor_probing(fs, cfg, state_dir, &nvml_device_count)
+fn run_jobs(jobs: Vec<Job>, timeout: Duration) -> Report {
+    let deadline = Instant::now() + timeout;
+    let mut checks = Vec::with_capacity(jobs.len());
+    let mut timed_out = false;
+    for (name, run) in jobs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            checks.push(Check::fail(name, NOT_RUN_DETAIL, NOT_RUN_FIX));
+            continue;
+        }
+        let check = match run_bounded(&format!("gbb-doctor-{name}"), left, run) {
+            Bounded::Done(check) => check,
+            Bounded::TimedOut => {
+                timed_out = true;
+                timed_out_check(name)
+            }
+            Bounded::Panicked => Check {
+                name,
+                ok: false,
+                detail: PANIC_DETAIL.to_string(),
+                fix: None,
+            },
+            Bounded::Failed(reason) => Check {
+                name,
+                ok: false,
+                detail: reason,
+                fix: None,
+            },
+        };
+        checks.push(check);
+    }
+    Report { checks, timed_out }
 }
 
-pub fn doctor(fs: &dyn RootFs, cfg: &Config) -> Vec<Check> {
-    doctor_with_state_dir(fs, cfg, Path::new(DEFAULT_STATE_DIR))
+fn doctor_probing(
+    fs: Arc<dyn RootFs>,
+    cfg: Arc<Config>,
+    state_dir: PathBuf,
+    probe: Arc<NvmlProbeFn>,
+    timeout: Duration,
+) -> Report {
+    run_jobs(doctor_jobs(fs, cfg, state_dir, probe), timeout)
+}
+
+pub fn doctor_guarded(
+    fs: Arc<dyn RootFs>,
+    cfg: Arc<Config>,
+    state_dir: PathBuf,
+    timeout: Duration,
+) -> Report {
+    doctor_probing(fs, cfg, state_dir, Arc::new(nvml_device_count), timeout)
 }
 
 pub fn render_table(checks: &[Check]) -> String {
@@ -265,6 +354,8 @@ pub fn render_table(checks: &[Check]) -> String {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
 
     use tempfile::TempDir;
 
@@ -293,8 +384,15 @@ mod tests {
         Err("NVML init failed: test".to_string())
     }
 
-    fn doctor_offline(fs: &dyn RootFs, cfg: &Config) -> Vec<Check> {
-        doctor_probing(fs, cfg, Path::new(DEFAULT_STATE_DIR), &no_nvml)
+    fn doctor_offline(fs: FixtureFs, cfg: &Config) -> Vec<Check> {
+        doctor_probing(
+            Arc::new(fs),
+            Arc::new(cfg.clone()),
+            PathBuf::from(DEFAULT_STATE_DIR),
+            Arc::new(no_nvml),
+            Duration::from_secs(30),
+        )
+        .checks
     }
 
     fn by_name<'a>(checks: &'a [Check], name: &str) -> &'a Check {
@@ -308,7 +406,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("dev")).unwrap();
         fs::write(dir.path().join("dev/kmsg"), "6,1,100,-;hello\n").unwrap();
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        let checks = doctor_offline(&fx, &Config::default());
+        let checks = doctor_offline(fx, &Config::default());
         let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
         assert_eq!(
             names,
@@ -328,6 +426,93 @@ mod tests {
         assert!(!nvml.ok);
         assert!(!nvml.detail.is_empty());
         assert!(!by_name(&checks, "pmsg").ok);
+    }
+
+    fn blocking_probe() -> (Arc<NvmlProbeFn>, mpsc::Sender<()>) {
+        let (tx, rx) = mpsc::channel::<()>();
+        let rx = Mutex::new(rx);
+        let probe = Arc::new(move |_lib: Option<&Path>| {
+            let _ = rx.lock().unwrap().recv();
+            Ok(1)
+        });
+        (probe, tx)
+    }
+
+    #[test]
+    fn a_stuck_check_fails_with_the_timeout_text_and_the_rest_are_not_run() {
+        let dir = TempDir::new().unwrap();
+        copy_tree(&basic_root(), dir.path());
+        fs::create_dir_all(dir.path().join("dev")).unwrap();
+        fs::write(dir.path().join("dev/kmsg"), "6,1,100,-;hello\n").unwrap();
+        let (probe, _keep_blocked) = blocking_probe();
+        let started = Instant::now();
+        let report = doctor_probing(
+            Arc::new(FixtureFs::new(dir.path().to_path_buf())),
+            Arc::new(Config::default()),
+            dir.path().to_path_buf(),
+            probe,
+            Duration::from_secs(1),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(report.timed_out);
+        assert_eq!(report.checks.len(), 8);
+        let nvml = by_name(&report.checks, "nvml");
+        assert!(!nvml.ok);
+        assert_eq!(nvml.detail, "timed out (driver read stuck)");
+        assert_eq!(
+            nvml.fix.as_deref(),
+            Some("check dmesg for GPU errors; the driver may need a reset")
+        );
+        assert!(by_name(&report.checks, "kmsg").ok);
+        for name in ["drm", "amdgpu_ras", "devcoredump", "pmsg", "state_dir"] {
+            let check = by_name(&report.checks, name);
+            assert!(!check.ok, "{name}");
+            assert_eq!(check.detail, "not run: timeout reached", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_timeout_is_a_total_deadline() {
+        let slow: Job = (
+            "slow",
+            Box::new(|| {
+                thread::sleep(Duration::from_millis(600));
+                Check::pass("slow", "done")
+            }),
+        );
+        let quick: Job = ("quick", Box::new(|| Check::pass("quick", "done")));
+        let report = run_jobs(vec![slow, quick], Duration::from_millis(300));
+        assert!(report.timed_out);
+        assert_eq!(report.checks[0].detail, "timed out (driver read stuck)");
+        assert_eq!(report.checks[1].detail, "not run: timeout reached");
+        let roomy: Job = ("quick", Box::new(|| Check::pass("quick", "done")));
+        assert!(!run_jobs(vec![roomy], Duration::from_secs(5)).timed_out);
+    }
+
+    #[test]
+    fn a_panicking_check_fails_without_a_driver_fix() {
+        let boom: Job = ("boom", Box::new(|| panic!("boom")));
+        let after: Job = ("after", Box::new(|| Check::pass("after", "done")));
+        let report = run_jobs(vec![boom, after], Duration::from_secs(5));
+        assert!(!report.timed_out);
+        assert!(!report.checks[0].ok);
+        assert_eq!(report.checks[0].detail, "check panicked");
+        assert_eq!(report.checks[0].fix, None);
+        assert!(report.checks[1].ok);
+    }
+
+    #[test]
+    fn a_finished_run_is_not_marked_timed_out() {
+        let dir = TempDir::new().unwrap();
+        let report = doctor_probing(
+            Arc::new(FixtureFs::new(dir.path().to_path_buf())),
+            Arc::new(Config::default()),
+            dir.path().to_path_buf(),
+            Arc::new(no_nvml),
+            Duration::from_secs(30),
+        );
+        assert!(!report.timed_out);
+        assert_eq!(report.checks.len(), 8);
     }
 
     fn file_set(root: &Path) -> Vec<PathBuf> {
@@ -355,7 +540,7 @@ mod tests {
         fs::write(dir.path().join("dev/pmsg0.rdev"), "249:0\n").unwrap();
         let before = file_set(dir.path());
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        let checks = doctor_offline(&fx, &Config::default());
+        let checks = doctor_offline(fx, &Config::default());
         assert!(by_name(&checks, "pmsg").ok);
         assert_eq!(file_set(dir.path()), before);
         assert!(!dir.path().join("dev/pmsg0").exists());
@@ -397,7 +582,7 @@ mod tests {
     #[test]
     fn missing_kmsg_is_not_ok() {
         let fx = FixtureFs::new(basic_root());
-        let checks = doctor_offline(&fx, &Config::default());
+        let checks = doctor_offline(fx, &Config::default());
         let kmsg = by_name(&checks, "kmsg");
         assert!(!kmsg.ok);
         assert!(kmsg.fix.is_some());
@@ -427,7 +612,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("sys/class/drm/card0-DP-1")).unwrap();
         fs::create_dir_all(dir.path().join("sys/class/devcoredump")).unwrap();
         let fx = FixtureFs::new(dir.path().to_path_buf());
-        let checks = doctor_offline(&fx, &Config::default());
+        let checks = doctor_offline(fx, &Config::default());
         let drm = by_name(&checks, "drm");
         assert!(drm.ok);
         assert!(drm.detail.starts_with('2'));
@@ -449,7 +634,14 @@ mod tests {
         let file = dir.path().join("plain");
         fs::write(&file, "x").unwrap();
         assert!(!state_dir_check(&file).ok);
-        let checks = doctor_probing(&fx, &cfg, dir.path(), &no_nvml);
+        let checks = doctor_probing(
+            Arc::new(fx),
+            Arc::new(cfg),
+            dir.path().to_path_buf(),
+            Arc::new(no_nvml),
+            Duration::from_secs(30),
+        )
+        .checks;
         assert!(by_name(&checks, "state_dir").ok);
     }
 

@@ -319,3 +319,205 @@ fn replay_writes_state_and_access_log() {
     ]);
     assert_eq!(missing.status.code(), Some(2));
 }
+
+fn make_fifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+}
+
+#[test]
+fn snapshot_stops_after_the_timeout_when_a_driver_read_is_stuck() {
+    let root = TempDir::new().unwrap();
+    copy_tree(&basic_root(), root.path());
+    make_fifo(
+        &root
+            .path()
+            .join("proc/driver/nvidia/gpus/0000%3A3b%3A00.0/information"),
+    );
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let started = std::time::Instant::now();
+    let out = run(&[
+        "snapshot",
+        "--root",
+        path_arg(root.path()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--timeout",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "snapshot timed out after 1 s: a GPU driver read is stuck"
+    );
+}
+
+#[test]
+fn doctor_reports_a_stuck_check_and_exits_3_after_the_table() {
+    let root = root_with_kmsg();
+    make_fifo(&root.path().join("dev/pmsg0"));
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let state = TempDir::new().unwrap();
+    let out = run(&[
+        "doctor",
+        "--root",
+        path_arg(root.path()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--state-dir",
+        path_arg(state.path()),
+        "--timeout",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let table = String::from_utf8(out.stdout).unwrap();
+    let pmsg = table.lines().find(|l| l.starts_with("pmsg")).unwrap();
+    assert!(pmsg.contains("no"), "{pmsg}");
+    assert!(pmsg.contains("timed out (driver read stuck)"), "{pmsg}");
+    assert!(
+        pmsg.contains("check dmesg for GPU errors; the driver may need a reset"),
+        "{pmsg}"
+    );
+    let kmsg = table.lines().find(|l| l.starts_with("kmsg")).unwrap();
+    assert!(kmsg.contains("yes"), "{kmsg}");
+    let state_dir = table.lines().find(|l| l.starts_with("state_dir")).unwrap();
+    assert!(
+        state_dir.contains("not run: timeout reached"),
+        "{state_dir}"
+    );
+}
+
+#[test]
+fn a_zero_timeout_is_rejected() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = run(&[
+        "snapshot",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+        "--timeout",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+fn history_bundle(state: &Path, id: &str, boot: &str, opened_ms: i64, code: u32, uuid: &str) {
+    let dir = state.join("incidents").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let stamp = |ms: i64| serde_json::json!({"mono_us": 1, "wall_ms": ms});
+    let incident = serde_json::json!({
+        "schema_version": 1,
+        "incident_id": id,
+        "status": "closed",
+        "pinned": false,
+        "related_to": null,
+        "followup_count": 0,
+        "last_followup_at": null,
+        "suppressed_before": 0,
+        "quarantine": [],
+        "opened_at": stamp(opened_ms),
+        "closed_at": stamp(opened_ms + 1000),
+        "node": {"hostname": "h", "boot_id": boot, "kernel": "6.8"},
+        "triggers": [{
+            "kind": {"kind": "nvidia_xid", "code": code, "pid": null, "name": null},
+            "code": code,
+            "gpu_bdf": "0000:3b:00.0",
+            "source": ["kmsg"],
+            "kmsg_seq": null,
+            "kmsg_ts_usec": null,
+            "received_at": stamp(opened_ms),
+            "event_time_us": 0,
+            "backfilled": false,
+            "raw": []
+        }],
+        "windows": {"pre_count": 0, "post_count": 0, "period_ms": 5000, "first_at": null, "last_at": null},
+        "attribution": {"candidates": [], "unattributed": []},
+        "collection": {"sources": [], "warnings": [], "errors": [], "redacted": [], "truncated": []},
+        "files": []
+    });
+    fs::write(dir.join("incident.json"), incident.to_string()).unwrap();
+    let env = serde_json::json!({"gpus": [{"bdf": "0000:3b:00.0", "model": "NVIDIA H100", "uuid": uuid}]});
+    fs::write(dir.join("environment.json"), env.to_string()).unwrap();
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn history_exits_1_for_a_gpu_to_replace_and_prints_json() {
+    let state = TempDir::new().unwrap();
+    let day = 86_400_000;
+    history_bundle(state.path(), "a", "boot-1", now_ms() - 2 * day, 79, "GPU-1");
+    history_bundle(state.path(), "b", "boot-2", now_ms() - day, 79, "GPU-1");
+    let out = run(&[
+        "history",
+        "--state-dir",
+        path_arg(state.path()),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["window_days"], 30);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["gpus"][0]["id"], "GPU-1");
+    assert_eq!(json["gpus"][0]["verdict"], "replace");
+    assert_eq!(json["gpus"][0]["boots"], 2);
+
+    let text = run(&["history", "--state-dir", path_arg(state.path())]);
+    assert_eq!(text.status.code(), Some(1));
+    let table = String::from_utf8(text.stdout).unwrap();
+    assert!(table.starts_with("GPU"), "{table}");
+    assert!(table.contains("replace"), "{table}");
+}
+
+#[test]
+fn history_exits_0_when_nothing_is_to_replace_and_honours_days() {
+    let state = TempDir::new().unwrap();
+    let day = 86_400_000;
+    history_bundle(
+        state.path(),
+        "a",
+        "boot-1",
+        now_ms() - 40 * day,
+        79,
+        "GPU-1",
+    );
+    history_bundle(state.path(), "b", "boot-2", now_ms() - day, 79, "GPU-1");
+    let out = run(&["history", "--state-dir", path_arg(state.path())]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8(out.stdout).unwrap().contains("watch"));
+    let wide = run(&[
+        "history",
+        "--state-dir",
+        path_arg(state.path()),
+        "--days",
+        "60",
+    ]);
+    assert_eq!(wide.status.code(), Some(1));
+}
+
+#[test]
+fn history_on_a_missing_state_dir_exits_2() {
+    let state = TempDir::new().unwrap();
+    let out = run(&[
+        "history",
+        "--state-dir",
+        path_arg(&state.path().join("nope")),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}

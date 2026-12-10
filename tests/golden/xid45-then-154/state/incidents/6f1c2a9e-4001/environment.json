@@ -7,49 +7,57 @@
       "bdf": "0000:19:00.0",
       "minor": 0,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000000"
     },
     {
       "bdf": "0000:3b:00.0",
       "minor": 1,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000001"
     },
     {
       "bdf": "0000:4c:00.0",
       "minor": 2,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000002"
     },
     {
       "bdf": "0000:5e:00.0",
       "minor": 3,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000003"
     },
     {
       "bdf": "0000:9b:00.0",
       "minor": 4,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000004"
     },
     {
       "bdf": "0000:bb:00.0",
       "minor": 5,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000005"
     },
     {
       "bdf": "0000:cb:00.0",
       "minor": 6,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000006"
     },
     {
       "bdf": "0000:db:00.0",
       "minor": 7,
       "model": "NVIDIA H100 80GB HBM3",
-      "skipped": null
+      "skipped": null,
+      "uuid": "GPU-00000000-0000-4000-8000-000000000007"
     }
   ],
   "kernel": "6.8.0-45-generic",

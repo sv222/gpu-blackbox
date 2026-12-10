@@ -79,12 +79,16 @@ pub fn read_environment(fs: &dyn RootFs, nvidia: Option<&NvidiaTable>) -> serde_
             t.gpus
                 .iter()
                 .map(|g| {
-                    serde_json::json!({
+                    let mut gpu = serde_json::json!({
                         "bdf": g.bdf.as_str(),
                         "minor": g.minor,
                         "model": g.model,
                         "skipped": g.skipped,
-                    })
+                    });
+                    if let Some(uuid) = &g.uuid {
+                        gpu["uuid"] = serde_json::Value::String(uuid.clone());
+                    }
+                    gpu
                 })
                 .collect()
         })
@@ -206,6 +210,7 @@ mod tests {
                 bdf: Bdf::parse("0000:3b:00.0").unwrap(),
                 minor: 3,
                 model: Some("NVIDIA H100".into()),
+                uuid: None,
                 skipped: None,
             }],
             driver_version: Some("550.54.15".into()),
@@ -307,6 +312,7 @@ mod tests {
                 bdf: Bdf::parse("0000:3b:00.0").unwrap(),
                 minor: 0,
                 model: None,
+                uuid: None,
                 skipped: None,
             }],
             driver_version: None,
@@ -316,6 +322,26 @@ mod tests {
             env["gpu_pci_paths"],
             json!({"0000:3b:00.0": ["0000:3a:00.0"]})
         );
+    }
+
+    #[test]
+    fn environment_lists_the_gpu_uuid_when_known() {
+        let dir = node_root();
+        let fs = FixtureFs::new(dir.path().to_path_buf());
+        let table = NvidiaTable {
+            gpus: vec![NvidiaGpu {
+                bdf: Bdf::parse("0000:3b:00.0").unwrap(),
+                minor: 0,
+                model: None,
+                uuid: Some("GPU-aaa".into()),
+                skipped: None,
+            }],
+            driver_version: None,
+        };
+        let env = read_environment(&fs, Some(&table));
+        assert_eq!(env["gpus"][0]["uuid"], "GPU-aaa");
+        let bare = read_environment(&fs, None);
+        assert_eq!(bare["gpus"], json!([]));
     }
 
     #[test]

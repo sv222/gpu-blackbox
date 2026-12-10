@@ -35,6 +35,7 @@ The bundle also has the node state before and after the fault, the raw kernel li
 - `replay` demo with no GPU and no root: [Try it without a GPU](#try-it-without-a-gpu)
 - Prometheus metrics through the node-exporter textfile collector: [Metrics and alerts](#prometheus)
 - `on_incident` hook for Slack, S3 or draining a node: [Run a command on each incident](#run-a-command-on-each-incident)
+- `history` groups faults by GPU UUID across boots and says `replace`, `watch` or `ok`: [Find GPUs that keep failing](#find-gpus-that-keep-failing)
 - `npd-check` for node-problem-detector, with a `GPUFault` node condition: [node-problem-detector](#node-problem-detector)
 - Helm chart, DaemonSet, container image and systemd unit: [Install on Kubernetes](#install-on-kubernetes), [Run with systemd](#run-with-systemd)
 - Private by default: no network calls, no listener, `environ` not read unless you opt in, secrets masked: [Data and privacy](#data-and-privacy)
@@ -171,6 +172,14 @@ It prints a table with the columns `NAME`, `OK`, `DETAIL` and `FIX`. The checks 
 
 The exit code is 0 if `kmsg` works, and 1 if not. Other failed checks are normal on nodes without that hardware. For example, `amdgpu_ras` fails on an NVIDIA node.
 
+### Stuck driver reads
+
+A wedged GPU driver can block a read of `/proc/driver/nvidia` or an NVML call for ever. `doctor` runs each check on its own thread. `--timeout SECONDS` (default 30) is the total time for all checks. Each check gets the time that is left. When no time is left, the checks that have not started are not run.
+
+A check that does not finish is shown as failed, with the detail `timed out (driver read stuck)` and the fix `check dmesg for GPU errors; the driver may need a reset`. The checks after it get the time that is left. A check that has no time left is shown as failed with the detail `not run: timeout reached`. A check that panics is shown as failed with the detail `check panicked`. If any check timed out or was not run, the exit code is 3, whatever `kmsg` says.
+
+`snapshot` reads the node on a worker thread. If it does not finish within `--timeout` seconds, it prints `snapshot timed out after N s: a GPU driver read is stuck` to stderr and exits with code 3. Both commands leave the stuck thread behind. A thread in an uninterruptible kernel wait can delay the end of the process.
+
 ## Run
 
 ```
@@ -185,9 +194,10 @@ sudo gpu-blackbox run [--root DIR] [--state-dir DIR] [--config FILE]
 
 Other commands:
 
-- `gpu-blackbox snapshot [--root DIR] [--config FILE]` prints one ring entry as JSON.
+- `gpu-blackbox snapshot [--root DIR] [--config FILE] [--timeout SECONDS]` prints one ring entry as JSON. It stops after `--timeout` seconds (default 30) if a driver read is stuck.
+- `gpu-blackbox history [--state-dir DIR] [--days N] [--format text|json]` shows which GPU keeps failing: [Find GPUs that keep failing](#find-gpus-that-keep-failing).
 - `gpu-blackbox schema` prints the JSON Schema of `incident.json`.
-- `gpu-blackbox doctor [--root DIR] [--config FILE] [--state-dir DIR]` as above.
+- `gpu-blackbox doctor [--root DIR] [--config FILE] [--state-dir DIR] [--timeout SECONDS]` as above.
 
 ### Config
 
@@ -264,6 +274,44 @@ env_allowlist = ["RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_
 
 The values are stored in `env` of each candidate. See [Data and privacy](#data-and-privacy).
 
+## Find GPUs that keep failing
+
+A bundle tells you about one fault. To decide if a card must go back to the vendor, you need the history of that one card across boots. `history` gives it:
+
+```
+sudo gpu-blackbox history [--state-dir DIR] [--days N] [--format text|json]
+```
+
+```
+GPU                                       BDF           MODEL                  INCIDENTS  BOOTS  FIRST       LAST        CODES               VERDICT
+GPU-7c1e4a52-9d3b-4f60-a1b2-0c5d8e9f1a23  0000:3b:00.0  NVIDIA H100 80GB HBM3  4          3      2026-11-14  2026-12-07  xid79 x3, xid45 x1  replace
+GPU-e2a90b17-64c8-4d3e-b5f1-8a7c6d5e4f30  0000:5e:00.0  NVIDIA H100 80GB HBM3  1          1      2026-12-03  2026-12-03  xid48 x1            watch
+GPU-0b83d6e1-52aa-4c19-8e07-3f4a6b7c8d90  0000:86:00.0  NVIDIA H100 80GB HBM3  1          1      2026-12-02  2026-12-02  xid13 x1            ok
+```
+
+How it works:
+
+- The daemon appends one JSON line per GPU to `gpu-history.jsonl` in the state dir when an incident opens. The line has the time, boot id, incident id, PCI address, GPU UUID, model, trigger kind, code and a `hardware` flag. The file has mode 0600. At 1 MiB it moves to `gpu-history.jsonl.1`, and the old `.1` file is replaced. Bundle rotation does not touch it, so the history stays after old bundles are deleted. A write error is logged and does not stop the daemon.
+- `history` reads both ledger files. It also reads every bundle under `incidents/` that is not in the ledger yet, so bundles from before this version count. The UUID of such a bundle comes from its `environment.json`, if the UUID is there. Lines and bundles that cannot be parsed are skipped and counted as `skipped`.
+- A GPU is identified by its UUID (NVIDIA, from `/proc/driver/nvidia/gpus/<bdf>/information`). If the UUID is not known, the PCI address is used. AMD and Intel GPUs use the PCI address only. A record without a UUID (for example from a bundle written before this version) joins a UUID group when its PCI address was seen with exactly one UUID in the data. If the address was seen with two or more UUIDs, the card in that slot was changed, and the record stays in its own group by address. A GPU that moves to another slot keeps its history only when its UUID is known.
+- `--days N` is the time window. The default is 30. A record dated more than 1 day in the future is ignored and counted as `skipped`.
+- `history` opens the files with `O_NOFOLLOW` and `O_NONBLOCK` and reads only regular files. A symlink, a FIFO, a device, or a file over the cap (4 MiB for `incident.json` and `environment.json`, 16 MiB for a ledger file) is not read and counts as `skipped`. A file that cannot be opened counts as `skipped` too. A symlinked incident dir or a symlinked `incidents` dir is not followed. `npd-check` reads bundles with the same rules (a symlinked `incidents` dir gives exit 2).
+- The counts in `codes` are numbers of different incidents.
+
+The verdict uses the incidents in the window. A fault counts as hardware when the fault table says its likely cause is `hardware` (for example Xid 48, 79, 95), for an AMD RAS uncorrectable error, and for a fatal PCIe AER error. Application faults, driver faults, ring timeouts and hangs do not count.
+
+| Verdict | Rule |
+|---|---|
+| `replace` | Hardware faults in at least 2 different boots, or 3 or more hardware incidents. |
+| `watch` | At least 1 hardware incident, or 3 or more incidents of any kind. |
+| `ok` | Anything else. |
+
+The table is sorted with `replace` first, then by the number of incidents. With `--format json` you get `window_days`, `skipped` and a `gpus` array with stable keys (`id`, `uuid`, `bdfs`, `model`, `incidents`, `hardware_incidents`, `boots`, `hardware_boots`, `first_at_ms`, `last_at_ms`, `first_at`, `last_at`, `codes`, `verdict`).
+
+A group that is not a known GPU can reach `watch` at most and never sets the exit code to 1. This holds for the group `no-gpu` (incidents with no GPU) and for a group whose only id is a PCI address that only PCIe AER errors name (for example a root port).
+
+The exit code is 0 when no GPU has the verdict `replace`, 1 when at least one has, and 2 when the state dir cannot be read. A cron job or a node check can use this.
+
 ## Metrics and alerts
 
 ### Prometheus
@@ -275,6 +323,37 @@ Set `metrics_textfile` to a `.prom` file in the node_exporter textfile collector
 `on_incident = ["/usr/local/bin/notify", "--urgent"]` runs the command when an incident opens and when it closes. It runs as the daemon user with the daemon environment, stdin closed, no shell. Variables: `GBB_EVENT` (opened or closed), `GBB_INCIDENT_ID`, `GBB_BUNDLE_DIR`, `GBB_KIND`, `GBB_CODE`, `GBB_GPU`, `GBB_POD_UID`, `GBB_CONTAINER_ID`, `GBB_SLURM_JOB_ID`, `GBB_HOSTNAME`. Kind, code and GPU come from the first trigger, pod, container and Slurm job from the first candidate. A missing value is an empty string.
 
 The command never blocks the daemon. It is killed after `on_incident_timeout_seconds`. At most 4 run at once, and extra events are dropped with a warning. Output goes to the log, 4 KiB per stream. The log shows only the program name, not the arguments. Arguments show in `ps`, so keep secrets in the service environment. Examples for a Slack webhook and an S3 upload are in [docs/integrations.md](docs/integrations.md).
+
+#### Send bundles off the node
+
+A node that faults may need a reboot or a rebuild, and the bundle on its disk can be lost. This hook script packs the bundle when the incident closes and uploads it to S3. Save it as `/usr/local/libexec/gbb-upload.sh` and make it executable:
+
+```sh
+#!/bin/sh
+set -eu
+[ "$GBB_EVENT" = closed ] || exit 0
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+archive="$work/bundle.tar.gz"
+tar -C "$(dirname "$GBB_BUNDLE_DIR")" -czf "$archive" "$(basename "$GBB_BUNDLE_DIR")"
+aws s3 cp --only-show-errors "$archive" "s3://my-gpu-bundles/$GBB_HOSTNAME/$GBB_INCIDENT_ID.tar.gz"
+```
+
+Turn it on in the config:
+
+```toml
+on_incident = ["/usr/local/libexec/gbb-upload.sh"]
+on_incident_timeout_seconds = 120
+```
+
+To upload to an HTTP endpoint, replace the last line with `curl --fail --silent --show-error --upload-file "$archive" "https://bundles.example.com/$GBB_HOSTNAME/$GBB_INCIDENT_ID.tar.gz"`. It works the same way.
+
+Notes:
+
+- The hook runs as the same user as the daemon, which is root in the usual setup. Do not put keys in the script or in the `on_incident` arguments. Use an instance role, or a root-only credentials file (mode 0600) outside `/root` and `/home`. The shipped systemd unit sets `ProtectHome=yes`, so `/root/.aws` is not visible to the hook.
+- The hook timeout applies: the hook is killed after `on_incident_timeout_seconds` (default 30). Set it high enough for a slow upload. A killed hook cannot run its `trap`. The archive is in a private temp dir. With `PrivateTmp=yes` in the systemd unit, that dir is removed when the service stops.
+- The hook runs on both events. The `closed` check makes the upload run once per incident, when the bundle is complete.
+- A bundle holds host names, process names and raw kernel lines. See [Data and privacy](#data-and-privacy) before you send it off the node.
 
 ### node-problem-detector
 
@@ -303,7 +382,7 @@ Each incident gets a directory under the state dir:
 - `incident.json`: the summary (schema v1, see below). It is written last, so a reader that sees `status: closed` sees complete files.
 - `ring.jsonl`: one ring entry per line, marked `pre` (before the fault) or `post` (after).
 - `kmsg-tail.txt`: the last raw kernel records, with continuation lines.
-- `environment.json`: kernel version, boot id, driver versions, GPU list, daemon version and config hash. When the PCI tree is readable, it also has `gpu_pci_paths`: the chain of upstream PCI ports for each GPU, read once at start.
+- `environment.json`: kernel version, boot id, driver versions, GPU list (with the GPU UUID when the driver gives one), daemon version and config hash. When the PCI tree is readable, it also has `gpu_pci_paths`: the chain of upstream PCI ports for each GPU, read once at start.
 - `followups.jsonl`: later triggers for the same chronic fault (only if there are any).
 - `attachments/`: devcoredump data (only if there is any).
 
@@ -514,7 +593,7 @@ Read this before you trust a bundle.
 - A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind at one time. A thread that returns later gives its place back. An actor panic restarts the actor up to 3 times. If a left-behind thread blocks process teardown, the daemon does not hide that.
 - NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
 - If a bundle write fails (disk full, read-only file system), the daemon logs one `error` line per incident. The line names the path and the OS error. The incident stays dirty and the write is retried on every tick. A closed incident whose last write failed stays in memory and is retried on every tick. At most 8 such closed incidents wait. When a 9th arrives, the oldest is dropped with an `error` log line. When a write works again, one `info` line says the bundle was written.
-- The `snapshot` command has no stall guard. It can hang on a wedged driver. Use the daemon (`run`) on nodes you suspect. Its output is redacted with the same rules as bundles.
+- `snapshot` and `doctor` stop after `--timeout` seconds (default 30) when a driver read is stuck, and exit with code 3. The stuck thread is left behind. See [Stuck driver reads](#stuck-driver-reads). The `snapshot` output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The daemon does not query a GPU while that GPU is quarantined. With the default policy:
   - Xid 79, 119, 120 and 154 (scope `boot`): no queries until reboot.
@@ -534,12 +613,13 @@ Read this before you trust a bundle.
 - `cmdline` default is `argv0`: only the program path is stored. With `full`, the value of a flag is masked when the flag name contains token, secret, password, passwd, key or credential (`--token X`, `--api-key=X`). The same holds for `KEY=VALUE` pairs and `--env=KEY=VALUE`. URL passwords (`https://user:pass@host`) and `Authorization` or `X-` secret header values are masked too. The rules also run inside a `sh -c` string. With `none`, no command line is stored.
 - Paths under `/home/<user>` and `/root` become `/home/<redacted>` unless `redact_home` is false.
 - `gpu-blackbox snapshot` redacts its output with the same rules as bundles.
+- The GPU UUID is stored in `environment.json`, `ring.jsonl` and `gpu-history.jsonl`. It names one physical card, so treat it like a serial number when you share data.
 - `collection.redacted[]` in `incident.json` lists each rule that was applied and how many times.
 - A bundle still holds host names, process names and raw kernel lines. Check it before you share it.
 
 ### Where data lives and who can read it
 
-- The daemon writes bundles only under the state dir. The default is `/var/lib/gpu-blackbox`. Change it with `--state-dir`. The layout is shown in [What a bundle contains](#what-a-bundle-contains).
+- The daemon writes bundles and the GPU history ledger (`gpu-history.jsonl`, with one rotated copy) only under the state dir. The default is `/var/lib/gpu-blackbox`. Change it with `--state-dir`. The layout is shown in [What a bundle contains](#what-a-bundle-contains).
 - The daemon creates the state dir and every directory under it with mode `0700`. It creates every file it writes with mode `0600`. This does not depend on the umask. An existing state dir keeps its mode, so the daemon does not change it. In practice, only root can read a bundle.
 - If the pstore pmsg device can be opened (`pmsg_path`, default `/dev/pmsg0`), the daemon also appends short status lines to it. A line has 8 characters of the boot id, a counter, a time, the state of each GPU, the id of the open incident and a warning count. It has no process data. The mode of that device is set by the system, not by the daemon.
 - The daemon itself makes no network calls and opens no listener. It reads local files and the kernel log, and writes the files above. Logs go to stderr. Two opt-in keys add output: `metrics_textfile` writes one more file, and `on_incident` runs a command you chose. That command is your code and may use the network. Both are off by default.
@@ -561,6 +641,7 @@ The command with `incidents/<incident_id>` removes one bundle. The other command
 - `devcd-handled.json` lists the devcoredump entries that the daemon has handled in this boot. If you remove it, entries that are still in `/sys/class/devcoredump` are handled again at the next start.
 - At start, the daemon restores `boot` and `until_recovery` quarantines from the bundles of the current boot. If you remove such a bundle, the quarantine is gone after a restart. The daemon may then query a GPU that faulted earlier in the same boot.
 - Removing `suppressed.jsonl` only removes the record of suppressed triggers.
+- Removing `gpu-history.jsonl` and `gpu-history.jsonl.1` erases the GPU history. `history` then knows only the bundles that are left.
 
 ### Limits of secret masking under the `full` policy
 

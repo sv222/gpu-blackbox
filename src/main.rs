@@ -17,9 +17,12 @@ use gpu_blackbox::config::Config;
 use gpu_blackbox::core::redact::Redactor;
 use gpu_blackbox::core::ring::{Phase, RingEntry};
 use gpu_blackbox::daemon::{RunOpts, run};
-use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_with_state_dir, render_table};
+use gpu_blackbox::doctor::{DEFAULT_STATE_DIR, doctor_guarded, render_table};
 use gpu_blackbox::event::Part;
 use gpu_blackbox::fs::{FixtureFs, RealFs, RootFs};
+use gpu_blackbox::guard::{Bounded, DEFAULT_TIMEOUT_SECONDS, STUCK_EXIT_CODE, run_bounded};
+use gpu_blackbox::history::summary::{render_json, render_text, summarize};
+use gpu_blackbox::history::{self, DEFAULT_DAYS};
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
 use gpu_blackbox::replay::run_scenario;
 use gpu_blackbox::report::npd::{self, DEFAULT_SINCE_SECONDS};
@@ -57,6 +60,12 @@ enum ReportFormat {
     Json,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum HistoryFormat {
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
     Run {
@@ -70,10 +79,14 @@ enum Command {
         source: Source,
         #[arg(long, default_value = DEFAULT_STATE_DIR)]
         state_dir: PathBuf,
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
     Snapshot {
         #[command(flatten)]
         source: Source,
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
     Schema,
     Replay {
@@ -88,6 +101,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    History {
+        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        state_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_DAYS)]
+        days: u64,
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Text)]
+        format: HistoryFormat,
+    },
     NpdCheck {
         #[arg(long, default_value = DEFAULT_STATE_DIR)]
         state_dir: PathBuf,
@@ -97,12 +118,12 @@ enum Command {
 }
 
 impl Source {
-    fn open(&self) -> Result<(Box<dyn RootFs>, Config), String> {
+    fn open(&self) -> Result<(Arc<dyn RootFs>, Config), String> {
         let cfg = Config::load(self.config.as_deref()).map_err(|e| e.to_string())?;
-        let fs: Box<dyn RootFs> = if self.fixture_fs {
-            Box::new(FixtureFs::new(self.root.clone()))
+        let fs: Arc<dyn RootFs> = if self.fixture_fs {
+            Arc::new(FixtureFs::new(self.root.clone()))
         } else {
-            Box::new(RealFs::new(self.root.clone()))
+            Arc::new(RealFs::new(self.root.clone()))
         };
         Ok((fs, cfg))
     }
@@ -150,11 +171,25 @@ fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry
     }
 }
 
-fn run_doctor(source: &Source, state_dir: &std::path::Path) -> Result<ExitCode, String> {
+fn exit_now(code: u8) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe { libc::_exit(i32::from(code)) }
+}
+
+fn run_doctor(source: &Source, state_dir: &Path, timeout: u64) -> Result<ExitCode, String> {
     let (fs, cfg) = source.open()?;
-    let checks = doctor_with_state_dir(fs.as_ref(), &cfg, state_dir);
-    print!("{}", render_table(&checks));
-    let kmsg_ok = checks.iter().any(|c| c.name == "kmsg" && c.ok);
+    let report = doctor_guarded(
+        fs,
+        Arc::new(cfg),
+        state_dir.to_path_buf(),
+        Duration::from_secs(timeout),
+    );
+    print!("{}", render_table(&report.checks));
+    if report.timed_out {
+        exit_now(STUCK_EXIT_CODE);
+    }
+    let kmsg_ok = report.checks.iter().any(|c| c.name == "kmsg" && c.ok);
     Ok(if kmsg_ok {
         ExitCode::SUCCESS
     } else {
@@ -162,14 +197,26 @@ fn run_doctor(source: &Source, state_dir: &std::path::Path) -> Result<ExitCode, 
     })
 }
 
-fn run_snapshot(source: &Source) -> Result<ExitCode, String> {
+fn run_snapshot(source: &Source, timeout: u64) -> Result<ExitCode, String> {
     let (fs, cfg) = source.open()?;
     let redactor = Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra: {e}"))?;
-    let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
-    let entry = redactor.redact_entry(&entry, &mut BTreeMap::new());
-    let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-    println!("{text}");
-    Ok(ExitCode::SUCCESS)
+    let work = move || -> Result<String, String> {
+        let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
+        let entry = redactor.redact_entry(&entry, &mut BTreeMap::new());
+        serde_json::to_string(&entry).map_err(|e| e.to_string())
+    };
+    match run_bounded("gbb-snapshot", Duration::from_secs(timeout), work) {
+        Bounded::Done(text) => {
+            println!("{}", text?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Bounded::TimedOut => {
+            eprintln!("snapshot timed out after {timeout} s: a GPU driver read is stuck");
+            exit_now(STUCK_EXIT_CODE)
+        }
+        Bounded::Panicked => Err("the snapshot worker panicked".to_string()),
+        Bounded::Failed(reason) => Err(reason),
+    }
 }
 
 fn run_replay(scenario_dir: &std::path::Path, out: &std::path::Path) -> Result<ExitCode, String> {
@@ -210,6 +257,20 @@ fn run_npd_check(state_dir: &Path, since: u64) -> Result<ExitCode, String> {
     let verdict = npd::check(state_dir, since, now_ms, boot_id.as_deref());
     println!("{}", verdict.line());
     Ok(ExitCode::from(verdict.exit_code()))
+}
+
+fn run_history(state_dir: &Path, days: u64, format: HistoryFormat) -> Result<ExitCode, String> {
+    let loaded = history::load(state_dir)?;
+    let summary = summarize(&loaded, days, RealClock.now().wall_ms);
+    match format {
+        HistoryFormat::Text => print!("{}", render_text(&summary)),
+        HistoryFormat::Json => print!("{}", render_json(&summary)),
+    }
+    Ok(if summary.any_replace() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 extern "C" fn on_terminate(_signal: libc::c_int) {
@@ -270,8 +331,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Run { source, state_dir }) => run_daemon(&source, &state_dir),
-        Some(Command::Doctor { source, state_dir }) => run_doctor(&source, &state_dir),
-        Some(Command::Snapshot { source }) => run_snapshot(&source),
+        Some(Command::Doctor {
+            source,
+            state_dir,
+            timeout,
+        }) => run_doctor(&source, &state_dir, timeout),
+        Some(Command::Snapshot { source, timeout }) => run_snapshot(&source, timeout),
         Some(Command::Replay { scenario_dir, out }) => run_replay(&scenario_dir, &out),
         Some(Command::Report {
             bundle_dir,
@@ -279,6 +344,11 @@ fn main() -> ExitCode {
             out,
         }) => run_report(&bundle_dir, format, out.as_deref()),
         Some(Command::NpdCheck { state_dir, since }) => run_npd_check(&state_dir, since),
+        Some(Command::History {
+            state_dir,
+            days,
+            format,
+        }) => run_history(&state_dir, days, format),
         Some(Command::Schema) => {
             print!("{}", schema_json());
             Ok(ExitCode::SUCCESS)

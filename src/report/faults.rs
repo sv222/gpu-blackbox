@@ -239,6 +239,11 @@ pub fn is_nvidia(kind: &TriggerKind) -> bool {
     )
 }
 
+pub fn is_hardware(kind: &TriggerKind) -> bool {
+    matches!(kind, TriggerKind::PcieAer { fatal: true })
+        || fault_for(kind).likely_cause == "hardware"
+}
+
 pub fn is_amd(kind: &TriggerKind) -> bool {
     matches!(
         kind,
@@ -379,6 +384,35 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(codes, sorted);
+    }
+
+    #[test]
+    fn hardware_means_a_hardware_cause_or_a_fatal_aer() {
+        let nvidia = |code| TriggerKind::NvidiaXid {
+            code,
+            pid: None,
+            name: None,
+        };
+        assert!(is_hardware(&nvidia(79)));
+        assert!(is_hardware(&nvidia(48)));
+        assert!(!is_hardware(&nvidia(13)));
+        assert!(!is_hardware(&nvidia(74)));
+        assert!(!is_hardware(&nvidia(9999)));
+        assert!(is_hardware(&TriggerKind::NvmlXid { code: 95 }));
+        assert!(is_hardware(&TriggerKind::NvmlDbe));
+        assert!(is_hardware(&TriggerKind::AmdRas {
+            detail: String::new()
+        }));
+        assert!(is_hardware(&TriggerKind::AmdRasCounter {
+            block: "umc".to_string(),
+            ue_delta: 1
+        }));
+        assert!(is_hardware(&TriggerKind::PcieAer { fatal: true }));
+        assert!(!is_hardware(&TriggerKind::PcieAer { fatal: false }));
+        assert!(!is_hardware(&TriggerKind::AmdRingTimeout {
+            ring: "sdma0".to_string()
+        }));
+        assert!(!is_hardware(&TriggerKind::XeHang));
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct NvidiaGpu {
     pub bdf: Bdf,
     pub minor: u32,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
     pub skipped: Option<String>,
 }
 
@@ -30,8 +32,9 @@ impl NvidiaTable {
     }
 }
 
-fn parse_information(text: &str) -> Option<(Option<String>, u32)> {
+fn parse_information(text: &str) -> Option<(Option<String>, Option<String>, u32)> {
     let mut model = None;
+    let mut uuid = None;
     let mut minor = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -40,11 +43,12 @@ fn parse_information(text: &str) -> Option<(Option<String>, u32)> {
         let value = value.trim();
         match key.trim() {
             "Model" if !value.is_empty() => model = Some(value.to_string()),
+            "GPU UUID" if !value.is_empty() => uuid = Some(value.to_string()),
             "Device Minor" => minor = value.parse().ok(),
             _ => {}
         }
     }
-    minor.map(|m| (model, m))
+    minor.map(|m| (model, uuid, m))
 }
 
 fn parse_driver_version(text: &str) -> Option<String> {
@@ -90,10 +94,11 @@ pub fn read_nvidia(
         let row = match text {
             Err(_) => skipped_from_prev(prev_row, "unreadable"),
             Ok(text) => match parse_information(&text) {
-                Some((model, minor)) => Some(NvidiaGpu {
+                Some((model, uuid, minor)) => Some(NvidiaGpu {
                     bdf,
                     minor,
                     model,
+                    uuid,
                     skipped: None,
                 }),
                 None => skipped_from_prev(prev_row, "unparsable"),
@@ -171,6 +176,7 @@ mod tests {
                 bdf: bdf("0000:3b:00.0"),
                 minor: 3,
                 model: Some("NVIDIA H100".into()),
+                uuid: Some("GPU-1".into()),
                 skipped: None,
             }]
         );

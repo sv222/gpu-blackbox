@@ -1,3 +1,4 @@
+pub mod history;
 pub mod hook;
 pub mod metrics;
 
@@ -11,8 +12,11 @@ use crate::classify::TriggerKind;
 use crate::clock::Stamp;
 use crate::config::Config;
 use crate::core::engine::{Engine, PmsgState};
+use crate::history::TriggerBrief;
 use crate::quarantine::{Quarantine, Target};
+use crate::report::faults::{is_hardware, kind_code};
 use crate::schema::v1::Incident;
+use history::HistoryLedger;
 use hook::HookRunner;
 use metrics::{Sample, TextfileWriter};
 
@@ -44,6 +48,7 @@ pub struct IncidentEvent {
     pub kind: String,
     pub code: Option<u32>,
     pub gpu: Option<String>,
+    pub triggers: Vec<TriggerBrief>,
     pub container_id: Option<String>,
     pub pod_uid: Option<String>,
     pub slurm_job_id: Option<String>,
@@ -67,6 +72,16 @@ impl IncidentEvent {
             gpu: first
                 .and_then(|t| t.gpu_bdf.as_ref())
                 .map(|bdf| bdf.as_str().to_string()),
+            triggers: incident
+                .triggers
+                .iter()
+                .map(|t| TriggerBrief {
+                    gpu: t.gpu_bdf.as_ref().map(|b| b.as_str().to_string()),
+                    kind: kind_tag(&t.kind),
+                    code: kind_code(&t.kind),
+                    hardware: is_hardware(&t.kind),
+                })
+                .collect(),
             container_id: candidate.and_then(|c| c.container_id.clone()),
             pod_uid: candidate.and_then(|c| c.pod_uid.clone()),
             slurm_job_id: candidate.and_then(|c| c.slurm_job_id.clone()),
@@ -75,7 +90,7 @@ impl IncidentEvent {
     }
 }
 
-fn kind_tag(kind: &TriggerKind) -> String {
+pub(crate) fn kind_tag(kind: &TriggerKind) -> String {
     if matches!(kind, TriggerKind::NvmlXid { .. }) {
         return "nvidia_xid".to_string();
     }
@@ -113,6 +128,7 @@ pub struct Exports {
     hostname: String,
     hooks: Option<HookRunner>,
     textfile: Option<TextfileWriter>,
+    history: Option<HistoryLedger>,
     tally: Mutex<Tally>,
 }
 
@@ -131,13 +147,22 @@ impl Exports {
             hostname: hostname.to_string(),
             hooks,
             textfile,
+            history: None,
             tally: Mutex::new(Tally::default()),
         })
+    }
+
+    pub fn with_history(mut self, ledger: HistoryLedger) -> Exports {
+        self.history = Some(ledger);
+        self
     }
 
     pub fn drain(&self, engine: &mut Engine) {
         for event in engine.take_events() {
             locked(&self.tally).record(&event);
+            if let Some(history) = &self.history {
+                history.record(&event);
+            }
             if let Some(hooks) = &self.hooks {
                 hooks.dispatch(&event, &self.hostname);
             }
@@ -203,6 +228,7 @@ mod tests {
             kind: kind.to_string(),
             code,
             gpu: None,
+            triggers: Vec::new(),
             container_id: None,
             pod_uid: None,
             slurm_job_id: None,
@@ -271,6 +297,40 @@ mod tests {
         assert_eq!(tag(TriggerKind::PcieAer { fatal: true }), "pcie_aer");
         assert_eq!(tag(TriggerKind::Devcoredump), "devcoredump");
         assert_eq!(tag(TriggerKind::XeHang), "xe_hang");
+    }
+
+    #[test]
+    fn the_event_lists_every_trigger_with_gpu_kind_code_and_hardware() {
+        use crate::history::testutil::incident_json;
+        use serde_json::json;
+        let value = incident_json(
+            "id-1",
+            "boot",
+            1_700_000_000_000,
+            &[
+                (
+                    json!({"kind": "nvidia_xid", "code": 45, "pid": null, "name": null}),
+                    Some("0000:3b:00.0"),
+                ),
+                (json!({"kind": "nvml_dbe"}), Some("0000:86:00.0")),
+                (json!({"kind": "pcie_aer", "fatal": true}), None),
+            ],
+        );
+        let incident: Incident = serde_json::from_value(value).unwrap();
+        let event = IncidentEvent::from_incident(EventKind::Opened, &incident, PathBuf::from("/b"));
+        let got: Vec<(Option<&str>, &str, Option<u32>, bool)> = event
+            .triggers
+            .iter()
+            .map(|t| (t.gpu.as_deref(), t.kind.as_str(), t.code, t.hardware))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("0000:3b:00.0"), "nvidia_xid", Some(45), false),
+                (Some("0000:86:00.0"), "nvml_dbe", None, true),
+                (None, "pcie_aer", None, true),
+            ]
+        );
     }
 
     #[test]
