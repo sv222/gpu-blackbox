@@ -15,6 +15,7 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYSLOG CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/node_exporter/textfile_collector
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes

@@ -47,6 +47,17 @@ nvidia:
   visibleDevices: all
   driverCapabilities: utility
 
+# privileged: the default. The container is privileged because a container cannot open the host /dev/kmsg through a hostPath unless the device cgroup allows it.
+# restricted: privileged false, capabilities SYSLOG, SYS_PTRACE and DAC_READ_SEARCH only, no privilege escalation, read-only root file system, seccomp RuntimeDefault. It needs a node device plugin that hands /dev/kmsg to the pod as an extended resource, named in kmsgDevice.resourceName.
+securityContext:
+  profile: privileged
+  # Kubernetes 1.30 and later. Set to Unconfined when the node AppArmor profile blocks reading /proc of other pods. Empty leaves the runtime default.
+  appArmorProfileType: ""
+
+kmsgDevice:
+  # Extended resource that exposes /dev/kmsg, for example the one a smarter-device-manager config defines for kmsg. Used only with securityContext.profile restricted.
+  resourceName: ""
+
 # Where bundles are stored on the node. The kubelet creates this directory with mode 0755. The daemon creates every directory inside it with mode 0700 and every file with mode 0600.
 stateHostPath: /var/lib/gpu-blackbox
 
