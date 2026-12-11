@@ -173,6 +173,8 @@ The binary is dynamically linked against glibc only. It is built for a glibc 2.2
 
 Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. A systemd unit, a container image and a Helm chart are in `deploy/`. `replay` needs no root.
 
+CPU and memory: a node with under 100 GPU-holding processes uses under 15 MB and about 0.3 percent of one core. Memory grows with the number of processes that hold a GPU. The formula, measured numbers and the Helm memory limit are in [docs/performance.md](docs/performance.md). If something does not work, see [docs/troubleshooting.md](docs/troubleshooting.md).
+
 ## First run: doctor
 
 Run `doctor` before anything else. It checks each data source on this node and says what to fix.
