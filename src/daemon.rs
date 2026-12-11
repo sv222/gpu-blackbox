@@ -92,7 +92,7 @@ fn open_fs(opts: &RunOpts, access_log: Option<&Path>) -> Result<Arc<dyn RootFs>,
                 .map_err(io_err(path, ACCESS_LOG_HINT))?;
             Ok(Arc::new(fs))
         }
-        None => Ok(Arc::new(FixtureFs::new(opts.root.clone()))),
+        None => Ok(Arc::new(FixtureFs::unlogged(opts.root.clone()))),
     }
 }
 
