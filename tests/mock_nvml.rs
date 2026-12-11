@@ -358,7 +358,7 @@ const TELEMETRY_SCENARIO: &str = r#"{"devices":[
 
 fn sample_all(skip: impl Fn(&Bdf) -> bool) -> Vec<gpu_blackbox::scan::telemetry::GpuTelemetry> {
     let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
-    probe.sample(None, skip, |_| ()).unwrap()
+    probe.sample(None, skip, |_| (), || ()).unwrap()
 }
 
 #[test]
@@ -432,11 +432,95 @@ fn a_quarantined_gpu_is_not_sampled() {
             None,
             |b| b.as_str() == "0000:3b:00.0",
             |b| entered.borrow_mut().push(b.as_str().to_string()),
+            || (),
         )
         .unwrap();
     assert_eq!(all.len(), 2);
     assert!(all.iter().all(|g| g.bdf != "0000:3b:00.0"));
     assert_eq!(entered.borrow().len(), 2);
+}
+
+#[test]
+fn sampling_beats_between_gpus() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let log = std::cell::RefCell::new(Vec::new());
+    let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
+    let all = probe
+        .sample(
+            None,
+            |_| false,
+            |_| log.borrow_mut().push("enter"),
+            || log.borrow_mut().push("beat"),
+        )
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    let log = log.borrow();
+    let enters: Vec<usize> = (0..log.len()).filter(|i| log[*i] == "enter").collect();
+    assert_eq!(enters.len(), 3);
+    for pair in enters.windows(2) {
+        assert!(
+            log[pair[0]..pair[1]].contains(&"beat"),
+            "no beat between two GPUs: {log:?}"
+        );
+    }
+}
+
+#[test]
+fn a_probe_that_finds_no_gpu_after_a_driver_reload_reports_an_error() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
+    let gone = [Bdf::parse("0000:99:00.0").unwrap()];
+    let outcome = probe.sample(Some(&gone), |_| false, |_| (), || ());
+    assert!(outcome.is_err(), "{outcome:?}");
+    let quarantined = probe.sample(Some(&gone), |_| true, |_| (), || ());
+    assert_eq!(quarantined, Ok(Vec::new()));
+}
+
+const SLOW_SCENARIO: &str = r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","telemetry":{"temperature":71,"delay_ms":60}},
+{"bdf":"0000:af:00.0","uuid":"GPU-2","telemetry":{"temperature":72,"delay_ms":60}},
+{"bdf":"0000:d8:00.0","uuid":"GPU-3","telemetry":{"temperature":73,"delay_ms":60}}],
+"events":[]}"#;
+
+#[test]
+fn a_slow_but_healthy_sample_keeps_the_heartbeat_moving() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, SLOW_SCENARIO);
+    let cfg = Config {
+        nvml_lib: Some(lib_path()),
+        telemetry: true,
+        telemetry_period_ms: 60_000,
+        ..Config::default()
+    };
+    let (mut ctx, _rx, _fs_dir) = actor_ctx(cfg);
+    ctx.clock = Arc::new(gpu_blackbox::clock::RealClock);
+    let heartbeat = ctx.heartbeat.clone();
+    let stop = ctx.stop.clone();
+    let handle = spawn_actor(ActorKind::Telemetry, ctx);
+    let started = Instant::now();
+    let mut last_value = heartbeat.last();
+    let mut last_change = Instant::now();
+    let mut longest = Duration::ZERO;
+    while started.elapsed() < Duration::from_millis(2500) {
+        std::thread::sleep(Duration::from_millis(10));
+        let now = heartbeat.last();
+        if now != last_value {
+            longest = longest.max(last_change.elapsed());
+            last_value = now;
+            last_change = Instant::now();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    assert!(
+        longest < Duration::from_millis(1100),
+        "heartbeat stood still for {longest:?} during one sample cycle"
+    );
 }
 
 const WEDGED_SCENARIO: &str = r#"{"devices":[
@@ -530,7 +614,7 @@ fn sampling_telemetry_never_touches_a_quarantined_gpu() {
     let gpus = both();
     let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
     let all = probe
-        .sample(Some(&gpus), |b| b.as_str() == WEDGED, |_| ())
+        .sample(Some(&gpus), |b| b.as_str() == WEDGED, |_| (), || ())
         .unwrap();
     untrack();
     assert_eq!(touched(&log), Vec::<String>::new());
@@ -618,4 +702,59 @@ fn the_actor_stays_off_nvml_when_proc_cannot_map_a_quarantined_gpu() {
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(touched(&log), Vec::<String>::new());
+}
+
+#[test]
+fn a_gpu_whose_quarantine_lifts_is_registered_for_events_again() {
+    use gpu_blackbox::classify::QuarantineScope;
+    use gpu_blackbox::quarantine::{QEntry, Target};
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1"},
+{"bdf":"0000:af:00.0","uuid":"GPU-2"}],
+"events":[{"after_ms":2500,"device":0,"type":"xid","data":119}]}"#,
+    );
+    let cfg = Config {
+        nvml_lib: Some(lib_path()),
+        ..Config::default()
+    };
+    let (ctx, rx, fs_dir) = actor_ctx(cfg);
+    proc_with_gpus(fs_dir.path(), &[WEDGED, HEALTHY]);
+    let target = Target::Gpu(Bdf::parse(WEDGED).unwrap());
+    ctx.quarantine.add(
+        target,
+        QEntry {
+            reason: "nvidia_xid:154".to_string(),
+            scope: QuarantineScope::UntilRecovery,
+            since: Stamp {
+                mono_us: 1,
+                wall_ms: 1,
+            },
+            incident: None,
+        },
+    );
+    let quarantine = ctx.quarantine.clone();
+    let stop = ctx.stop.clone();
+    let handle = spawn_actor(ActorKind::Nvml, ctx);
+    std::thread::sleep(Duration::from_millis(300));
+    quarantine.lift_recovery(&Bdf::parse(WEDGED).unwrap());
+    let mut got = None;
+    while let Some(event) = recv_event(&rx, Duration::from_secs(6)) {
+        if let Event::Nvml(ev) = event {
+            got = Some(ev);
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    assert_eq!(
+        got,
+        Some(NvmlEvent {
+            bdf: bdf(WEDGED),
+            kind: TriggerKind::NvmlXid { code: 119 }
+        })
+    );
 }
