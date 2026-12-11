@@ -4,6 +4,7 @@ pub mod periodic;
 pub mod persist;
 pub mod pmsg;
 pub mod supervisor;
+pub mod telemetry;
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -91,6 +92,7 @@ pub enum ActorKind {
     Devcd,
     Nvml,
     Pmsg,
+    Telemetry,
 }
 
 impl ActorKind {
@@ -103,6 +105,7 @@ impl ActorKind {
             ActorKind::Devcd => "devcd",
             ActorKind::Nvml => "nvml",
             ActorKind::Pmsg => "pmsg",
+            ActorKind::Telemetry => "telemetry",
         }
     }
 }
@@ -205,7 +208,7 @@ impl ActorCtx {
     }
 }
 
-static GENERATIONS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static GENERATIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn run_body(kind: ActorKind, ctx: &ActorCtx) {
     match kind {
@@ -216,6 +219,7 @@ fn run_body(kind: ActorKind, ctx: &ActorCtx) {
         ActorKind::Devcd => periodic::run_devcd(ctx),
         ActorKind::Nvml => nvml::run_nvml(ctx),
         ActorKind::Pmsg => pmsg::run_pmsg(ctx),
+        ActorKind::Telemetry => telemetry::run_telemetry(ctx),
     }
 }
 
@@ -518,7 +522,11 @@ mod tests {
         let hb = ctx.heartbeat.clone();
         spawn_actor(ActorKind::Kmsg, ctx).join().unwrap();
         assert!(hb.is_closed());
-        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !matches!(e, Event::SourceState(s) if s.state == "ok"))
+            .collect();
         assert_eq!(got.len(), 2);
         assert_eq!(got[1], Event::KmsgDrainComplete);
     }

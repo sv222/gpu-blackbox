@@ -8,18 +8,24 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::classify::TriggerKind;
+use crate::classify::policy::NVML_UNKNOWN_XID;
+use crate::classify::{FaultClass, TriggerKind};
 use crate::clock::Stamp;
 use crate::config::Config;
 use crate::core::engine::{Engine, PmsgState};
 use crate::history::TriggerBrief;
 use crate::quarantine::{Quarantine, Target};
-use crate::report::faults::{is_hardware, kind_code};
+use crate::report::faults::{is_hardware, kind_code, trigger_class};
 use crate::schema::v1::Incident;
 use history::HistoryLedger;
 use hook::HookRunner;
-use metrics::{Sample, TextfileWriter};
+use metrics::{GpuKey, IncidentKey, Sample, TextfileWriter};
 
+const ALL_CLASSES: [FaultClass; 3] = [
+    FaultClass::Hardware,
+    FaultClass::Application,
+    FaultClass::Informational,
+];
 const KNOWN_SOURCES: [&str; 3] = ["kmsg", "nvml", "pmsg"];
 const SOURCE_DOWN: &str = "unavailable";
 const UNKNOWN_KIND: &str = "unknown";
@@ -47,6 +53,7 @@ pub struct IncidentEvent {
     pub bundle_dir: PathBuf,
     pub kind: String,
     pub code: Option<u32>,
+    pub class: FaultClass,
     pub gpu: Option<String>,
     pub triggers: Vec<TriggerBrief>,
     pub container_id: Option<String>,
@@ -69,6 +76,7 @@ impl IncidentEvent {
             bundle_dir,
             kind: first.map_or_else(|| UNKNOWN_KIND.to_string(), |t| kind_tag(&t.kind)),
             code: first.and_then(|t| t.code),
+            class: incident_class(incident),
             gpu: first
                 .and_then(|t| t.gpu_bdf.as_ref())
                 .map(|bdf| bdf.as_str().to_string()),
@@ -90,6 +98,18 @@ impl IncidentEvent {
     }
 }
 
+pub fn incident_class(incident: &Incident) -> FaultClass {
+    let mut worst = FaultClass::Informational;
+    for trigger in &incident.triggers {
+        match trigger_class(trigger) {
+            FaultClass::Hardware => return FaultClass::Hardware,
+            FaultClass::Application => worst = FaultClass::Application,
+            FaultClass::Informational => {}
+        }
+    }
+    worst
+}
+
 fn log_incident(event: &IncidentEvent) {
     let gpu = event.gpu.as_deref().unwrap_or("unknown");
     match event.event {
@@ -97,6 +117,7 @@ fn log_incident(event: &IncidentEvent) {
             incident = %event.incident_id,
             kind = %event.kind,
             code = ?event.code,
+            class = event.class.as_str(),
             gpu = %gpu,
             bundle = %event.bundle_dir.display(),
             "incident opened"
@@ -125,22 +146,84 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const PREREGISTERED_KINDS: [&str; 8] = [
+    "amd_ring_timeout",
+    "amd_reset_begin",
+    "amd_ras_counter",
+    "i915_hang",
+    "xe_hang",
+    "pcie_aer",
+    "nvml_dbe",
+    "devcoredump",
+];
+
 #[derive(Default)]
 struct Tally {
-    incidents: BTreeMap<(String, Option<u32>), u64>,
-    last_opened_unix_s: Option<i64>,
+    incidents: BTreeMap<IncidentKey, u64>,
+    gpu_incidents: BTreeMap<GpuKey, u64>,
+    last_opened_unix_s: BTreeMap<String, i64>,
 }
 
 impl Tally {
+    fn preregistered(cfg: &Config) -> Tally {
+        let mut tally = Tally::default();
+        let policy = &cfg.policy;
+        for code in policy.trigger_xids.union(&policy.trigger_xids_extra) {
+            let class = policy.xid_class(*code).as_str().to_string();
+            tally
+                .incidents
+                .insert(("nvidia_xid".to_string(), Some(*code), class), 0);
+        }
+        tally.incidents.insert(
+            (
+                "nvidia_xid".to_string(),
+                Some(NVML_UNKNOWN_XID),
+                FaultClass::Hardware.as_str().to_string(),
+            ),
+            0,
+        );
+        for kind in PREREGISTERED_KINDS {
+            tally.incidents.insert(
+                (
+                    kind.to_string(),
+                    None,
+                    FaultClass::Hardware.as_str().to_string(),
+                ),
+                0,
+            );
+        }
+        tally
+    }
+
     fn record(&mut self, event: &IncidentEvent) {
         if event.event != EventKind::Opened {
             return;
         }
+        let class = event.class.as_str().to_string();
         *self
             .incidents
-            .entry((event.kind.clone(), event.code))
+            .entry((event.kind.clone(), event.code, class.clone()))
             .or_insert(0) += 1;
-        self.last_opened_unix_s = Some(event.at.wall_ms.div_euclid(1000));
+        let gpus: BTreeSet<&str> = event
+            .triggers
+            .iter()
+            .filter_map(|t| t.gpu.as_deref())
+            .collect();
+        for gpu in gpus {
+            *self
+                .gpu_incidents
+                .entry((gpu.to_string(), class.clone()))
+                .or_insert(0) += 1;
+        }
+        self.note_opened(&class, event.at.wall_ms.div_euclid(1000));
+    }
+
+    fn note_opened(&mut self, class: &str, unix_s: i64) {
+        let slot = self
+            .last_opened_unix_s
+            .entry(class.to_string())
+            .or_insert(unix_s);
+        *slot = (*slot).max(unix_s);
     }
 }
 
@@ -170,7 +253,7 @@ impl Exports {
             hooks,
             textfile,
             history: None,
-            tally: Mutex::new(Tally::default()),
+            tally: Mutex::new(Tally::preregistered(cfg)),
             reported_down: Mutex::new(BTreeSet::new()),
         })
     }
@@ -178,6 +261,14 @@ impl Exports {
     pub fn with_history(mut self, ledger: HistoryLedger) -> Exports {
         self.history = Some(ledger);
         self
+    }
+
+    pub fn seed_last_incidents(&self, incidents: &[Incident]) {
+        let mut tally = locked(&self.tally);
+        for incident in incidents {
+            let class = incident_class(incident);
+            tally.note_opened(class.as_str(), incident.opened_at.wall_ms.div_euclid(1000));
+        }
     }
 
     pub fn drain(&self, engine: &mut Engine) {
@@ -252,11 +343,32 @@ impl Exports {
         }
         let sources: Vec<(String, bool)> = sources.into_iter().collect();
         let tally = locked(&self.tally);
+        let counters = engine.counters();
+        let mut gpu_incidents = tally.gpu_incidents.clone();
+        for gpu in engine.known_gpus() {
+            for class in ALL_CLASSES {
+                gpu_incidents
+                    .entry((gpu.clone(), class.as_str().to_string()))
+                    .or_insert(0);
+            }
+        }
+        let suppressed: BTreeMap<String, u64> = ALL_CLASSES
+            .iter()
+            .map(|class| {
+                (
+                    class.as_str().to_string(),
+                    counters.suppressed.get(class).copied().unwrap_or(0),
+                )
+            })
+            .collect();
         metrics::render(&Sample {
             version: crate::VERSION,
             incidents: &tally.incidents,
+            gpu_incidents: &gpu_incidents,
+            suppressed: &suppressed,
+            followups: counters.followups,
             incident_open: !state.open_incident.is_empty(),
-            last_incident_unix_s: tally.last_opened_unix_s,
+            last_incident_unix_s: &tally.last_opened_unix_s,
             quarantined_gpus,
             sources: &sources,
             warnings: u64::from(state.warnings),
@@ -276,6 +388,7 @@ mod tests {
             bundle_dir: PathBuf::from("/x"),
             kind: kind.to_string(),
             code,
+            class: FaultClass::Hardware,
             gpu: None,
             triggers: Vec::new(),
             container_id: None,
@@ -309,20 +422,111 @@ mod tests {
     }
 
     #[test]
-    fn the_tally_counts_opened_events_by_kind_and_code() {
+    fn the_tally_counts_opened_events_by_kind_code_and_class() {
         let mut tally = Tally::default();
         tally.record(&opened("nvidia_xid", Some(79), 1_700_000_000_999));
         tally.record(&opened("nvidia_xid", Some(79), 1_700_000_005_000));
-        tally.record(&opened("nvidia_xid", Some(45), 1_700_000_003_000));
+        let mut app = opened("nvidia_xid", Some(45), 1_700_000_003_000);
+        app.class = FaultClass::Application;
+        tally.record(&app);
         tally.record(&opened("amd_ring_timeout", None, 1_700_000_004_000));
         let mut closed = opened("nvidia_xid", Some(79), 1_800_000_000_000);
         closed.event = EventKind::Closed;
         tally.record(&closed);
+        let hw = || "hardware".to_string();
         assert_eq!(tally.incidents.len(), 3);
-        assert_eq!(tally.incidents[&("nvidia_xid".to_string(), Some(79))], 2);
-        assert_eq!(tally.incidents[&("nvidia_xid".to_string(), Some(45))], 1);
-        assert_eq!(tally.incidents[&("amd_ring_timeout".to_string(), None)], 1);
-        assert_eq!(tally.last_opened_unix_s, Some(1_700_000_004));
+        assert_eq!(
+            tally.incidents[&("nvidia_xid".to_string(), Some(79), hw())],
+            2
+        );
+        assert_eq!(
+            tally.incidents[&(
+                "nvidia_xid".to_string(),
+                Some(45),
+                "application".to_string()
+            )],
+            1
+        );
+        assert_eq!(
+            tally.incidents[&("amd_ring_timeout".to_string(), None, hw())],
+            1
+        );
+        assert_eq!(tally.last_opened_unix_s[&hw()], 1_700_000_005);
+        assert_eq!(tally.last_opened_unix_s["application"], 1_700_000_003);
+    }
+
+    #[test]
+    fn default_trigger_series_start_at_zero() {
+        let tally = Tally::preregistered(&Config::default());
+        assert_eq!(
+            tally.incidents[&("nvidia_xid".to_string(), Some(79), "hardware".to_string())],
+            0
+        );
+        assert_eq!(
+            tally.incidents[&(
+                "nvidia_xid".to_string(),
+                Some(13),
+                "application".to_string()
+            )],
+            0
+        );
+        assert_eq!(
+            tally.incidents[&("pcie_aer".to_string(), None, "hardware".to_string())],
+            0
+        );
+        assert!(tally.last_opened_unix_s.is_empty());
+    }
+
+    #[test]
+    fn an_incident_counts_once_per_gpu_it_touched() {
+        let mut tally = Tally::default();
+        let mut event = opened("nvidia_xid", Some(79), 1_700_000_000_000);
+        event.triggers = ["0000:3b:00.0", "0000:3b:00.0", "0000:af:00.0"]
+            .iter()
+            .map(|gpu| TriggerBrief {
+                gpu: Some((*gpu).to_string()),
+                kind: "nvidia_xid".to_string(),
+                code: Some(79),
+                hardware: true,
+            })
+            .collect();
+        tally.record(&event);
+        let key = |gpu: &str| (gpu.to_string(), "hardware".to_string());
+        assert_eq!(tally.gpu_incidents[&key("0000:3b:00.0")], 1);
+        assert_eq!(tally.gpu_incidents[&key("0000:af:00.0")], 1);
+    }
+
+    #[test]
+    fn the_last_incident_time_is_seeded_from_stored_bundles() {
+        use crate::history::testutil::incident_json;
+        use serde_json::json;
+        let exports = Exports::new(&Config::default(), Quarantine::new(), "h").unwrap();
+        let hardware = incident_json(
+            "id-1",
+            "boot",
+            1_700_000_000_000,
+            &[(
+                json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+                Some("0000:3b:00.0"),
+            )],
+        );
+        let app = incident_json(
+            "id-2",
+            "boot",
+            1_700_000_900_000,
+            &[(
+                json!({"kind": "nvidia_xid", "code": 13, "pid": null, "name": null}),
+                Some("0000:3b:00.0"),
+            )],
+        );
+        let incidents: Vec<Incident> = [hardware, app]
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .collect();
+        exports.seed_last_incidents(&incidents);
+        let tally = locked(&exports.tally);
+        assert_eq!(tally.last_opened_unix_s["hardware"], 1_700_000_000);
+        assert_eq!(tally.last_opened_unix_s["application"], 1_700_000_900);
     }
 
     #[test]

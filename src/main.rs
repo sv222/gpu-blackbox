@@ -70,6 +70,12 @@ enum HistoryFormat {
     Json,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum NpdClassArg {
+    Hardware,
+    Application,
+}
+
 #[derive(Subcommand)]
 enum Command {
     #[command(
@@ -137,6 +143,8 @@ enum Command {
         state_dir: PathBuf,
         #[arg(long, default_value_t = DEFAULT_SINCE_SECONDS, help = "Look back this many seconds")]
         since: u64,
+        #[arg(long, value_enum, default_value_t = NpdClassArg::Hardware, help = "Fault class to report: hardware or application")]
+        class: NpdClassArg,
     },
 }
 
@@ -202,6 +210,7 @@ fn snapshot_entry(fs: &dyn RootFs, cfg: &Config, clock: &dyn Clock) -> RingEntry
             data: ras,
             age_ms: 0,
         },
+        telemetry: Part::Missing,
     }
 }
 
@@ -286,10 +295,14 @@ fn run_report(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_npd_check(state_dir: &Path, since: u64) -> Result<ExitCode, String> {
+fn run_npd_check(state_dir: &Path, since: u64, class: NpdClassArg) -> Result<ExitCode, String> {
     let now_ms = RealClock.now().wall_ms;
     let boot_id = npd::current_boot_id();
-    let verdict = npd::check(state_dir, since, now_ms, boot_id.as_deref());
+    let class = match class {
+        NpdClassArg::Hardware => npd::NpdClass::Hardware,
+        NpdClassArg::Application => npd::NpdClass::Application,
+    };
+    let verdict = npd::check_class(state_dir, since, now_ms, boot_id.as_deref(), class);
     println!("{}", verdict.line());
     if verdict.exit_code() == 2 {
         eprintln!("npd-check: pass the daemon state dir with --state-dir");
@@ -382,7 +395,11 @@ fn main() -> ExitCode {
             format,
             out,
         }) => run_report(&bundle_dir, format, out.as_deref()),
-        Some(Command::NpdCheck { state_dir, since }) => run_npd_check(&state_dir, since),
+        Some(Command::NpdCheck {
+            state_dir,
+            since,
+            class,
+        }) => run_npd_check(&state_dir, since, class),
         Some(Command::History {
             state_dir,
             days,

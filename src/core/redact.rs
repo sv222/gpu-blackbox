@@ -1199,6 +1199,7 @@ mod tests {
             },
             nvidia: Part::Missing,
             ras: Part::Missing,
+            telemetry: Part::Missing,
         };
         let mut totals = BTreeMap::new();
         let out = redactor(CmdlinePolicy::Argv0).redact_entry(&entry, &mut totals);

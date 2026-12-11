@@ -9,10 +9,9 @@ use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::event::EventSet;
 use nvml_wrapper::{Device, Nvml};
 
+use crate::classify::policy::NVML_UNKNOWN_XID;
 use crate::classify::{Bdf, TriggerKind};
 use crate::event::NvmlEvent;
-
-const UNKNOWN_XID: u32 = 999;
 
 pub trait NvmlEvents: Send {
     fn wait(&mut self, timeout_ms: u32) -> Result<Option<NvmlEvent>, String>;
@@ -50,7 +49,7 @@ fn init(lib: Option<&Path>) -> Result<Nvml, String> {
         .map_err(|e| format!("NVML init failed: {e} ({e:?})"))
 }
 
-fn normalize_bus_id(raw: &str) -> Option<Bdf> {
+pub(crate) fn normalize_bus_id(raw: &str) -> Option<Bdf> {
     let raw = raw.trim();
     let (domain, rest) = raw.split_once(':')?;
     let domain = match domain.len().checked_sub(4) {
@@ -91,7 +90,7 @@ fn fresh_set(
     Ok(set)
 }
 
-fn register_all(raw: *mut Nvml) -> Result<Registered, String> {
+fn register_all(raw: *mut Nvml, skip: &dyn Fn(&Bdf) -> bool) -> Result<Registered, String> {
     let nvml: &'static Nvml = unsafe { &*raw };
     let count = nvml
         .device_count()
@@ -117,6 +116,13 @@ fn register_all(raw: *mut Nvml) -> Result<Registered, String> {
             skipped.push(format!("index={index} reason=no PCI bus id"));
             continue;
         };
+        if skip(&bdf) {
+            skipped.push(format!(
+                "index={index} bdf={} reason=quarantined, NVML does not touch it",
+                bdf.as_str()
+            ));
+            continue;
+        }
         let events = match device.supported_event_types() {
             Ok(supported) => wanted & supported,
             Err(_) => wanted,
@@ -143,7 +149,7 @@ fn register_all(raw: *mut Nvml) -> Result<Registered, String> {
             }
         };
     }
-    if count > 0 && accepted.is_empty() {
+    if count > 0 && accepted.is_empty() && skipped.iter().all(|s| !s.contains("quarantined")) {
         return Err(format!(
             "no NVML device accepted event registration: {}",
             skipped.join("; ")
@@ -152,10 +158,13 @@ fn register_all(raw: *mut Nvml) -> Result<Registered, String> {
     Ok(Registered { set, bdfs, skipped })
 }
 
-pub fn open_nvml(lib: Option<&Path>) -> Result<Box<dyn NvmlEvents>, String> {
+pub fn open_nvml(
+    lib: Option<&Path>,
+    skip: &dyn Fn(&Bdf) -> bool,
+) -> Result<Box<dyn NvmlEvents>, String> {
     let nvml = init(lib)?;
     let raw = Box::into_raw(Box::new(nvml));
-    match register_all(raw) {
+    match register_all(raw, skip) {
         Ok(registered) => Ok(Box::new(LiveEvents {
             set: ManuallyDrop::new(registered.set),
             nvml: raw,
@@ -177,6 +186,10 @@ pub fn nvml_device_count(lib: Option<&Path>) -> Result<u32, String> {
 
 impl NvmlEvents for LiveEvents {
     fn wait(&mut self, timeout_ms: u32) -> Result<Option<NvmlEvent>, String> {
+        if self.bdfs.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+            return Ok(None);
+        }
         let data = match self.set.wait(timeout_ms) {
             Ok(data) => data,
             Err(NvmlError::Timeout) => return Ok(None),
@@ -184,8 +197,8 @@ impl NvmlEvents for LiveEvents {
         };
         let kind = if data.event_type.contains(EventTypes::CRITICAL_XID_ERROR) {
             let code = match data.event_data {
-                Some(XidError::Value(v)) => u32::try_from(v).unwrap_or(UNKNOWN_XID),
-                _ => UNKNOWN_XID,
+                Some(XidError::Value(v)) => u32::try_from(v).unwrap_or(NVML_UNKNOWN_XID),
+                _ => NVML_UNKNOWN_XID,
             };
             TriggerKind::NvmlXid { code }
         } else if data.event_type.contains(EventTypes::DOUBLE_BIT_ECC_ERROR) {

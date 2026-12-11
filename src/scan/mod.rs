@@ -6,6 +6,7 @@ pub mod node;
 pub mod nvidia;
 pub mod proc;
 pub mod ras;
+pub mod telemetry;
 
 #[cfg(test)]
 pub(crate) mod testfs;

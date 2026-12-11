@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::kmsg::KmsgRecord;
 
 pub use bdf::Bdf;
-pub use policy::{Policy, PolicyConfig, QuarantineScope, Role, Severity, policy_for};
+pub use policy::{
+    FaultClass, Policy, PolicyConfig, QuarantineScope, RecoveryAction, Role, Severity,
+    parse_recovery_action, policy_for, refine_recovery_action,
+};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -437,58 +440,147 @@ mod tests {
             name: None,
         };
         let p = |k: &TriggerKind| policy_for(k, &cfg);
-        let t = |s, q, r| Policy {
+        use FaultClass as C;
+        let t = |s, q, r, c| Policy {
             severity: s,
             quarantine: q,
             role: r,
+            class: c,
         };
-        assert_eq!(p(&xid(79)), t(S::Trigger, Q::Boot, R::Trigger));
-        assert_eq!(p(&xid(45)), t(S::Trigger, Q::None, R::Trigger));
-        assert_eq!(p(&xid(74)), t(S::Trigger, Q::Incident, R::Trigger));
-        assert_eq!(p(&xid(999)), t(S::Info, Q::None, R::Ignore));
+        assert_eq!(p(&xid(79)), t(S::Trigger, Q::Boot, R::Trigger, C::Hardware));
+        assert_eq!(
+            p(&xid(45)),
+            t(S::Trigger, Q::None, R::Trigger, C::Application)
+        );
+        assert_eq!(
+            p(&xid(74)),
+            t(S::Trigger, Q::Incident, R::Trigger, C::Hardware)
+        );
+        assert_eq!(
+            p(&xid(999)),
+            t(S::Info, Q::None, R::Ignore, C::Informational)
+        );
         assert_eq!(
             p(&TriggerKind::AmdRingTimeout { ring: "x".into() }),
-            t(S::Trigger, Q::UntilRecovery, R::Trigger)
+            t(S::Trigger, Q::UntilRecovery, R::Trigger, C::Hardware)
         );
         assert_eq!(
             p(&TriggerKind::AmdResetDone),
-            t(S::Info, Q::None, R::Recovery)
+            t(S::Info, Q::None, R::Recovery, C::Informational)
         );
         assert_eq!(
             p(&TriggerKind::AmdProcessInfo {
                 pid: None,
                 comm: None
             }),
-            t(S::Info, Q::None, R::Enrichment)
+            t(S::Info, Q::None, R::Enrichment, C::Informational)
         );
         assert_eq!(
             p(&TriggerKind::PcieAer { fatal: true }),
-            t(S::Trigger, Q::Boot, R::Trigger)
+            t(S::Trigger, Q::Boot, R::Trigger, C::Hardware)
         );
         assert_eq!(
             p(&TriggerKind::PcieAer { fatal: false }),
-            t(S::Warn, Q::None, R::Ignore)
+            t(S::Warn, Q::None, R::Ignore, C::Informational)
         );
         assert_eq!(
             p(&TriggerKind::AmdRasCounter {
                 block: "umc".into(),
                 ue_delta: 1
             }),
-            t(S::Trigger, Q::Incident, R::Trigger)
+            t(S::Trigger, Q::Incident, R::Trigger, C::Hardware)
         );
         assert_eq!(
             p(&TriggerKind::Devcoredump),
-            t(S::Trigger, Q::None, R::Trigger)
+            t(S::Trigger, Q::None, R::Trigger, C::Hardware)
         );
         assert_eq!(p(&TriggerKind::NvmlXid { code: 79 }), p(&xid(79)));
         assert_eq!(p(&TriggerKind::NvmlXid { code: 999 }), p(&xid(999)));
         assert_eq!(
             p(&TriggerKind::NvmlDbe),
-            t(S::Trigger, Q::Incident, R::Trigger)
+            t(S::Trigger, Q::Incident, R::Trigger, C::Hardware)
         );
         assert_eq!(
             p(&TriggerKind::IntelResetDone),
-            t(S::Info, Q::None, R::Recovery)
+            t(S::Info, Q::None, R::Recovery, C::Informational)
         );
+    }
+
+    #[test]
+    fn hardware_xids_are_never_in_the_budgeted_classes() {
+        let cfg = PolicyConfig::default();
+        for code in [
+            48, 62, 64, 74, 79, 92, 94, 95, 119, 120, 140, 143, 144, 150, 157, 158,
+        ] {
+            assert_eq!(cfg.xid_class(code), FaultClass::Hardware, "{code}");
+            assert!(cfg.is_trigger_xid(code), "{code}");
+        }
+        for code in [13, 31, 43, 45, 61] {
+            assert_eq!(cfg.xid_class(code), FaultClass::Application, "{code}");
+        }
+        for code in [63, 154] {
+            assert_eq!(cfg.xid_class(code), FaultClass::Informational, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_extra_trigger_code_is_added_without_replacing_the_set() {
+        let cfg = PolicyConfig {
+            trigger_xids_extra: [109].into_iter().collect(),
+            ..PolicyConfig::default()
+        };
+        assert!(cfg.is_trigger_xid(109));
+        assert!(cfg.is_trigger_xid(79));
+        assert_eq!(cfg.xid_class(109), FaultClass::Hardware);
+    }
+
+    #[test]
+    fn the_recovery_action_of_xid_154_sets_scope_and_class() {
+        let cfg = PolicyConfig::default();
+        let kind = TriggerKind::NvidiaXid {
+            code: 154,
+            pid: None,
+            name: None,
+        };
+        let line =
+            |action: &str| format!("GPU recovery action changed from 0x0 (None) to 0x1 ({action})");
+        let refined =
+            |action: &str| refine_recovery_action(policy_for(&kind, &cfg), &line(action), &cfg);
+        let reset = refined("GPU Reset Required");
+        assert_eq!(reset.quarantine, QuarantineScope::UntilRecovery);
+        assert_eq!(reset.class, FaultClass::Hardware);
+        let reboot = refined("Node Reboot Required");
+        assert_eq!(reboot.quarantine, QuarantineScope::Boot);
+        let drain = refined("Drain and Reset");
+        assert_eq!(drain.quarantine, QuarantineScope::UntilRecovery);
+        let p2p = refined("Drain P2P");
+        assert_eq!(p2p.quarantine, QuarantineScope::Incident);
+        let none = refine_recovery_action(
+            policy_for(&kind, &cfg),
+            "GPU recovery action changed from 0x1 (GPU Reset Required) to 0x0 (None)",
+            &cfg,
+        );
+        assert_eq!(none.quarantine, QuarantineScope::None);
+        assert_eq!(none.class, FaultClass::Informational);
+        let unparsed = refine_recovery_action(policy_for(&kind, &cfg), "something else", &cfg);
+        assert_eq!(unparsed, policy_for(&kind, &cfg));
+    }
+
+    #[test]
+    fn an_explicit_scope_for_xid_154_wins_over_the_parsed_action() {
+        let mut cfg = PolicyConfig::default();
+        cfg.xid_quarantine.insert(154, QuarantineScope::Boot);
+        let kind = TriggerKind::NvidiaXid {
+            code: 154,
+            pid: None,
+            name: None,
+        };
+        let base = policy_for(&kind, &cfg);
+        let refined = refine_recovery_action(
+            base,
+            "GPU recovery action changed from 0x1 (GPU Reset Required) to 0x0 (None)",
+            &cfg,
+        );
+        assert_eq!(refined, base);
     }
 }

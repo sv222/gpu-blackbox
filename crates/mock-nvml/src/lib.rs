@@ -29,6 +29,8 @@ struct DeviceSpec {
     register_error: Option<c_int>,
     #[serde(default)]
     lost_after_event: bool,
+    #[serde(default)]
+    telemetry: Option<TelemetrySpec>,
 }
 
 impl DeviceSpec {
@@ -41,6 +43,44 @@ impl DeviceSpec {
                 .fold(0, |a, b| a | b),
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+struct EccSpec {
+    #[serde(default)]
+    volatile_corrected: u64,
+    #[serde(default)]
+    volatile_uncorrected: u64,
+    #[serde(default)]
+    aggregate_corrected: u64,
+    #[serde(default)]
+    aggregate_uncorrected: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct RemapSpec {
+    #[serde(default)]
+    correctable: c_uint,
+    #[serde(default)]
+    uncorrectable: c_uint,
+    #[serde(default)]
+    pending: bool,
+    #[serde(default)]
+    failure: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct TelemetrySpec {
+    temperature: Option<c_uint>,
+    power_mw: Option<c_uint>,
+    throttle: Option<u64>,
+    ecc: Option<EccSpec>,
+    remap: Option<RemapSpec>,
+    pcie_gen: Option<c_uint>,
+    pcie_width: Option<c_uint>,
+    nvlinks: Option<Vec<bool>>,
+    #[serde(default)]
+    errors: HashMap<String, c_int>,
 }
 
 #[derive(Deserialize)]
@@ -473,4 +513,177 @@ pub unsafe extern "C" fn nvmlEventSetWait_v2(
             std::thread::sleep(Duration::from_millis(5));
         }
     })
+}
+
+fn with_telemetry<T>(
+    device: *mut c_void,
+    key: &str,
+    value: impl FnOnce(&TelemetrySpec) -> Option<T>,
+    write: impl FnOnce(T),
+) -> c_int {
+    guarded(|| {
+        if device.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let guard = lock();
+        let Some(state) = guard.as_ref() else {
+            return UNINITIALIZED;
+        };
+        let Some(idx) = device_index(state, device) else {
+            return INVALID_ARGUMENT;
+        };
+        if state.lost[idx] {
+            return GPU_IS_LOST;
+        }
+        let Some(spec) = state.devices[idx].telemetry.as_ref() else {
+            return NOT_SUPPORTED;
+        };
+        if let Some(code) = spec.errors.get(key) {
+            return *code;
+        }
+        match value(spec) {
+            Some(v) => {
+                write(v);
+                SUCCESS
+            }
+            None => NOT_SUPPORTED,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetTemperature(
+    device: *mut c_void,
+    _sensor: c_uint,
+    out: *mut c_uint,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(
+        device,
+        "temperature",
+        |t| t.temperature,
+        |v| unsafe { *out = v },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetPowerUsage(device: *mut c_void, out: *mut c_uint) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(device, "power", |t| t.power_mw, |v| unsafe { *out = v })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetCurrentClocksThrottleReasons(
+    device: *mut c_void,
+    out: *mut c_ulonglong,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(device, "throttle", |t| t.throttle, |v| unsafe { *out = v })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetTotalEccErrors(
+    device: *mut c_void,
+    error_type: c_uint,
+    counter_type: c_uint,
+    out: *mut c_ulonglong,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(
+        device,
+        "ecc",
+        |t| {
+            t.ecc.as_ref().map(|e| match (error_type, counter_type) {
+                (0, 0) => e.volatile_corrected,
+                (1, 0) => e.volatile_uncorrected,
+                (0, _) => e.aggregate_corrected,
+                _ => e.aggregate_uncorrected,
+            })
+        },
+        |v| unsafe { *out = v },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetRemappedRows(
+    device: *mut c_void,
+    correctable: *mut c_uint,
+    uncorrectable: *mut c_uint,
+    pending: *mut c_uint,
+    failure: *mut c_uint,
+) -> c_int {
+    if correctable.is_null() || uncorrectable.is_null() || pending.is_null() || failure.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(
+        device,
+        "remap",
+        |t| {
+            t.remap
+                .as_ref()
+                .map(|r| (r.correctable, r.uncorrectable, r.pending, r.failure))
+        },
+        |(c, u, p, f)| unsafe {
+            *correctable = c;
+            *uncorrectable = u;
+            *pending = c_uint::from(p);
+            *failure = c_uint::from(f);
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetCurrPcieLinkGeneration(
+    device: *mut c_void,
+    out: *mut c_uint,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(device, "pcie_gen", |t| t.pcie_gen, |v| unsafe { *out = v })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetCurrPcieLinkWidth(
+    device: *mut c_void,
+    out: *mut c_uint,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(
+        device,
+        "pcie_width",
+        |t| t.pcie_width,
+        |v| unsafe { *out = v },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetNvLinkState(
+    device: *mut c_void,
+    link: c_uint,
+    out: *mut c_uint,
+) -> c_int {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    with_telemetry(
+        device,
+        "nvlink",
+        |t| {
+            t.nvlinks
+                .as_ref()
+                .and_then(|links| links.get(link as usize).copied())
+        },
+        |v| unsafe { *out = c_uint::from(v) },
+    )
 }

@@ -12,6 +12,7 @@ use crate::clock::{Clock, Stamp};
 use crate::config::Config;
 use crate::event::{Envelope, Event, StallRecord};
 use crate::quarantine::{InFlight, QEntry, Quarantine, Target};
+use crate::schema::v1::SourceState;
 
 const CHECK_EVERY_MS: u64 = 1000;
 const STOP_POLL_MS: u64 = 100;
@@ -19,7 +20,12 @@ const NVML_OPEN_GRACE_MS: u64 = 120_000;
 const JOIN_POLL_MS: u64 = 10;
 pub const STOP_JOIN_MS: u64 = 1500;
 pub const MAX_PANIC_RESTARTS: u32 = 3;
+pub const EXIT_BACKOFF_FIRST_MS: u64 = 5_000;
+pub const EXIT_BACKOFF_MAX_MS: u64 = 300_000;
+pub const EXIT_STABLE_MS: u64 = 600_000;
+pub const ACTOR_EXITED_DETAIL: &str = "actor exited without a panic";
 pub const NVML_STALLED: &str = "nvml_stalled";
+pub const TELEMETRY_STALLED: &str = "telemetry_stalled";
 pub const ACTOR_DOWN_AFTER_PANICS: &str = "actor_down_after_panics";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +34,8 @@ pub enum SupervisorAction {
     GiveUp(StallRecord, ActorKind),
     Panicked(ActorKind),
     PanickedTooOften(ActorKind),
+    Exited(ActorKind, u64),
+    Restart(ActorKind),
 }
 
 impl SupervisorAction {
@@ -36,14 +44,18 @@ impl SupervisorAction {
             SupervisorAction::Stalled(_, kind)
             | SupervisorAction::GiveUp(_, kind)
             | SupervisorAction::Panicked(kind)
-            | SupervisorAction::PanickedTooOften(kind) => *kind,
+            | SupervisorAction::PanickedTooOften(kind)
+            | SupervisorAction::Exited(kind, _)
+            | SupervisorAction::Restart(kind) => *kind,
         }
     }
 
     pub fn respawns(&self) -> bool {
         matches!(
             self,
-            SupervisorAction::Stalled(..) | SupervisorAction::Panicked(_)
+            SupervisorAction::Stalled(..)
+                | SupervisorAction::Panicked(_)
+                | SupervisorAction::Restart(_)
         )
     }
 
@@ -74,9 +86,29 @@ impl SupervisorAction {
                         },
                     });
                 }
+                if *kind == ActorKind::Telemetry {
+                    out.push(Envelope {
+                        at: record.since,
+                        event: Event::KmsgIssue {
+                            code: TELEMETRY_STALLED.to_string(),
+                            detail: "the NVML telemetry sampler stopped answering; GPU telemetry stays off for this boot".to_string(),
+                        },
+                    });
+                }
                 out
             }
-            SupervisorAction::Panicked(_) => Vec::new(),
+            SupervisorAction::Panicked(_) | SupervisorAction::Restart(_) => Vec::new(),
+            SupervisorAction::Exited(kind, delay_ms) => vec![Envelope {
+                at: now,
+                event: Event::SourceState(SourceState {
+                    name: kind.name().to_string(),
+                    state: "unavailable".to_string(),
+                    detail: Some(format!(
+                        "{ACTOR_EXITED_DETAIL}, restart in {} s",
+                        delay_ms / 1000
+                    )),
+                }),
+            }],
             SupervisorAction::PanickedTooOften(kind) => vec![Envelope {
                 at: now,
                 event: Event::KmsgIssue {
@@ -95,6 +127,7 @@ struct Watched {
     kind: ActorKind,
     heartbeat: Heartbeat,
     inflight: InFlight,
+    started_ms: u64,
 }
 
 pub struct Supervisor {
@@ -106,6 +139,8 @@ pub struct Supervisor {
     left_behind: Vec<JoinHandle<()>>,
     idle_stalls: BTreeSet<ActorKind>,
     panics: BTreeMap<ActorKind, u32>,
+    exits: BTreeMap<ActorKind, u32>,
+    restart_due: BTreeMap<ActorKind, u64>,
     last_check_ms: u64,
 }
 
@@ -124,19 +159,23 @@ impl Supervisor {
             left_behind: Vec::new(),
             idle_stalls: BTreeSet::new(),
             panics: BTreeMap::new(),
+            exits: BTreeMap::new(),
+            restart_due: BTreeMap::new(),
             last_check_ms,
         }
     }
 
     pub fn register(&mut self, kind: ActorKind, hb: Heartbeat, inflight: InFlight) {
-        if kind == ActorKind::Nvml {
+        if matches!(kind, ActorKind::Nvml | ActorKind::Telemetry) {
             hb.begin_grace();
         }
-        hb.beat(self.clock.now().mono_us / 1000);
+        let now_ms = self.clock.now().mono_us / 1000;
+        hb.beat(now_ms);
         self.actors.push(Watched {
             kind,
             heartbeat: hb,
             inflight,
+            started_ms: now_ms,
         });
     }
 
@@ -176,11 +215,23 @@ impl Supervisor {
         }
         let mut leaving = self.leaked();
         let mut actions = Vec::new();
+        let due: Vec<ActorKind> = self
+            .restart_due
+            .iter()
+            .filter(|(_, at)| now_ms >= **at)
+            .map(|(kind, _)| *kind)
+            .collect();
+        for kind in due {
+            self.restart_due.remove(&kind);
+            actions.push(SupervisorAction::Restart(kind));
+        }
         for w in std::mem::take(&mut self.actors) {
             let last = w.heartbeat.last();
             if w.heartbeat.is_closed() {
                 if w.heartbeat.panicked() {
                     actions.push(self.panicked(w.kind));
+                } else {
+                    actions.push(self.exited(&w, now_ms));
                 }
                 continue;
             }
@@ -214,10 +265,26 @@ impl Supervisor {
         }
     }
 
+    fn exited(&mut self, w: &Watched, now_ms: u64) -> SupervisorAction {
+        if now_ms.saturating_sub(w.started_ms) >= EXIT_STABLE_MS {
+            self.exits.remove(&w.kind);
+        }
+        let count = self.exits.entry(w.kind).or_insert(0);
+        let delay = EXIT_BACKOFF_FIRST_MS
+            .saturating_mul(1u64 << (*count).min(16))
+            .min(EXIT_BACKOFF_MAX_MS);
+        *count += 1;
+        self.restart_due
+            .insert(w.kind, now_ms.saturating_add(delay));
+        SupervisorAction::Exited(w.kind, delay)
+    }
+
     fn stalled(&mut self, w: Watched, now: Stamp, leaving: &mut usize) -> SupervisorAction {
         let record = record_stall(&self.quarantine, w.kind.name(), &w.inflight, now, false);
         let repeated_idle = record.target.is_none() && !self.idle_stalls.insert(w.kind);
-        let replaced = w.kind != ActorKind::Nvml && !repeated_idle && *leaving < self.max_leaked;
+        let replaced = !matches!(w.kind, ActorKind::Nvml | ActorKind::Telemetry)
+            && !repeated_idle
+            && *leaving < self.max_leaked;
         *leaving += 1;
         let record = StallRecord { replaced, ..record };
         if replaced {
@@ -599,12 +666,75 @@ mod tests {
     }
 
     #[test]
-    fn a_heartbeat_closed_without_a_panic_is_not_restarted() {
+    fn a_heartbeat_closed_without_a_panic_is_restarted_with_growing_backoff() {
         let (clock, _q, mut sup) = setup(period_5s(4));
         let hb = Heartbeat::default();
-        sup.register(ActorKind::Pmsg, hb.clone(), InFlight::new());
+        sup.register(ActorKind::Kmsg, hb.clone(), InFlight::new());
         hb.close();
-        assert!(step(&clock, &mut sup, 30_000).is_empty());
+        let first = step(&clock, &mut sup, 1_000);
+        assert_eq!(first, [SupervisorAction::Exited(ActorKind::Kmsg, 5_000)]);
+        assert!(!first[0].respawns());
+        let restart = step(&clock, &mut sup, 6_000);
+        assert_eq!(restart, [SupervisorAction::Restart(ActorKind::Kmsg)]);
+        assert!(restart[0].respawns());
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Kmsg, hb.clone(), InFlight::new());
+        hb.close();
+        let second = step(&clock, &mut sup, 1_000);
+        assert_eq!(second, [SupervisorAction::Exited(ActorKind::Kmsg, 10_000)]);
+    }
+
+    #[test]
+    fn the_exit_backoff_is_capped_and_reset_after_a_long_stable_run() {
+        let (clock, _q, mut sup) = setup(period_5s(4));
+        let mut delays = Vec::new();
+        for _ in 0..9 {
+            let hb = Heartbeat::default();
+            sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
+            hb.end_grace();
+            hb.close();
+            for action in step(&clock, &mut sup, 1_000) {
+                if let SupervisorAction::Exited(_, delay) = action {
+                    delays.push(delay);
+                }
+            }
+            step(&clock, &mut sup, EXIT_BACKOFF_MAX_MS + 1_000);
+        }
+        assert_eq!(delays[0], 5_000);
+        assert_eq!(delays[1], 10_000);
+        assert_eq!(*delays.last().unwrap(), EXIT_BACKOFF_MAX_MS);
+        let hb = Heartbeat::default();
+        sup.register(ActorKind::Nvml, hb.clone(), InFlight::new());
+        hb.end_grace();
+        for _ in 0..(EXIT_STABLE_MS / 1000) {
+            clock.advance_ms(1000);
+            hb.beat(clock.now().mono_us / 1000);
+            assert!(sup.check().is_empty());
+        }
+        hb.close();
+        let actions = sup.check();
+        assert_eq!(actions, [SupervisorAction::Exited(ActorKind::Nvml, 5_000)]);
+    }
+
+    #[test]
+    fn an_exit_reports_the_source_as_unavailable() {
+        let now = Stamp {
+            mono_us: 7,
+            wall_ms: 8,
+        };
+        let reports = SupervisorAction::Exited(ActorKind::Kmsg, 5_000).reports(now);
+        let [
+            Envelope {
+                event: Event::SourceState(state),
+                ..
+            },
+        ] = reports.as_slice()
+        else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(state.name, "kmsg");
+        assert_eq!(state.state, "unavailable");
+        assert!(state.detail.as_deref().unwrap().contains("restart in 5 s"));
     }
 
     #[test]
@@ -748,7 +878,11 @@ mod tests {
         let hb = Heartbeat::default();
         sup.register(ActorKind::Pmsg, hb.clone(), InFlight::new());
         hb.close();
-        assert!(step(&clock, &mut sup, 60_000).is_empty());
+        let actions = step(&clock, &mut sup, 60_000);
+        assert!(actions.iter().all(|a| !matches!(
+            a,
+            SupervisorAction::Stalled(..) | SupervisorAction::GiveUp(..)
+        )));
         assert_eq!(sup.leaked(), 0);
     }
 

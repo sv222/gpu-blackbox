@@ -58,6 +58,7 @@ mod tests {
                 event_time_us: 55_000_000,
                 backfilled: false,
                 raw: vec!["NVRM: Xid (PCI:0000:3b:00): 79".into()],
+                class: None,
             }],
             windows: Windows {
                 pre_count: 24,

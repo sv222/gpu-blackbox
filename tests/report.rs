@@ -340,12 +340,30 @@ fn npd_lines_for_every_golden_state_dir_fit_80_bytes() {
     let dirs = golden_state_dirs();
     assert!(dirs.len() >= 10);
     for state in dirs {
-        let verdict = npd::check(&state, 10_000_000_000, now_ms(), Some("x"));
-        let line = verdict.line();
-        assert_eq!(verdict.exit_code(), 1, "{}", state.display());
-        assert!(line.starts_with("GPU fault: "), "{line}");
-        assert!(line.len() <= MAX_LINE_BYTES, "{line}");
-        assert!(!line.contains('\n'));
+        let hardware = npd::check_class(
+            &state,
+            10_000_000_000,
+            now_ms(),
+            Some("x"),
+            npd::NpdClass::Hardware,
+        );
+        let application = npd::check_class(
+            &state,
+            10_000_000_000,
+            now_ms(),
+            Some("x"),
+            npd::NpdClass::Application,
+        );
+        assert!(
+            hardware.exit_code() == 1 || application.exit_code() == 1,
+            "{}",
+            state.display()
+        );
+        for verdict in [hardware, application] {
+            let line = verdict.line();
+            assert!(line.len() <= MAX_LINE_BYTES, "{line}");
+            assert!(!line.contains('\n'));
+        }
     }
 }
 
@@ -405,4 +423,75 @@ fn npd_check_cli_exits_2_on_a_missing_state_dir() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.lines().count(), 1);
     assert!(text.len() <= MAX_LINE_BYTES + 1);
+}
+
+#[test]
+fn npd_hardware_check_ignores_an_application_incident_and_the_application_check_reports_it() {
+    let state = state_copy(|v| {
+        v["triggers"][0]["kind"] =
+            json!({"kind": "nvidia_xid", "code": 45, "pid": null, "name": null});
+        v["triggers"][0]["code"] = json!(45);
+        v["triggers"][0]["class"] = json!("application");
+        v["quarantine"] = json!([]);
+    });
+    let now = OPENED_MS + 100_000;
+    let hardware = npd::check(state.path(), 900, now, Some("another-boot"));
+    assert_eq!(hardware, Verdict::Ok);
+    let application = npd::check_class(
+        state.path(),
+        900,
+        now,
+        Some("another-boot"),
+        npd::NpdClass::Application,
+    );
+    assert_eq!(application.exit_code(), 1);
+    assert!(
+        application
+            .line()
+            .starts_with("GPU app fault: nvidia_xid 45"),
+        "{}",
+        application.line()
+    );
+}
+
+#[test]
+fn npd_until_recovery_quarantine_does_not_hold_the_node_forever() {
+    let state = state_copy(|v| {
+        v["quarantine"][0]["until"] = json!("until_recovery");
+    });
+    let verdict = npd::check(state.path(), 900, OPENED_MS + 86_400_000, Some(GOLDEN_BOOT));
+    assert_eq!(verdict, Verdict::Ok);
+}
+
+#[test]
+fn npd_reports_a_suppressed_hardware_trigger() {
+    let state = TempDir::new().unwrap();
+    fs::create_dir_all(state.path().join("incidents")).unwrap();
+    let line = json!({
+        "at": {"mono_us": 1, "wall_ms": OPENED_MS},
+        "last_at": {"mono_us": 2, "wall_ms": OPENED_MS + 1000},
+        "count": 3,
+        "class": "hardware",
+        "incident": null,
+        "trigger": {
+            "kind": {"kind": "nvidia_xid", "code": 79, "pid": null, "name": null},
+            "code": 79,
+            "gpu_bdf": "0000:3b:00.0",
+            "source": ["kmsg"],
+            "kmsg_seq": 5,
+            "kmsg_ts_usec": 1,
+            "received_at": {"mono_us": 1, "wall_ms": OPENED_MS},
+            "event_time_us": 1,
+            "backfilled": false,
+            "raw": ["x"]
+        }
+    });
+    fs::write(state.path().join("suppressed.jsonl"), format!("{line}\n")).unwrap();
+    let verdict = npd::check(state.path(), 900, OPENED_MS + 10_000, Some("x"));
+    assert_eq!(
+        verdict,
+        Verdict::Problem("GPU fault: nvidia_xid 79 on 0000:3b:00.0 suppressed".to_string())
+    );
+    let later = npd::check(state.path(), 900, OPENED_MS + 2_000_000, Some("x"));
+    assert_eq!(later, Verdict::Ok);
 }

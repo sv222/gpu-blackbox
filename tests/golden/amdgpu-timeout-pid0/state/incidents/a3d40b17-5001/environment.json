@@ -1,6 +1,6 @@
 {
   "boot_id": "a3d40b17-0000-4000-8000-000000000004",
-  "config_hash": "53055163f1321d86",
+  "config_hash": "7ccd7a163d0e2254",
   "daemon_version": "replay",
   "gpus": [],
   "kernel": "6.8.0-45-generic",

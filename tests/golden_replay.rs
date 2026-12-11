@@ -272,7 +272,7 @@ fn xid45_storm_is_one_incident_dir() {
 }
 
 #[test]
-fn xid45_then_154_is_one_incident_with_boot_quarantine() {
+fn xid45_then_154_is_one_incident_with_recovery_quarantine() {
     let out = replay("xid45-then-154");
     let incident = only_incident(out.path());
     assert_eq!(incident["status"], "closed");
@@ -283,7 +283,7 @@ fn xid45_then_154_is_one_incident_with_boot_quarantine() {
     assert!(
         quarantine
             .iter()
-            .any(|q| q["target"] == "gpu:0000:4c:00.0" && q["until"] == "boot"),
+            .any(|q| q["target"] == "gpu:0000:4c:00.0" && q["until"] == "until_recovery"),
         "{quarantine:?}"
     );
     assert_no_gpu_access_after(out.path(), "0000:4c:00.0", 5);
@@ -780,8 +780,9 @@ fn unpaced_kmsg_step_runs_no_ticks_between_records() {
     let out = TempDir::new().unwrap();
     run_scenario(dir.path(), out.path()).unwrap();
     let incident = only_incident(out.path());
-    assert_eq!(incident["followup_count"], 1);
-    assert_eq!(incident["windows"]["post_count"], 0);
+    assert_eq!(incident["followup_count"], 0);
+    assert_eq!(triggers(&incident).len(), 2);
+    assert_eq!(incident["windows"]["post_count"], 3);
 }
 
 #[test]
@@ -834,5 +835,5 @@ fn cursor_of_another_boot_skips_nothing() {
     run_scenario(dir.path(), out.path()).unwrap();
     let incident = only_incident(out.path());
     assert_eq!(triggers(&incident)[0]["kmsg_seq"], 10);
-    assert_eq!(incident["followup_count"], 1);
+    assert_eq!(triggers(&incident).len(), 2);
 }

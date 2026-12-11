@@ -1,5 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use crate::classify::FaultClass;
 use crate::classify::bdf::Bdf;
 use crate::config::Config;
 
@@ -52,6 +53,7 @@ pub struct Incoming {
     pub key: TriggerKey,
     pub backfilled: bool,
     pub seq_hint: String,
+    pub class: FaultClass,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +96,7 @@ pub struct Coalescer {
     boot8: String,
     open: Option<OpenIncident>,
     closed: Vec<ClosedIncident>,
-    recent_opens: VecDeque<u64>,
+    recent_opens: BTreeMap<FaultClass, VecDeque<u64>>,
     suppressed: u64,
     opened_any: bool,
     backfill_opens: u32,
@@ -108,7 +110,7 @@ impl Coalescer {
             boot8,
             open: None,
             closed: Vec::new(),
-            recent_opens: VecDeque::new(),
+            recent_opens: BTreeMap::new(),
             suppressed: 0,
             opened_any: false,
             backfill_opens: 0,
@@ -164,17 +166,20 @@ impl Coalescer {
             return actions;
         }
 
-        while let Some(&front) = self.recent_opens.front() {
-            if t.event_time_us.saturating_sub(front) >= HOUR_US {
-                self.recent_opens.pop_front();
-            } else {
-                break;
+        if t.class.is_budgeted() {
+            let recent = self.recent_opens.entry(t.class).or_default();
+            while let Some(&front) = recent.front() {
+                if t.event_time_us.saturating_sub(front) >= HOUR_US {
+                    recent.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
-        if self.recent_opens.len() as u64 >= u64::from(self.cfg.max_new_incidents_per_hour) {
-            self.suppressed += 1;
-            actions.push(Action::Suppress);
-            return actions;
+            if recent.len() as u64 >= u64::from(self.cfg.max_new_incidents_per_hour) {
+                self.suppressed += 1;
+                actions.push(Action::Suppress);
+                return actions;
+            }
         }
 
         let max_us = self.cfg.max_incident_seconds * US;
@@ -186,7 +191,12 @@ impl Coalescer {
         let id = format!("{}-{}", self.boot8, t.seq_hint);
         let pinned = !self.opened_any;
         self.opened_any = true;
-        self.recent_opens.push_back(t.event_time_us);
+        if t.class.is_budgeted() {
+            self.recent_opens
+                .entry(t.class)
+                .or_default()
+                .push_back(t.event_time_us);
+        }
         if t.backfilled {
             self.backfill_opens += 1;
             self.last_backfill_id = Some(id.clone());
@@ -335,6 +345,14 @@ mod tests {
             key: k.clone(),
             backfilled,
             seq_hint: seq.to_string(),
+            class: FaultClass::Application,
+        }
+    }
+
+    fn inc_hw(t: u64, k: &TriggerKey, seq: &str) -> Incoming {
+        Incoming {
+            class: FaultClass::Hardware,
+            ..inc(t, k, false, seq)
         }
     }
 
@@ -532,6 +550,57 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_hardware_trigger_opens_after_the_application_budget_is_spent() {
+        let mut c = co();
+        for i in 0..10u64 {
+            let k = key(G0, &format!("nvidia_xid:{i}"));
+            let t = i * s(60);
+            assert_eq!(opens(&c.on_trigger(&inc(t, &k, false, &i.to_string()))), 1);
+            c.on_time(t + s(10), false);
+        }
+        let blocked = key(G0, "nvidia_xid:31");
+        assert_eq!(
+            c.on_trigger(&inc(s(700), &blocked, false, "700")),
+            vec![Action::Suppress]
+        );
+        c.on_time(s(720), false);
+        let hardware = key(G1, "nvidia_xid:79");
+        let a = c.on_trigger(&inc_hw(s(730), &hardware, "730"));
+        assert_eq!(opens(&a), 1);
+    }
+
+    #[test]
+    fn hardware_opens_are_not_counted_against_the_application_budget() {
+        let mut c = co();
+        for i in 0..20u64 {
+            let k = key(G0, &format!("hw{i}"));
+            let t = i * s(60);
+            assert_eq!(opens(&c.on_trigger(&inc_hw(t, &k, &i.to_string()))), 1);
+            c.on_time(t + s(10), false);
+        }
+        let k = key(G1, "nvidia_xid:13");
+        let a = c.on_trigger(&inc(s(1300), &k, false, "1300"));
+        assert_eq!(opens(&a), 1);
+    }
+
+    #[test]
+    fn informational_and_application_budgets_are_separate() {
+        let mut c = co();
+        for i in 0..10u64 {
+            let k = key(G0, &format!("app{i}"));
+            let t = i * s(60);
+            c.on_trigger(&inc(t, &k, false, &i.to_string()));
+            c.on_time(t + s(10), false);
+        }
+        let k = key(G1, "nvidia_xid:154");
+        let incoming = Incoming {
+            class: FaultClass::Informational,
+            ..inc(s(700), &k, false, "700")
+        };
+        assert_eq!(opens(&c.on_trigger(&incoming)), 1);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::io;
 
 use crate::actors::ActorCtx;
+use crate::core::engine::SOURCE_OK;
 use crate::event::{Event, PARSE_ERROR_CODE};
 use crate::kmsg::device::{ReadOutcome, RecordSource, open_source};
 use crate::kmsg::parse_record;
@@ -11,7 +12,14 @@ const WAIT_MS: i32 = 1000;
 pub fn run_kmsg(ctx: &ActorCtx) {
     let path = ctx.cfg.kmsg_path.to_string_lossy().into_owned();
     match open_source(&*ctx.fs, &path) {
-        Ok(mut source) => follow(ctx, source.as_mut()),
+        Ok(mut source) => {
+            ctx.send(Event::SourceState(SourceState {
+                name: "kmsg".into(),
+                state: SOURCE_OK.into(),
+                detail: None,
+            }));
+            follow(ctx, source.as_mut())
+        }
         Err(e) => {
             ctx.send(Event::SourceState(SourceState {
                 name: "kmsg".into(),
@@ -208,7 +216,10 @@ mod tests {
     }
 
     fn events(rx: &mpsc::Receiver<Envelope>) -> Vec<Event> {
-        rx.try_iter().map(|e| e.event).collect()
+        rx.try_iter()
+            .map(|e| e.event)
+            .filter(|e| !matches!(e, Event::SourceState(s) if s.state == SOURCE_OK))
+            .collect()
     }
 
     fn summary(events: &[Event]) -> Vec<String> {

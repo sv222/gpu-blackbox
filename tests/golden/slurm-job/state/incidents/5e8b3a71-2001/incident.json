@@ -52,7 +52,8 @@
       "raw": [
         "4,2001,11998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus.",
         "nvml nvidia_xid:79"
-      ]
+      ],
+      "class": "hardware"
     }
   ],
   "windows": {

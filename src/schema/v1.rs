@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::classify::{Bdf, TriggerKind};
+use crate::classify::{Bdf, FaultClass, TriggerKind};
 use crate::clock::Stamp;
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct TriggerRec {
     pub event_time_us: u64,
     pub backfilled: bool,
     pub raw: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<FaultClass>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]

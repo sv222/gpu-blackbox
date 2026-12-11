@@ -7,6 +7,7 @@ use crate::scan::devcd::DevcdDump;
 use crate::scan::nvidia::NvidiaTable;
 use crate::scan::proc::ProcSnapshot;
 use crate::scan::ras::RasReading;
+use crate::scan::telemetry::GpuTelemetry;
 use crate::schema::v1::SourceState;
 
 pub const PARSE_ERROR_CODE: &str = "parse_error";
@@ -33,6 +34,7 @@ pub enum Event {
     Proc(ProcSnapshot),
     Nvidia(NvidiaTable),
     Ras(RasReading),
+    Telemetry(Vec<GpuTelemetry>),
     Devcd(DevcdDump),
     Nvml(NvmlEvent),
     Stall(StallRecord),
@@ -52,6 +54,12 @@ pub enum Part<T> {
     Fresh { data: T, age_ms: u64 },
     Stale { age_ms: u64 },
     Missing,
+}
+
+impl<T> Part<T> {
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Part::Missing)
+    }
 }
 
 #[cfg(test)]

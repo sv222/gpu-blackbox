@@ -13,11 +13,17 @@ use crate::actors::supervisor::join_bounded;
 
 const FILE_MODE: u32 = 0o644;
 
+pub type IncidentKey = (String, Option<u32>, String);
+pub type GpuKey = (String, String);
+
 pub struct Sample<'a> {
     pub version: &'a str,
-    pub incidents: &'a BTreeMap<(String, Option<u32>), u64>,
+    pub incidents: &'a BTreeMap<IncidentKey, u64>,
+    pub gpu_incidents: &'a BTreeMap<GpuKey, u64>,
+    pub suppressed: &'a BTreeMap<String, u64>,
+    pub followups: u64,
     pub incident_open: bool,
-    pub last_incident_unix_s: Option<i64>,
+    pub last_incident_unix_s: &'a BTreeMap<String, i64>,
     pub quarantined_gpus: usize,
     pub sources: &'a [(String, bool)],
     pub warnings: u64,
@@ -79,17 +85,55 @@ pub fn render(sample: &Sample<'_>) -> String {
         out.family(
             "gpu_blackbox_incidents_total",
             "counter",
-            "Incidents opened since the daemon started, by the kind and code of the first trigger.",
+            "Incidents opened since the daemon started, by the kind and code of the first trigger and the fault class of the incident. Series for the default triggers start at 0.",
         );
-        for ((kind, code), count) in sample.incidents {
+        for ((kind, code, class), count) in sample.incidents {
             let code = code.map(|c| c.to_string()).unwrap_or_default();
             out.sample(
                 "gpu_blackbox_incidents_total",
-                &[("kind", kind.as_str()), ("code", code.as_str())],
+                &[
+                    ("kind", kind.as_str()),
+                    ("code", code.as_str()),
+                    ("class", class.as_str()),
+                ],
                 count,
             );
         }
     }
+    if !sample.gpu_incidents.is_empty() {
+        out.family(
+            "gpu_blackbox_gpu_incidents_total",
+            "counter",
+            "Incidents opened since the daemon started, by GPU and fault class. Series for the GPUs the daemon knows start at 0.",
+        );
+        for ((gpu, class), count) in sample.gpu_incidents {
+            out.sample(
+                "gpu_blackbox_gpu_incidents_total",
+                &[("gpu", gpu.as_str()), ("class", class.as_str())],
+                count,
+            );
+        }
+    }
+    if !sample.suppressed.is_empty() {
+        out.family(
+            "gpu_blackbox_suppressed_triggers_total",
+            "counter",
+            "Triggers that opened no incident because the hourly budget of their fault class was spent. Hardware triggers have no budget, so that series stays 0 unless the backfill cap or a restart limit dropped one.",
+        );
+        for (class, count) in sample.suppressed {
+            out.sample(
+                "gpu_blackbox_suppressed_triggers_total",
+                &[("class", class.as_str())],
+                count,
+            );
+        }
+    }
+    out.family(
+        "gpu_blackbox_followups_total",
+        "counter",
+        "Repeated triggers that were recorded as follow-ups of an existing incident since the daemon started.",
+    );
+    out.sample("gpu_blackbox_followups_total", &[], sample.followups);
     out.family(
         "gpu_blackbox_incident_open",
         "gauge",
@@ -100,13 +144,19 @@ pub fn render(sample: &Sample<'_>) -> String {
         &[],
         u8::from(sample.incident_open),
     );
-    if let Some(unix_s) = sample.last_incident_unix_s {
+    if !sample.last_incident_unix_s.is_empty() {
         out.family(
             "gpu_blackbox_last_incident_timestamp_seconds",
             "gauge",
-            "Unix time when the last incident opened since the daemon started.",
+            "Unix time when the last incident of a fault class opened. Read from the stored bundles at start, so a daemon restart keeps it.",
         );
-        out.sample("gpu_blackbox_last_incident_timestamp_seconds", &[], unix_s);
+        for (class, unix_s) in sample.last_incident_unix_s {
+            out.sample(
+                "gpu_blackbox_last_incident_timestamp_seconds",
+                &[("class", class.as_str())],
+                unix_s,
+            );
+        }
     }
     out.family(
         "gpu_blackbox_quarantined_gpus",
@@ -302,15 +352,23 @@ mod tests {
 
     use super::*;
 
+    static NO_INCIDENTS: BTreeMap<IncidentKey, u64> = BTreeMap::new();
+    static NO_GPU_INCIDENTS: BTreeMap<GpuKey, u64> = BTreeMap::new();
+    static NO_SUPPRESSED: BTreeMap<String, u64> = BTreeMap::new();
+    static NO_LAST: BTreeMap<String, i64> = BTreeMap::new();
+
     fn sample_with<'a>(
-        incidents: &'a BTreeMap<(String, Option<u32>), u64>,
+        incidents: &'a BTreeMap<IncidentKey, u64>,
         sources: &'a [(String, bool)],
     ) -> Sample<'a> {
         Sample {
             version: "1.2.3",
             incidents,
+            gpu_incidents: &NO_GPU_INCIDENTS,
+            suppressed: &NO_SUPPRESSED,
+            followups: 0,
             incident_open: false,
-            last_incident_unix_s: None,
+            last_incident_unix_s: &NO_LAST,
             quarantined_gpus: 0,
             sources,
             warnings: 0,
@@ -319,7 +377,7 @@ mod tests {
     }
 
     fn quiet() -> String {
-        render(&sample_with(&BTreeMap::new(), &[]))
+        render(&sample_with(&NO_INCIDENTS, &[]))
     }
 
     #[test]
@@ -331,6 +389,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("gpu_blackbox_incident_open 0\n"), "{text}");
+        assert!(text.contains("gpu_blackbox_followups_total 0\n"), "{text}");
         assert!(text.contains("gpu_blackbox_quarantined_gpus 0\n"), "{text}");
         assert!(text.contains("gpu_blackbox_warnings 0\n"), "{text}");
         assert!(
@@ -345,10 +404,19 @@ mod tests {
 
     #[test]
     fn every_family_has_help_and_type_before_its_samples() {
-        let incidents = BTreeMap::from([(("nvidia_xid".to_string(), Some(79)), 2)]);
+        let incidents = BTreeMap::from([(
+            ("nvidia_xid".to_string(), Some(79), "hardware".to_string()),
+            2,
+        )]);
+        let gpu_incidents =
+            BTreeMap::from([(("0000:3b:00.0".to_string(), "hardware".to_string()), 2)]);
+        let suppressed = BTreeMap::from([("application".to_string(), 4)]);
+        let last = BTreeMap::from([("hardware".to_string(), 1_765_180_812)]);
         let sources = [("kmsg".to_string(), true)];
         let mut sample = sample_with(&incidents, &sources);
-        sample.last_incident_unix_s = Some(1_765_180_812);
+        sample.gpu_incidents = &gpu_incidents;
+        sample.suppressed = &suppressed;
+        sample.last_incident_unix_s = &last;
         let text = render(&sample);
         let mut declared = Vec::new();
         for line in text.lines() {
@@ -362,7 +430,7 @@ mod tests {
                 assert!(declared.contains(&name), "sample before TYPE: {line}");
             }
         }
-        assert_eq!(declared.len(), 8, "{declared:?}");
+        assert_eq!(declared.len(), 11, "{declared:?}");
         assert!(text.ends_with('\n'));
         for name in &declared {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}");
@@ -372,21 +440,34 @@ mod tests {
     #[test]
     fn incident_counters_carry_kind_and_code() {
         let incidents = BTreeMap::from([
-            (("nvidia_xid".to_string(), Some(79)), 3),
-            (("nvidia_xid".to_string(), Some(154)), 1),
-            (("amd_ring_timeout".to_string(), None), 2),
+            (
+                ("nvidia_xid".to_string(), Some(79), "hardware".to_string()),
+                3,
+            ),
+            (
+                (
+                    "nvidia_xid".to_string(),
+                    Some(154),
+                    "informational".to_string(),
+                ),
+                1,
+            ),
+            (
+                ("amd_ring_timeout".to_string(), None, "hardware".to_string()),
+                2,
+            ),
         ]);
         let text = render(&sample_with(&incidents, &[]));
         assert!(
-            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\"} 3\n"),
+            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\",class=\"hardware\"} 3\n"),
             "{text}"
         );
         assert!(
-            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"154\"} 1\n"),
+            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"154\",class=\"informational\"} 1\n"),
             "{text}"
         );
         assert!(
-            text.contains("gpu_blackbox_incidents_total{kind=\"amd_ring_timeout\",code=\"\"} 2\n"),
+            text.contains("gpu_blackbox_incidents_total{kind=\"amd_ring_timeout\",code=\"\",class=\"hardware\"} 2\n"),
             "{text}"
         );
         assert!(text.contains("# TYPE gpu_blackbox_incidents_total counter\n"));
@@ -395,6 +476,7 @@ mod tests {
     #[test]
     fn gauges_reflect_the_sample() {
         let incidents = BTreeMap::new();
+        let last = BTreeMap::from([("hardware".to_string(), 1_765_180_812)]);
         let sources = [
             ("kmsg".to_string(), true),
             ("nvml".to_string(), false),
@@ -402,14 +484,14 @@ mod tests {
         ];
         let mut sample = sample_with(&incidents, &sources);
         sample.incident_open = true;
-        sample.last_incident_unix_s = Some(1_765_180_812);
+        sample.last_incident_unix_s = &last;
         sample.quarantined_gpus = 2;
         sample.warnings = 7;
         sample.bundle_write_failures = 5;
         let text = render(&sample);
         for expected in [
             "gpu_blackbox_incident_open 1\n",
-            "gpu_blackbox_last_incident_timestamp_seconds 1765180812\n",
+            "gpu_blackbox_last_incident_timestamp_seconds{class=\"hardware\"} 1765180812\n",
             "gpu_blackbox_quarantined_gpus 2\n",
             "gpu_blackbox_source_up{source=\"kmsg\"} 1\n",
             "gpu_blackbox_source_up{source=\"nvml\"} 0\n",
@@ -433,13 +515,16 @@ mod tests {
 
     #[test]
     fn hostile_label_values_never_break_the_line_format() {
-        let incidents = BTreeMap::from([(("a\"b\\c\nd".to_string(), Some(1)), 1)]);
+        let incidents = BTreeMap::from([(
+            ("a\"b\\c\nd".to_string(), Some(1), "hardware".to_string()),
+            1,
+        )]);
         let sources = [("so\"urce\nx".to_string(), true)];
         let mut sample = sample_with(&incidents, &sources);
         sample.version = "v\"1\\\n";
         let text = render(&sample);
         assert!(
-            text.contains("gpu_blackbox_incidents_total{kind=\"a\\\"b\\\\c\\nd\",code=\"1\"} 1\n"),
+            text.contains("gpu_blackbox_incidents_total{kind=\"a\\\"b\\\\c\\nd\",code=\"1\",class=\"hardware\"} 1\n"),
             "{text}"
         );
         assert!(
