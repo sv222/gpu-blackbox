@@ -34,7 +34,7 @@ helm upgrade --install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox -
 
 ## Install with kubectl
 
-`deploy/kubernetes/daemonset.yaml` is the output of `helm template gpu-blackbox deploy/helm/gpu-blackbox` with the default values. It uses the release name `gpu-blackbox` and no namespace, so it goes to the namespace you choose with `-n`.
+`deploy/kubernetes/daemonset.yaml` is the output of `helm template gpu-blackbox deploy/helm/gpu-blackbox` with the default values. It uses the release name `gpu-blackbox` and no namespace, so it goes to the namespace you choose with `-n`. CI renders the chart with Helm v4.3.3 and compares it with this file.
 
 ```
 kubectl apply -n gpu-blackbox -f https://raw.githubusercontent.com/sv222/gpu-blackbox/main/deploy/kubernetes/daemonset.yaml
@@ -113,7 +113,7 @@ If the AppArmor profile of your runtime blocks `ptrace` reads of other pods, set
 
 The pod can write the state dir only when the host directory belongs to root, because the profile has no `CAP_DAC_OVERRIDE`. The kubelet creates the directory as root with mode 0755.
 
-How this was checked: `scripts/hardened-pod-smoke.sh <binary>` runs the same profile with `docker run` (`--cap-drop ALL`, the three capabilities, `--read-only`, `--device /dev/kmsg`, host PID, default seccomp) and checks that `doctor` shows `kmsg`, `proc_fd` and `state_dir` as `yes` and that the daemon keeps running. The device-plugin step itself was not run on a cluster. Test it on your own nodes with `doctor` before you roll it out.
+How this was checked: `scripts/hardened-pod-smoke.sh <binary>` runs the same profile with `docker run` (`--cap-drop ALL`, the three capabilities, `--read-only`, `--device /dev/kmsg`, host PID, default seccomp) and checks that `doctor` shows `kmsg`, `proc_fd` and `state_dir` as `yes` and that the daemon keeps running. The device-plugin step itself was not run on a cluster. NVML in this profile is not tested on a cluster either. The chart keeps `runtimeClassName: nvidia` and the `NVIDIA_VISIBLE_DEVICES` and `NVIDIA_DRIVER_CAPABILITIES` variables in both profiles, so the NVIDIA runtime injects `libnvidia-ml.so` and the device nodes the same way as for any GPU pod, with no privileged mode. If it does not on your nodes, the daemon reports the source `nvml` as unavailable and retries with a back-off. Kernel log triggers keep working. Only NVML events and telemetry are missing. Test it on your own nodes with `doctor` before you roll it out.
 
 A privileged pod can read process data of every pod on the node. The daemon stores only what [Data and privacy](../README.md#data-and-privacy) lists. Bundles are readable by root only.
 

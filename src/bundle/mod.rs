@@ -9,7 +9,8 @@ use crate::classify::QuarantineScope;
 use crate::clock::Stamp;
 use crate::config::Config;
 use crate::core::ring::RingEntry;
-use crate::quarantine::{QEntry, Quarantine, Target};
+use crate::quarantine::{QEntry, Quarantine, STATE_FILE, StateFile, Target};
+use crate::safe_read::{BUNDLE_FILE_CAP, FileRead, read_regular_capped};
 use crate::scan::devcd::DevcdDump;
 use crate::schema::v1::{FileRec, Incident, IncidentStatus};
 
@@ -729,10 +730,26 @@ impl BundleWriter {
         Ok(sweep)
     }
 
+    pub fn write_quarantine_state(&self, state: &StateFile) -> io::Result<()> {
+        write_atomic(&self.state_dir, STATE_FILE, &pretty(state)?)
+    }
+
+    pub fn has_quarantine_state(&self) -> bool {
+        fs::symlink_metadata(self.state_dir.join(STATE_FILE)).is_ok()
+    }
+
+    fn read_quarantine_state(&self) -> StateFile {
+        match read_regular_capped(&self.state_dir.join(STATE_FILE), BUNDLE_FILE_CAP) {
+            FileRead::Text(text) => serde_json::from_str(&text).unwrap_or_default(),
+            _ => StateFile::default(),
+        }
+    }
+
     pub fn restore_quarantine(&self, boot_id: &str, quarantine: &Quarantine) -> usize {
         if boot_id.is_empty() || boot_id == UNKNOWN_BOOT {
             return 0;
         }
+        let state = self.read_quarantine_state();
         let Ok(found) = self.scan() else {
             return 0;
         };
@@ -744,7 +761,9 @@ impl BundleWriter {
             for rec in &incident.quarantine {
                 let scope = match rec.until.as_str() {
                     "boot" => QuarantineScope::Boot,
-                    "until_recovery" => QuarantineScope::UntilRecovery,
+                    "until_recovery" if state.lists(boot_id, &rec.target, "until_recovery") => {
+                        QuarantineScope::UntilRecovery
+                    }
                     _ => continue,
                 };
                 let Ok(target) = rec.target.parse::<Target>() else {
@@ -1786,6 +1805,15 @@ mod tests {
         for i in [this_boot, other] {
             w.write(&Parts::new(i).update()).unwrap();
         }
+        w.write_quarantine_state(&crate::quarantine::StateFile {
+            boot_id: "a1b2c3d4-0000".into(),
+            entries: vec![crate::quarantine::StateEntry {
+                target: "gpu:0000:19:00.0".into(),
+                until: "until_recovery".into(),
+                reason: "test".into(),
+            }],
+        })
+        .unwrap();
         let q = Quarantine::new();
         assert_eq!(w.restore_quarantine("a1b2c3d4-0000", &q), 3);
         let gpu = |s: &str| Target::Gpu(Bdf::parse(s).unwrap());
@@ -1803,6 +1831,31 @@ mod tests {
         );
         assert!(!q.contains(&gpu("0000:5e:00.0")));
         assert!(!q.contains(&gpu("0000:86:00.0")));
+    }
+
+    #[test]
+    fn a_lifted_recovery_quarantine_is_not_restored() {
+        use crate::quarantine::{Quarantine, StateFile};
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let mut this_boot = incident("aa-1", IncidentStatus::Closed, 1, true);
+        this_boot.quarantine = vec![
+            qrec("gpu:0000:19:00.0", "until_recovery"),
+            qrec("gpu:0000:3b:00.0", "boot"),
+        ];
+        w.write(&Parts::new(this_boot).update()).unwrap();
+        let q = Quarantine::new();
+        assert_eq!(w.restore_quarantine("a1b2c3d4-0000", &q), 1);
+        w.write_quarantine_state(&StateFile {
+            boot_id: "a1b2c3d4-0000".into(),
+            entries: Vec::new(),
+        })
+        .unwrap();
+        let q = Quarantine::new();
+        assert_eq!(w.restore_quarantine("a1b2c3d4-0000", &q), 1);
+        assert!(!q.contains(&crate::quarantine::Target::Gpu(
+            Bdf::parse("0000:19:00.0").unwrap()
+        )));
     }
 
     #[test]

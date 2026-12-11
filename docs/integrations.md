@@ -149,13 +149,13 @@ node-problem-detector (NPD) can show a GPU fault as a node condition and a node 
 
 | Exit code | Meaning |
 |---|---|
-| 0 | OK. No incident of the chosen class opened in the last 15 minutes and no active `boot` or `incident` quarantine. |
+| 0 | OK. No incident of the chosen class opened in the last 15 minutes and no active `boot`, `until_recovery` or `incident` quarantine. |
 | 1 | Problem. The output line names the fault, for example `GPU fault: nvidia_xid 79 on 0000:3b:00.0 pod 1a2b3c4d job 4711 bundle 6f1c2a9e-2001`. |
 | 2 | Unknown. The state directory cannot be read. |
 
 NPD cuts the output at 80 bytes, so the line is short. Parts that are not known are left out.
 
-`npd-check --class hardware` (the default) looks only at hardware incidents, and at hardware triggers that `suppressed.jsonl` shows as dropped in the window. It prints `GPU fault: ...`. `npd-check --class application` looks only at incidents that user programs caused (Xid 13, 31, 43, 45, 61) and prints `GPU app fault: ...`. An `until_recovery` quarantine does not hold the check after the window: a GPU that was reset is healthy again.
+`npd-check --class hardware` (the default) looks only at hardware incidents, and at hardware triggers that `suppressed.jsonl` shows as dropped in the window. It prints `GPU fault: ...`. `npd-check --class application` looks only at incidents that user programs caused (Xid 13, 31, 43, 45, 61) and prints `GPU app fault: ...`. An `until_recovery` quarantine (Xid 154 reset request, AMD and Intel hang triggers) holds the check, past the 15 minute window, until the daemon sees the recovery. The daemon writes the active `boot` and `until_recovery` GPU quarantines of the current boot to `quarantine.json` in the state dir, and `npd-check` reads that file. When the reset finishes the entry is removed and the check clears. After a daemon restart the `until_recovery` quarantine is restored only if `quarantine.json` still lists it.
 
 The shipped monitor file has two rules. The permanent rule runs the hardware check. When it returns 1, NPD sets the node condition `GPUFault` to `True` with the reason `GPUFaultRecorded`. Drain and remediation controllers watch this condition. The temporary rule runs the application check and sends a node event `GPUApplicationFault`. It never changes the condition, so a user program that crashes with Xid 31 cannot make a controller cordon the node.
 

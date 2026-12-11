@@ -1,0 +1,10 @@
+{
+  "boot_id": "c4f07d39-0000-4000-8000-000000000006",
+  "entries": [
+    {
+      "target": "gpu:0000:00:02.0",
+      "until": "until_recovery",
+      "reason": "i915_hang"
+    }
+  ]
+}

@@ -17,7 +17,8 @@ Suppressed triggers are not lost. They go to `suppressed.jsonl` in the state dir
 All classifications come from the NVIDIA Xid catalog, https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html, read on 2026-12-11. The catalog gives each code an immediate action and an investigatory action (`RESTART_APP`, `RESET_GPU`, `RESTART_BM`, `CONTACT_SUPPORT`, `IGNORE`, workflow names). The mapping used here:
 
 - `RESTART_APP` with an application cause: `application`.
-- `IGNORE` for a normal event: `informational`.
+- `IGNORE` as the immediate action and `IGNORE` or no investigatory action: `informational`.
+- `IGNORE` as the immediate action with `CONTACT_SUPPORT` as the investigatory action (Xid 92 and 157): `hardware`. The investigatory action wins, because it says a person has to look.
 - `RESET_GPU`, `RESTART_BM`, `CONTACT_SUPPORT`, ECC, NVLink, GSP and fatal-timeout workflows: `hardware`.
 - A code that is not in the catalog table, or is added by the user: `hardware`. A missed hardware fault costs more than one extra bundle.
 
@@ -46,7 +47,7 @@ All classifications come from the NVIDIA Xid catalog, https://docs.nvidia.com/de
 | 144 to 150 | hardware | incident | NVLink5 errors, decoded from `intrInfo` and `errorStatus` (workflow, fatal rows reset the GPU) |
 | 154 | by action | none or by action | GPU recovery action changed (informational, see below) |
 | 155 | hardware | incident | NVLink software-defined error (reset the GPU) |
-| 157 | hardware | incident | Resource retirement failure (ignore, contact support) |
+| 157 | hardware | incident | Resource retirement failure (ignore, contact support; the catalog says the GPU can still run workloads, so the `incident` scope, which does not stop the GPU probes, is a choice of this tool) |
 | 158 | hardware | incident | GPU fatal timeout (reset the GPU) |
 
 NVML critical Xid events without a numeric value are recorded as a hardware trigger with the code `4294967295` and the warning `nvml_xid_unknown`. The Xid number is then missing, and the kernel log line carries it.
@@ -64,7 +65,7 @@ Xid 154 reports a change of the GPU recovery action. The line looks like `GPU re
 | Drain P2P | hardware | incident |
 | Node Reboot Required, unknown action text | hardware | boot |
 
-`until_recovery` ends when the driver reports `None` again, which it does after a successful reset. An explicit `xid_quarantine` entry for 154 in the config wins over the parsed action. Triggers read from old kernel log lines at first install (`backfilled: true`) that are older than 15 minutes never start a quarantine.
+`until_recovery` ends when the driver reports `None` again, which it does after a successful reset. An explicit `xid_quarantine` entry for 154 in the config wins over the parsed action. Triggers read from old kernel log lines at first install (`backfilled: true`) that are older than 15 minutes start no `until_recovery` or `incident` quarantine, because the GPU may have been reset since. A backfilled `boot` quarantine (for example Xid 79) always starts: the kernel log holds the current boot only, and a reboot is the one thing that ends it.
 
 ## Reviewed codes that are not default triggers
 

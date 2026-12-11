@@ -1,0 +1,10 @@
+{
+  "boot_id": "0a4d8e15-0000-4000-8000-000000000012",
+  "entries": [
+    {
+      "target": "gpu:0000:5e:00.0",
+      "until": "boot",
+      "reason": "nvidia_xid:119"
+    }
+  ]
+}
