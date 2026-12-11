@@ -54,7 +54,7 @@ spec:
         app.kubernetes.io/name: gpu-blackbox
         app.kubernetes.io/instance: gpu-blackbox
       annotations:
-        checksum/config: e52d0fa8ca65f3618c1e5a3cf56490984b7756c1687d35997e545fb9fa476820
+        checksum/config: fc737415cc0002075235044d7c492ea8eaf1a5933cdb53d92521c3422e984dd4
     spec:
       serviceAccountName: gpu-blackbox
       automountServiceAccountToken: false
