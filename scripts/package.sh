@@ -16,9 +16,11 @@ trap 'rm -rf "$stage"' EXIT
 dest="$stage/$name"
 mkdir -p "$dest/examples"
 install -m 0755 "$bin" "$dest/gpu-blackbox"
-for f in LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md; do
+for f in LICENSE-APACHE LICENSE-MIT NOTICE README.md CHANGELOG.md; do
   install -m 0644 "$root/$f" "$dest/$f"
 done
+bash "$root/scripts/third-party-notices.sh" >"$dest/THIRD-PARTY-NOTICES.md"
+chmod 0644 "$dest/THIRD-PARTY-NOTICES.md"
 install -m 0644 "$root/examples/README.md" "$dest/examples/README.md"
 cp -R "$root/tests/fixtures/scenarios" "$dest/examples/scenarios"
 

@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::mock_lib;
 use gpu_blackbox::config::Config;
 use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
@@ -46,15 +49,6 @@ fn put(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
-}
-
-fn mock_lib() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.ancestors()
-        .skip(1)
-        .map(|d| d.join("libmock_nvml.so"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("run cargo build --workspace first"))
 }
 
 fn mono_us() -> u64 {
@@ -1004,4 +998,51 @@ fn the_history_ledger_gets_a_line_with_the_gpu_uuid_when_an_incident_opens() {
         env["gpus"][0]["uuid"],
         "GPU-00000000-0000-4000-8000-0000000000aa"
     );
+}
+
+#[test]
+fn incident_open_and_close_and_a_missing_nvml_are_logged() {
+    let mut node = Node::new("");
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    wait_until("the log lines", Duration::from_secs(10), || {
+        let log = daemon.log();
+        log.contains("incident opened")
+            && log.contains("incident closed")
+            && log.contains("NVML is not available")
+    });
+    let log = daemon.log();
+    assert!(log.contains(&id), "{log}");
+    assert!(!log.contains("kernel log is not readable"), "{log}");
+}
+
+#[test]
+fn an_unreadable_kernel_log_is_logged() {
+    let node = Node::new("kmsg_path = \"/dev/absent\"\n");
+    let daemon = node.spawn(&[]);
+    wait_until("the kmsg warning", Duration::from_secs(15), || {
+        daemon.log().contains("kernel log is not readable")
+    });
+    let log = daemon.log();
+    assert!(log.contains("CAP_SYSLOG"), "{log}");
+    assert!(log.contains("WARN"), "{log}");
+}
+
+#[test]
+fn the_daemon_opens_no_sockets_by_default() {
+    let node = Node::new("");
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    let fd_dir = format!("/proc/{}/fd", daemon.child.id());
+    let sockets: Vec<String> = fs::read_dir(&fd_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .map(|target| target.display().to_string())
+        .filter(|target| target.starts_with("socket:"))
+        .collect();
+    assert!(sockets.is_empty(), "{sockets:?}");
 }

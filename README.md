@@ -1,10 +1,45 @@
-# gpu-blackbox
+# gpu-blackbox: GPU flight recorder
 
-Flight recorder for Linux GPU nodes. When a GPU faults, it saves what was on the GPU and what the node looked like before.
+GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults.
 
 ![Terminal recording: gpu-blackbox replays an Xid 79 fault and names the process and container that held the GPU](docs/demo.gif)
 
-gpu-blackbox is a small Rust daemon for NVIDIA, AMD and Intel GPUs. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
+Install on Linux x86_64 (other CPUs and Kubernetes: see [Install](#install)):
+
+```
+curl -fsSL https://github.com/sv222/gpu-blackbox/releases/latest/download/gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz | tar -xz && sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
+```
+
+Then try it with no GPU and no root ([details](#try-it-without-a-gpu)):
+
+```
+cd gpu-blackbox-x86_64-unknown-linux-gnu && gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
+```
+
+Version 0.1.0. Linux only. Bugs: [GitHub Issues](https://github.com/sv222/gpu-blackbox/issues). Questions: [GitHub Discussions](https://github.com/sv222/gpu-blackbox/discussions). To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Before and after
+
+After an NVIDIA Xid 79, the node has one kernel log line and no culprit:
+
+```
+NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus.
+```
+
+With gpu-blackbox running, `gpu-blackbox report <bundle>` also tells you this (shortened):
+
+```
+- What: NVIDIA Xid 79 (GPU has fallen off the bus) on GPU 0000:3b:00.0 (NVIDIA H100 80GB HBM3)
+- Quarantine: gpu:0000:3b:00.0 (nvidia_xid:79, until boot)
+
+| GPU | PID | Command | Pod UID | Container | VRAM | Confidence | Notes |
+|---|---|---|---|---|---|---|---|
+| 0000:3b:00.0 | 4100 | python | 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d | 0123456789ab | - | correlation | - |
+
+- Next action: Drain the node and reboot it. Check the PCIe link and the system event log. If it repeats, contact your hardware vendor.
+```
+
+The bundle also has the node state before and after the fault, the raw kernel lines and a checklist for the vendor ticket. See [Write a postmortem](#write-a-postmortem) and [What a bundle contains](#what-a-bundle-contains).
 
 ## The problem
 
@@ -13,17 +48,7 @@ gpu-blackbox is a small Rust daemon for NVIDIA, AMD and Intel GPUs. It keeps a r
 - You cannot say which job or pod was on the GPU.
 - The vendor ticket has no evidence.
 
-## What you get
-
-After an NVIDIA Xid 79 ("GPU has fallen off the bus"), `gpu-blackbox report` turns the bundle into a postmortem. In short, it tells you:
-
-```
-- What: NVIDIA Xid 79 (GPU has fallen off the bus) on GPU 0000:3b:00.0 (NVIDIA H100 80GB HBM3)
-- Held the GPU: PID 4100 (python), container 0123456789ab, pod 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
-- Next action: Drain the node and reboot it. Check the PCIe link and the system event log. If it repeats, contact your hardware vendor.
-```
-
-The bundle also has the node state before and after the fault, the raw kernel lines and a checklist for the vendor ticket. See [Write a postmortem](#write-a-postmortem) and [What a bundle contains](#what-a-bundle-contains).
+gpu-blackbox is a small Rust daemon for NVIDIA, AMD and Intel GPUs. It keeps a ring of recent node snapshots in memory. When the kernel reports a GPU fault, it writes an evidence bundle to disk.
 
 ## Features
 
@@ -40,38 +65,37 @@ The bundle also has the node state before and after the fault, the raw kernel li
 - Helm chart, DaemonSet, container image and systemd unit: [Install on Kubernetes](#install-on-kubernetes), [Run with systemd](#run-with-systemd)
 - Private by default: no network calls, no listener, `environ` not read unless you opt in, secrets masked: [Data and privacy](#data-and-privacy)
 
-## Quick start
+## How it compares
 
-Install on Linux x86_64 (other CPUs: see [Install](#install)):
+Checked on 2026-12-11 from each project's own pages. "Not stated" means those pages do not say, not that the feature is missing. gpu-blackbox records. The tools below detect, measure or repair, so use them together.
 
-```
-curl -fsSL https://github.com/sv222/gpu-blackbox/releases/latest/download/gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz | tar -xz && sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
-```
+| Tool | Triggers on | Keeps node state from before the fault | Names process, container, pod or Slurm job | Evidence package | Acts on the node | Source |
+|---|---|---|---|---|---|---|
+| gpu-blackbox | kernel log, NVML events, RAS counters | yes, in-memory ring | yes, with a confidence level | yes, local bundle and `report` | no | this page |
+| NVIDIA DCGM | XID policy and health watch | partial: field watches and job stats | job-level stats with prolog and epilog hooks | no report; health codes and diagnostics | notifications | [DCGM feature overview](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html) |
+| dcgm-exporter | metrics only | time series in Prometheus | pod labels on metrics | no | no | [dcgm-exporter](https://github.com/NVIDIA/dcgm-exporter) |
+| NVIDIA NVSentinel | DCGM, syslog, cloud events | not stated | node level | `nvidia-bug-report` collected after the drain (optional) | cordon, drain, reset, reboot | [NVSentinel](https://github.com/NVIDIA/NVSentinel), [log collection](https://docs.nvidia.com/nvsentinel/components/log-collection) |
+| gpud | kernel log, NVML Xid, DCGM | not stated (local event store) | not stated | not stated | no | [gpud](https://github.com/leptonai/gpud) |
+| node-problem-detector | log rules, custom plugins | no | no | no | no | [node-problem-detector](https://github.com/kubernetes/node-problem-detector) |
+| NVIDIA GPU Operator (device plugin) | NVML Xid events | no | no | no | marks the GPU unhealthy | [GPU Operator troubleshooting](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/25.3.2/troubleshooting.html) |
+| AMD GPU Operator health checks | metrics thresholds | no | no | no | node condition, remediation | [AMD GPU Operator health](https://instinct.docs.amd.com/projects/gpu-operator/en/main/metrics/health.html) |
+| Intel XPU Manager | manual `health` and `diag` | no | no | no | no | [xpu-smi health](https://intel.github.io/xpumanager/2.0/xpu-smi/health.html) |
+| NVIDIA Attribution | log analysis of a failed workload | reads your logs | job and node | one diagnosis per workload | no | [Attribution](https://github.com/dsx-ai-factory/attribution) |
 
-Try it with no GPU and no root, from the unpacked directory ([details](#try-it-without-a-gpu)):
+Where the others are better:
 
-```
-cd gpu-blackbox-x86_64-unknown-linux-gnu && gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
-```
+- NVSentinel drains, resets and reboots nodes. gpu-blackbox does not.
+- node-problem-detector and NVSentinel give Kubernetes node conditions that other controllers act on.
+- DCGM has active diagnostics, policy and NVIDIA support behind it. A gpu-blackbox bundle is not a vendor format.
+- NVIDIA Attribution looks across nodes and ranks. gpu-blackbox is one node.
 
-On Kubernetes, install the DaemonSet with Helm from a clone of this repository ([details](#install-on-kubernetes)):
+When not to use gpu-blackbox:
 
-```
-helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace
-```
+- You need automatic remediation: use NVSentinel or your own controller.
+- You need fleet metrics and dashboards: use dcgm-exporter or the AMD and Intel exporters.
+- You need to catch silent hangs where the kernel prints nothing: gpu-blackbox has no trigger for them.
 
-Version 0.0.1. Linux only.
-
-## Use it with
-
-gpu-blackbox works next to the tools you already run. It does not replace them.
-
-| Tool | What it does | What gpu-blackbox adds |
-|---|---|---|
-| NVIDIA DCGM and dcgm-exporter | GPU health checks and GPU metrics | The evidence for a fault. Its textfile metrics sit next to dcgm-exporter in Prometheus ([Metrics and alerts](#prometheus)). |
-| NVIDIA NVSentinel | Detects GPU faults and remediates nodes | The bundle and the report for the remediation ticket ([Write a postmortem](#write-a-postmortem)). |
-| gpud | GPU health monitoring | What was on the GPU and what the node looked like before the fault. |
-| Kubernetes node-problem-detector | Reports node problems as node conditions | `npd-check` sets the `GPUFault` node condition ([node-problem-detector](#node-problem-detector)). |
+Run a detector such as node-problem-detector, NVSentinel or gpud for detection and node actions, and run gpu-blackbox on the same node so the evidence is written before the node is rebooted. The bundle is closed after `max_incident_seconds` (default 60), so check that your remediation tool does not reboot before that.
 
 ## Try it without a GPU
 
@@ -90,7 +114,7 @@ jq '.attribution.candidates[0] | {pid, comm, container_id, pod_uid, confidence}'
 - [`examples/README.md`](examples/README.md) lists the scenarios and what each one shows.
 - To see a bundle without any download, open the sample on GitHub: [`tests/golden/xid79-single/state/incidents/6f1c2a9e-2001/`](https://github.com/sv222/gpu-blackbox/tree/main/tests/golden/xid79-single/state/incidents/6f1c2a9e-2001/).
 
-The scenarios live in `tests/fixtures/scenarios/` in this repository. The tarball has a copy.
+In a clone of this repository there is no `examples/scenarios/` folder. The scenarios live in `tests/fixtures/scenarios/`, and the tarball has a copy as `examples/scenarios/`. From a clone, run `gpu-blackbox replay tests/fixtures/scenarios/xid79-single --out /tmp/gbb-demo` (build it first with `cargo build --release --locked`, the binary is `target/release/gpu-blackbox`).
 
 ## Install
 
@@ -107,7 +131,7 @@ tar -xzf gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz
 sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
 ```
 
-For `aarch64`, use `gpu-blackbox-aarch64-unknown-linux-gnu` in each name. The tarball unpacks to one directory with `gpu-blackbox`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md`, `CHANGELOG.md` and `examples/`.
+For `aarch64`, use `gpu-blackbox-aarch64-unknown-linux-gnu` in each name. The tarball unpacks to one directory with `gpu-blackbox`, `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE`, `THIRD-PARTY-NOTICES.md`, `README.md`, `CHANGELOG.md` and `examples/`.
 
 ### Build from source
 
@@ -148,6 +172,8 @@ Copy `deploy/systemd/gpu-blackbox.service` to `/etc/systemd/system/`, then run `
 The binary is dynamically linked against glibc only. It is built for a glibc 2.28 baseline (RHEL 8 era). It needs Linux kernel 4.18 or newer, with cgroup v1, hybrid or v2. NVML is loaded at run time with `dlopen` if the library is found. If it is not found, the daemon works with kernel log sources only.
 
 Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. A systemd unit, a container image and a Helm chart are in `deploy/`. `replay` needs no root.
+
+CPU and memory: a node with under 100 GPU-holding processes uses under 15 MB and about 0.3 percent of one core. Memory grows with the number of processes that hold a GPU. The formula, measured numbers and the Helm memory limit are in [docs/performance.md](docs/performance.md). If something does not work, see [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## First run: doctor
 
@@ -620,7 +646,7 @@ Read this before you trust a bundle.
 ### Where data lives and who can read it
 
 - The daemon writes bundles and the GPU history ledger (`gpu-history.jsonl`, with one rotated copy) only under the state dir. The default is `/var/lib/gpu-blackbox`. Change it with `--state-dir`. The layout is shown in [What a bundle contains](#what-a-bundle-contains).
-- The daemon creates the state dir and every directory under it with mode `0700`. It creates every file it writes with mode `0600`. This does not depend on the umask. An existing state dir keeps its mode, so the daemon does not change it. In practice, only root can read a bundle.
+- The daemon creates the state dir and every directory under it with mode `0700`. It creates every file it writes with mode `0600`. This does not depend on the umask. An existing state dir keeps its mode, so the daemon does not change it. In practice, only root can read a bundle. On Kubernetes, the kubelet creates the top directory of the hostPath with mode `0755`; the directories and files inside it still get `0700` and `0600`.
 - If the pstore pmsg device can be opened (`pmsg_path`, default `/dev/pmsg0`), the daemon also appends short status lines to it. A line has 8 characters of the boot id, a counter, a time, the state of each GPU, the id of the open incident and a warning count. It has no process data. The mode of that device is set by the system, not by the daemon.
 - The daemon itself makes no network calls and opens no listener. It reads local files and the kernel log, and writes the files above. Logs go to stderr. Two opt-in keys add output: `metrics_textfile` writes one more file, and `on_incident` runs a command you chose. That command is your code and may use the network. Both are off by default.
 - `GBB_ACCESS_LOG` is a test hook. It is off by default. It only has an effect together with the hidden `--fixture-fs` test option, which reads a fixture tree under `--root` instead of the real system. Then the daemon writes one numbered line per file access to the path in the variable, and the file is emptied at start. A normal run ignores it. The tests use it to check that the daemon does not read a quarantined GPU.
@@ -666,8 +692,15 @@ gpu-blackbox is dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-A
 
 Why two licenses: it is the usual choice for Rust projects. Apache-2.0 gives a patent grant. MIT works with GPLv2 code, which Apache-2.0 does not.
 
-There is no paid plan and no open-core split. All of it is under `MIT OR Apache-2.0`.
+gpu-blackbox is free. There is no paid plan and no open-core split. All of it is under `MIT OR Apache-2.0`.
 
 ### Contributions
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Inbound equals outbound. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions. There is no CLA and no DCO sign-off. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Support
+
+- Bugs and feature requests: [GitHub Issues](https://github.com/sv222/gpu-blackbox/issues).
+- Questions and conduct reports: [GitHub Discussions](https://github.com/sv222/gpu-blackbox/discussions).
+- Security reports: see [SECURITY.md](SECURITY.md). Do not open a public issue for them.
+- Problems with a running daemon: [docs/troubleshooting.md](docs/troubleshooting.md).

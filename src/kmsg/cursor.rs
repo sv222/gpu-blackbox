@@ -58,12 +58,20 @@ impl KmsgCursor {
 
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
         let tmp = state_dir.join(tmp_name());
+        let saved = self.save_through(state_dir, &tmp);
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
+    }
+
+    fn save_through(&self, state_dir: &Path, tmp: &Path) -> io::Result<()> {
         let body = serde_json::to_vec(self).map_err(io::Error::other)?;
-        let mut file = create_private_file(&tmp)?;
+        let mut file = create_private_file(tmp)?;
         file.write_all(&body)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, state_dir.join(CURSOR_FILE))?;
+        fs::rename(tmp, state_dir.join(CURSOR_FILE))?;
         File::open(state_dir)?.sync_all()
     }
 }
@@ -100,6 +108,18 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(CURSOR_FILE)).unwrap();
+        let cursor = KmsgCursor {
+            boot_id: "abc-123".into(),
+            last_seq: 1,
+        };
+        assert!(cursor.save(dir.path()).is_err());
+        assert_eq!(dir_names(dir.path()), vec![CURSOR_FILE.to_string()]);
     }
 
     #[test]

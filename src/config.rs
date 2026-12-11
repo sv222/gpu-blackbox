@@ -20,7 +20,9 @@ pub enum CmdlinePolicy {
 
 #[derive(thiserror::Error, Debug)]
 pub enum ConfigError {
-    #[error("cannot read {path}: {source}")]
+    #[error(
+        "cannot read {path}: {source}. Pass a readable file with --config, or remove --config to use the defaults"
+    )]
     Read {
         path: PathBuf,
         #[source]

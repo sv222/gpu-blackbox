@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or conduct report
+    url: https://github.com/sv222/gpu-blackbox/discussions
+    about: Ask a question, or report a conduct problem (see CODE_OF_CONDUCT.md)
+  - name: Security vulnerability
+    url: https://github.com/sv222/gpu-blackbox/security/advisories/new
+    about: Report a security problem privately. Do not open a public issue.

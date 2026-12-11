@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -30,12 +32,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn lib_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.ancestors()
-        .skip(1)
-        .map(|d| d.join("libmock_nvml.so"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("run cargo build -p mock-nvml first"))
+    common::mock_lib()
 }
 
 fn set_scenario(dir: &TempDir, json: &str) {

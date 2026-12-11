@@ -2,7 +2,7 @@ pub mod history;
 pub mod hook;
 pub mod metrics;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -90,6 +90,27 @@ impl IncidentEvent {
     }
 }
 
+fn log_incident(event: &IncidentEvent) {
+    let gpu = event.gpu.as_deref().unwrap_or("unknown");
+    match event.event {
+        EventKind::Opened => tracing::info!(
+            incident = %event.incident_id,
+            kind = %event.kind,
+            code = ?event.code,
+            gpu = %gpu,
+            bundle = %event.bundle_dir.display(),
+            "incident opened"
+        ),
+        EventKind::Closed => tracing::info!(
+            incident = %event.incident_id,
+            kind = %event.kind,
+            gpu = %gpu,
+            bundle = %event.bundle_dir.display(),
+            "incident closed"
+        ),
+    }
+}
+
 pub(crate) fn kind_tag(kind: &TriggerKind) -> String {
     if matches!(kind, TriggerKind::NvmlXid { .. }) {
         return "nvidia_xid".to_string();
@@ -130,6 +151,7 @@ pub struct Exports {
     textfile: Option<TextfileWriter>,
     history: Option<HistoryLedger>,
     tally: Mutex<Tally>,
+    reported_down: Mutex<BTreeSet<String>>,
 }
 
 impl Exports {
@@ -149,6 +171,7 @@ impl Exports {
             textfile,
             history: None,
             tally: Mutex::new(Tally::default()),
+            reported_down: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -159,6 +182,7 @@ impl Exports {
 
     pub fn drain(&self, engine: &mut Engine) {
         for event in engine.take_events() {
+            log_incident(&event);
             locked(&self.tally).record(&event);
             if let Some(history) = &self.history {
                 history.record(&event);
@@ -170,6 +194,7 @@ impl Exports {
     }
 
     pub fn publish(&self, engine: &Engine, state: &PmsgState) {
+        self.report_sources(engine);
         if let Some(textfile) = &self.textfile {
             textfile.submit(self.render(engine, state));
         }
@@ -184,6 +209,30 @@ impl Exports {
         }
         if let Some(hooks) = &self.hooks {
             hooks.finish(hook_grace);
+        }
+    }
+
+    fn report_sources(&self, engine: &Engine) {
+        let mut reported = locked(&self.reported_down);
+        for source in engine.sources() {
+            if source.state != SOURCE_DOWN {
+                reported.remove(&source.name);
+            } else if reported.insert(source.name.clone()) {
+                let detail = source.detail.as_deref().unwrap_or("no detail");
+                match source.name.as_str() {
+                    "kmsg" => tracing::warn!(
+                        source = "kmsg",
+                        detail = %detail,
+                        "kernel log is not readable, so no fault is detected: run as root or with CAP_SYSLOG, or set kmsg_path in the config, then check gpu-blackbox doctor"
+                    ),
+                    "nvml" => tracing::warn!(
+                        source = "nvml",
+                        detail = %detail,
+                        "NVML is not available, so NVIDIA event triggers are off and the kernel log still works: set nvml_lib in the config if libnvidia-ml.so is in a non-standard path, then check gpu-blackbox doctor"
+                    ),
+                    name => tracing::info!(source = %name, detail = %detail, "source unavailable"),
+                }
+            }
         }
     }
 

@@ -38,7 +38,7 @@ const UNKNOWN_KERNEL: &str = "unknown";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}. Pass a scenario directory with scenario.toml and an --out directory you can write", path.display())]
     Io {
         path: PathBuf,
         #[source]
@@ -52,7 +52,7 @@ pub enum ReplayError {
     Invalid(String),
     #[error("kmsg file {}: {detail}", path.display())]
     Kmsg { path: PathBuf, detail: String },
-    #[error("redaction rules: {0}")]
+    #[error("invalid redact_extra in the scenario config: {0}")]
     Redact(regex::Error),
 }
 

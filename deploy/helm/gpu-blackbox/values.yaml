@@ -17,7 +17,7 @@ serviceAccount:
 # NVIDIA container runtime class. It injects libnvidia-ml.so into the pod. Set "" to turn it off.
 runtimeClassName: nvidia
 
-# Set to {} to run on nodes without GPUs. Use this only for tests.
+# The chart schedules pods only on nodes that have this label (GPU Feature Discovery sets it). Set to {} to run on nodes without GPUs. Use this only for tests.
 nodeSelector:
   nvidia.com/gpu.present: "true"
 
@@ -47,7 +47,7 @@ nvidia:
   visibleDevices: all
   driverCapabilities: utility
 
-# Where bundles are stored on the node. The daemon creates it with mode 0700.
+# Where bundles are stored on the node. The kubelet creates this directory with mode 0755. The daemon creates every directory inside it with mode 0700 and every file with mode 0600.
 stateHostPath: /var/lib/gpu-blackbox
 
 # Contents of /etc/gpu-blackbox/config.toml (TOML). Empty means all defaults.
@@ -66,7 +66,7 @@ resources:
     cpu: 50m
     memory: 64Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi
 
 env: []
 

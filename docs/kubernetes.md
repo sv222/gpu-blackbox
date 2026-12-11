@@ -55,7 +55,7 @@ Edit the file first if your GPU nodes use other labels or a runtime class with a
 | `config` | empty | Text of `config.toml`. Keys are in the [README](../README.md#config). |
 | `metrics.textfile.enabled` | `false` | Write a Prometheus textfile. See [integrations](integrations.md). |
 | `metrics.textfile.hostPath` | `/var/lib/node_exporter/textfile_collector` | Host directory that node-exporter reads. |
-| `resources` | 50m CPU and 64Mi memory requests, 256Mi memory limit | Pod resources. |
+| `resources` | 50m CPU and 64Mi memory requests, 512Mi memory limit (fits about 10,000 processes on a node, see [Performance](performance.md)) | Pod resources. |
 | `priorityClassName` | `system-node-critical` | The recorder should stay alive when the node is under pressure. |
 
 Set the config from a file:

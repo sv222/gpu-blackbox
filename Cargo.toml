@@ -4,14 +4,15 @@ exclude = ["fuzz"]
 
 [package]
 name = "gpu-blackbox"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-description = "Flight recorder for teams that run Linux GPU nodes: saves who held the GPU when it faulted."
+description = "GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults."
 repository = "https://github.com/sv222/gpu-blackbox"
 keywords = ["gpu", "nvidia", "xid", "nvml", "observability"]
 categories = ["command-line-utilities", "hardware-support"]
+exclude = ["/tests", "/scripts", "/fuzz", "/docs/demo.gif", "/.github", "/deploy/helm", "/.dockerignore", "/deny.toml"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

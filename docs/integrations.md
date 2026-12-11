@@ -123,7 +123,7 @@ Upload on `closed`, because the bundle is complete then. Give the timeout enough
 The stock image has no `curl` and no `aws`. For Kubernetes, build your own image from it and add the tools and the script:
 
 ```
-FROM ghcr.io/sv222/gpu-blackbox:0.0.1
+FROM ghcr.io/sv222/gpu-blackbox:0.1.0
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY gbb-slack.sh /usr/local/libexec/gbb-slack.sh
 ```

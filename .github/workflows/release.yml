@@ -12,38 +12,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: true
       matrix:
         arch: [x86_64, aarch64]
     steps:
-      - uses: actions/checkout@v4
-      - name: Check tag matches Cargo.toml version
-        run: |
-          crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [ "$crate_version" != "$tag_version" ]; then
-            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version" >&2
-            exit 1
-          fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Version files match the tag
+        run: bash scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: stable
           targets: ${{ matrix.arch }}-unknown-linux-gnu
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
         with:
           tool: cargo-zigbuild
       - name: Build
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=/home/runner/.cargo=/cargo
         run: cargo zigbuild --release --locked --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
       - name: Check dynamic dependencies
         run: bash scripts/check-needed.sh target/${{ matrix.arch }}-unknown-linux-gnu/release/gpu-blackbox
       - name: Package
         run: bash scripts/package.sh target/${{ matrix.arch }}-unknown-linux-gnu/release/gpu-blackbox ${{ matrix.arch }} .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tarball-${{ matrix.arch }}
           path: gpu-blackbox-*.tar.gz
@@ -52,17 +54,30 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: tarball-*
           merge-multiple: true
       - name: Checksums
         run: sha256sum gpu-blackbox-*.tar.gz | tee SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - name: Release notes from the changelog
+        run: bash scripts/changelog-section.sh "${GITHUB_REF_NAME#v}" > RELEASE_NOTES.md
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
+          subject-path: |
+            gpu-blackbox-*.tar.gz
+            SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
+        with:
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             gpu-blackbox-*.tar.gz
             SHA256SUMS
@@ -70,26 +85,46 @@ jobs:
   image:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Image version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-      - uses: docker/build-push-action@v6
+      - name: Image version and tags
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tags="ghcr.io/${GITHUB_REPOSITORY}:${version}"
+          case "$version" in
+            *-*) ;;
+            *) tags="${tags},ghcr.io/${GITHUB_REPOSITORY}:latest" ;;
+          esac
+          {
+            echo "VERSION=${version}"
+            echo "IMAGE_TAGS=${tags}"
+            echo "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+      - id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
             VERSION=${{ env.VERSION }}
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ env.VERSION }}
-            ghcr.io/${{ github.repository }}:latest
+            REVISION=${{ github.sha }}
+            CREATED=${{ env.CREATED }}
+          tags: ${{ env.IMAGE_TAGS }}
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
