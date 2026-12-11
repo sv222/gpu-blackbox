@@ -31,9 +31,12 @@ Metrics:
 
 | Metric | Meaning |
 |---|---|
-| `gpu_blackbox_incidents_total{kind,code}` | Incidents opened since the daemon started. |
+| `gpu_blackbox_incidents_total{kind,code,class}` | Incidents opened since the daemon started, by the first trigger and the fault class (`hardware`, `application`, `informational`). Series for every default trigger start at 0. |
+| `gpu_blackbox_gpu_incidents_total{gpu,class}` | Incidents opened since the daemon started, by GPU. Series for known GPUs start at 0. |
+| `gpu_blackbox_followups_total` | Repeated triggers recorded as followups of an existing incident. |
+| `gpu_blackbox_suppressed_triggers_total{class}` | Triggers that opened no incident because the budget of their class was spent. |
 | `gpu_blackbox_incident_open` | 1 while an incident is open, else 0. |
-| `gpu_blackbox_last_incident_timestamp_seconds` | Unix time of the last incident. |
+| `gpu_blackbox_last_incident_timestamp_seconds{class}` | Unix time of the last incident of a class. Read from the stored bundles at start, so a restart keeps it. |
 | `gpu_blackbox_quarantined_gpus` | GPUs the daemon does not query. |
 | `gpu_blackbox_source_up{source}` | 1 if a data source works. |
 | `gpu_blackbox_warnings` | Warnings in the current state. |
@@ -46,19 +49,27 @@ Example alert rules:
 groups:
   - name: gpu-blackbox
     rules:
-      - alert: GPUFaultRecorded
-        expr: increase(gpu_blackbox_incidents_total[10m]) > 0
+      - alert: GPUHardwareFaultRecorded
+        expr: increase(gpu_blackbox_incidents_total{class="hardware"}[10m]) > 0
         labels:
           severity: page
         annotations:
           summary: "GPU fault {{ $labels.kind }} {{ $labels.code }} on {{ $labels.instance }}"
+      - alert: GPUHardwareFaultSuppressed
+        expr: increase(gpu_blackbox_suppressed_triggers_total{class="hardware"}[10m]) > 0
+        labels:
+          severity: page
+      - alert: GPURecentHardwareIncident
+        expr: time() - gpu_blackbox_last_incident_timestamp_seconds{class="hardware"} < 900
+        labels:
+          severity: warn
       - alert: GPUBlackboxBundleWriteFailing
         expr: increase(gpu_blackbox_bundle_write_failures_total[15m]) > 0
         labels:
           severity: warn
 ```
 
-A counter resets when the daemon restarts. `increase()` handles that.
+A counter resets when the daemon restarts. `increase()` handles that. The daemon writes every series at 0 from the first tick, so the first incident after a start gives a rise from 0 and `increase()` sees it. The first rule misses an incident that happened while the daemon was down. The third rule needs no history: the last-incident time comes from the stored bundles. Application incidents (`class="application"`) are user program faults. Alert on them with a lower severity, if at all.
 
 ## Run a command on each incident (on_incident)
 
@@ -138,13 +149,17 @@ node-problem-detector (NPD) can show a GPU fault as a node condition and a node 
 
 | Exit code | Meaning |
 |---|---|
-| 0 | OK. No incident opened in the last 15 minutes and no active quarantine. |
-| 1 | Problem. The output line names the fault, for example `GPU fault nvidia_xid 79 on 0000:3b:00.0 pod 1a2b3c4d job 4711 bundle 6f1c2a9e-2001`. |
+| 0 | OK. No incident of the chosen class opened in the last 15 minutes and no active `boot` or `incident` quarantine. |
+| 1 | Problem. The output line names the fault, for example `GPU fault: nvidia_xid 79 on 0000:3b:00.0 pod 1a2b3c4d job 4711 bundle 6f1c2a9e-2001`. |
 | 2 | Unknown. The state directory cannot be read. |
 
 NPD cuts the output at 80 bytes, so the line is short. Parts that are not known are left out.
 
-When the check returns 1, NPD sets the node condition `GPUFault` to `True` with the reason `GPUFaultRecorded`. The message is the output line. When it returns 0, the condition goes back to `False`. See it with `kubectl describe node <node>`.
+`npd-check --class hardware` (the default) looks only at hardware incidents, and at hardware triggers that `suppressed.jsonl` shows as dropped in the window. It prints `GPU fault: ...`. `npd-check --class application` looks only at incidents that user programs caused (Xid 13, 31, 43, 45, 61) and prints `GPU app fault: ...`. An `until_recovery` quarantine does not hold the check after the window: a GPU that was reset is healthy again.
+
+The shipped monitor file has two rules. The permanent rule runs the hardware check. When it returns 1, NPD sets the node condition `GPUFault` to `True` with the reason `GPUFaultRecorded`. Drain and remediation controllers watch this condition. The temporary rule runs the application check and sends a node event `GPUApplicationFault`. It never changes the condition, so a user program that crashes with Xid 31 cannot make a controller cordon the node.
+
+For the hardware rule: The message is the output line. When it returns 0, the condition goes back to `False`. See it with `kubectl describe node <node>`.
 
 To install it:
 
@@ -163,6 +178,12 @@ sudo install -m 0644 deploy/systemd/gpu-blackbox.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now gpu-blackbox
 ```
+
+Notes for the unit:
+
+- `ProtectSystem=strict` makes the file system read-only for the daemon. The unit allows writes to the state dir and, if it exists, to `/var/lib/node_exporter/textfile_collector` (`ReadWritePaths=-...`). For another textfile directory, add a drop-in with `ReadWritePaths=/your/dir`.
+- The daemon runs as root with only `CAP_SYSLOG`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. It can write into a textfile directory only when root owns it or when the directory is writable for group or others. If `node_exporter` owns the directory with mode 0755, either make it root owned or add a drop-in with `CapabilityBoundingSet=CAP_SYSLOG CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE`.
+- `scripts/systemd-smoke.sh <binary>` installs a copy of the unit under another name on a test host, starts it with a textfile directory and checks that the file appears. It needs `sudo` and a systemd host.
 
 Notes for Slurm nodes:
 

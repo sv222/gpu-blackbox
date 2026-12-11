@@ -1,41 +1,21 @@
 # Default trigger Xids
 
-Every code below is in `PolicyConfig::default().trigger_xids`. A code not listed is classified as info and only reaches the kmsg tail. Quarantine scope is the default listed in the table.
+The default trigger set, the fault class of each code and the NVIDIA catalog entry behind it are in [xid-classes.md](xid-classes.md). A code that is not a trigger is classified as info and only reaches the kmsg tail. Add codes with `trigger_xids_extra` in the config.
 
-Source for all codes: NVIDIA Xid catalog, https://docs.nvidia.com/deploy/xid-errors/index.html (anchor per code: `#xid-<code>`).
-
-| Xid | Quarantine | Meaning | Source |
-|---|---|---|---|
-| 13 | none | Graphics engine exception, application fault | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-13 |
-| 31 | none | GPU memory page fault, application fault | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-31 |
-| 43 | none | GPU stopped processing, application-level | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-43 |
-| 45 | none | Robust channel preemptive removal, application-level | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-45 |
-| 48 | incident | Double bit ECC error | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-48 |
-| 61 | none | Internal microcontroller breakpoint or warning | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-61 |
-| 62 | incident | Internal microcontroller halt | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-62 |
-| 63 | incident | ECC page retirement or row remapping recorded | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-63 |
-| 64 | incident | ECC page retirement or row remapper failure | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-64 |
-| 74 | incident | NVLink error | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-74 |
-| 79 | boot | GPU has fallen off the bus (k8s-device-plugin#2038) | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-79 |
-| 92 | incident | High single-bit ECC error rate | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-92 |
-| 94 | incident | Contained ECC error | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-94 |
-| 95 | incident | Uncontained ECC error | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-95 |
-| 119 | boot | GSP RPC timeout (vllm#40652) | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-119 |
-| 120 | boot | GSP error | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-120 |
-| 154 | boot | GPU recovery action changed (vllm#40652) | https://docs.nvidia.com/deploy/xid-errors/index.html#xid-154 |
+Quarantine scopes for the defaults: `none` for 13, 31, 43, 45, 61 and 154 (154 follows the new recovery action, see xid-classes.md). `boot` for 79, 119, 120. `incident` for 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157, 158.
 
 # Other kinds
 
 | Kind | Severity | Quarantine | Role |
 |---|---|---|---|
-| AmdRingTimeout, AmdResetBegin, I915Hang, XeHang | trigger | until_recovery | trigger |
+| AmdRingTimeout, AmdResetBegin, I915Hang, XeHang | trigger, hardware | until_recovery | trigger |
 | AmdResetDone, IntelResetDone | info | none | recovery |
 | AmdProcessInfo | info | none | enrichment |
 | AmdRasCounter, AmdRas, NvmlDbe | trigger | incident | trigger |
 | PcieAer fatal | trigger | boot | trigger |
 | PcieAer non-fatal | warn | none | ignore |
 | Devcoredump | trigger | none | trigger |
-| NvmlXid | same as NvidiaXid with the same code | | |
+| NvmlXid | same as NvidiaXid with the same code. An event without a numeric code is a hardware trigger with code 4294967295. | | |
 
 Corrected PCIe AER lines are not classified.
 

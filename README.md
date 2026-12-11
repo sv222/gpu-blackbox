@@ -147,7 +147,7 @@ The binary is `target/release/gpu-blackbox`.
 
 ### Install on Kubernetes
 
-gpu-blackbox runs as a DaemonSet, one pod per GPU node. The pod needs `hostPID` and `privileged`. [docs/kubernetes.md](docs/kubernetes.md) explains why each one is needed.
+gpu-blackbox runs as a DaemonSet, one pod per GPU node. The pod needs `hostPID`. By default it is `privileged`, because a container cannot open the host `/dev/kmsg` otherwise. The chart also has a `restricted` profile (no privileged mode, three capabilities, read-only root file system, seccomp RuntimeDefault) for nodes with a device plugin for `/dev/kmsg`. [docs/kubernetes.md](docs/kubernetes.md) explains why each one is needed.
 
 ```
 helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace
@@ -237,7 +237,7 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `max_incident_seconds` | 60 | An incident closes at most this long after it opened. |
 | `chronic_seconds` | 3600 | Same GPU and same fault kind within this time becomes a followup, not a new bundle. |
 | `max_followups` | 1000 | Followup lines kept per incident. More are only counted. |
-| `max_new_incidents_per_hour` | 10 | Extra triggers go to `suppressed.jsonl`. |
+| `max_new_incidents_per_hour` | 10 | Budget for application and informational triggers, one budget per class. Hardware triggers have no budget. Extra triggers go to `suppressed.jsonl`. See [Xid classes](docs/xid-classes.md). |
 | `max_backfill_incidents` | 5 | Bundles from old kernel lines at startup. |
 | `kmsg_tail_records` | 2000 | Kernel records kept in `kmsg-tail.txt`. |
 | `max_bundle_bytes` | 67108864 | Size cap per bundle. Attachments are cut first. |
@@ -249,6 +249,8 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `redact_home` | true | Replace `/home/<user>` with `/home/<redacted>`. |
 | `redact_extra` | `[]` | Extra regexes to redact. |
 | `nvml_lib` | none | Path to `libnvidia-ml.so` if it is not on the default search path. |
+| `telemetry` | true | Sample GPU state (temperature, power, throttle reasons, ECC counters, row remap, PCIe link, NVLink state) through NVML into the ring. See [GPU telemetry](#gpu-telemetry). |
+| `telemetry_period_ms` | 5000 | Time between telemetry samples. |
 | `kmsg_path` | `/dev/kmsg` | Kernel log device or file. |
 | `pmsg_path` | `/dev/pmsg0` | pstore pmsg device. |
 | `stall_factor` | 3 | An actor is stalled when its heartbeat is older than `stall_factor` times `period_ms`. |
@@ -259,7 +261,7 @@ The config file is TOML. Every key is optional. An unknown key is an error. Main
 | `on_incident` | `[]` | Command to run on each incident event: program then arguments, no shell. Empty means off. |
 | `on_incident_timeout_seconds` | 30 | The command is killed after this long. From 1 to 3600. |
 
-Time values in seconds (`ring_seconds`, `quiet_seconds`, `max_incident_seconds`, `chronic_seconds`) must not exceed 31536000. The Xid trigger set and quarantine scope can be changed under `[policy]` (`trigger_xids`, `xid_quarantine`).
+Time values in seconds (`ring_seconds`, `quiet_seconds`, `max_incident_seconds`, `chronic_seconds`) must not exceed 31536000. The Xid trigger set and quarantine scope can be changed under `[policy]`: `trigger_xids_extra` adds codes to the default set, `trigger_xids` replaces it, `application_xids` lists the codes of the application class, and `xid_quarantine` sets the scope. See [Xid classes](docs/xid-classes.md).
 
 ## Write a postmortem
 
@@ -328,7 +330,7 @@ The verdict uses the incidents in the window. A fault counts as hardware when th
 
 | Verdict | Rule |
 |---|---|
-| `replace` | Hardware faults in at least 2 different boots, or 3 or more hardware incidents. |
+| `replace` | Hardware faults in at least 2 different boots, or 3 or more hardware incidents. Application codes and informational codes (Xid 63, a recorded row remap, and Xid 154) never count. See [Xid classes](docs/xid-classes.md). |
 | `watch` | At least 1 hardware incident, or 3 or more incidents of any kind. |
 | `ok` | Anything else. |
 
@@ -342,7 +344,7 @@ The exit code is 0 when no GPU has the verdict `replace`, 1 when at least one ha
 
 ### Prometheus
 
-Set `metrics_textfile` to a `.prom` file in the node_exporter textfile collector directory. The daemon rewrites it on every tick (atomic rename, mode 0644). Metrics: `gpu_blackbox_incidents_total{kind,code}`, `gpu_blackbox_incident_open`, `gpu_blackbox_last_incident_timestamp_seconds`, `gpu_blackbox_quarantined_gpus`, `gpu_blackbox_source_up{source}`, `gpu_blackbox_warnings`, `gpu_blackbox_bundle_write_failures_total`, `gpu_blackbox_build_info{version}`. Counters count since the daemon started. The file stays after the daemon stops: alert on `node_textfile_mtime_seconds` to catch a stale file.
+Set `metrics_textfile` to a `.prom` file in the node_exporter textfile collector directory. The daemon rewrites it on every tick (atomic rename, mode 0644). Metrics: `gpu_blackbox_incidents_total{kind,code,class}`, `gpu_blackbox_gpu_incidents_total{gpu,class}`, `gpu_blackbox_followups_total`, `gpu_blackbox_suppressed_triggers_total{class}`, `gpu_blackbox_incident_open`, `gpu_blackbox_last_incident_timestamp_seconds{class}`, `gpu_blackbox_quarantined_gpus`, `gpu_blackbox_source_up{source}`, `gpu_blackbox_warnings`, `gpu_blackbox_bundle_write_failures_total`, `gpu_blackbox_build_info{version}`. Counters count since the daemon started. The series for every default trigger code and for every known GPU start at 0, so `increase()` sees the first incident. `gpu_blackbox_last_incident_timestamp_seconds` is read from the stored bundles at start, so it survives a restart. The file stays after the daemon stops: alert on `node_textfile_mtime_seconds` to catch a stale file.
 
 ### Run a command on each incident
 
@@ -383,7 +385,20 @@ Notes:
 
 ### node-problem-detector
 
-`gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active quarantine) or 2 (state dir unreadable). `deploy/npd/gpu-blackbox-monitor.json` runs it as a custom plugin and sets the `GPUFault` node condition.
+`gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active `boot` or `incident` quarantine) or 2 (state dir unreadable). `--class hardware` (the default) reports only hardware incidents and hardware triggers that were suppressed, so a user program that crashes with Xid 31 never sets a node condition. `--class application` reports application incidents. `deploy/npd/gpu-blackbox-monitor.json` runs the hardware check as the permanent condition `GPUFault`, and the application check as a temporary event `GPUApplicationFault`.
+
+## GPU telemetry
+
+With `telemetry = true` (the default) a sampler reads these values through NVML for each GPU every `telemetry_period_ms` and puts them in every ring entry:
+
+- `temperature_c`, `power_mw`
+- `throttle`: the clock throttle reason bits and their names
+- `ecc`: corrected and uncorrected counts, volatile (since the driver loaded) and aggregate (lifetime)
+- `row_remap`: correctable and uncorrectable remapped rows, `pending`, `failure`
+- `pcie`: current link generation and width
+- `nvlink`: the state of each link and the number of active and inactive links
+
+A value that the GPU or the driver does not support is left out, and the reason is listed in the `errors` map of that GPU. One failing value never drops the rest of the sample or the bundle. The sampler skips a quarantined GPU. It needs the NVML library. Without it, the sampler retries every 30 s to 5 min and the ring has no telemetry. The bundle is attribution and kernel log plus these values. It does not replace `nvidia-bug-report.sh` for a vendor ticket.
 
 ## What a bundle contains
 
@@ -406,8 +421,8 @@ Each incident gets a directory under the state dir:
 ```
 
 - `incident.json`: the summary (schema v1, see below). It is written last, so a reader that sees `status: closed` sees complete files.
-- `ring.jsonl`: one ring entry per line, marked `pre` (before the fault) or `post` (after).
-- `kmsg-tail.txt`: the last raw kernel records, with continuation lines.
+- `ring.jsonl`: one ring entry per line, marked `pre` (before the fault) or `post` (after). An entry has the process list, the NVIDIA table, the AMD RAS counters and, with `telemetry` on, the GPU telemetry (see [GPU telemetry](#gpu-telemetry)).
+- `kmsg-tail.txt`: the raw kernel records, with continuation lines. The records from before the first trigger are frozen when the incident opens. Records that arrive later are added after them, up to `kmsg_tail_records`, and a truncation is listed in `collection.truncated`. Paths in these lines go through the same `redact_home` and `redact_extra` rules as the rest of the bundle.
 - `environment.json`: kernel version, boot id, driver versions, GPU list (with the GPU UUID when the driver gives one), daemon version and config hash. When the PCI tree is readable, it also has `gpu_pci_paths`: the chain of upstream PCI ports for each GPU, read once at start.
 - `followups.jsonl`: later triggers for the same chronic fault (only if there are any).
 - `attachments/`: devcoredump data (only if there is any).
@@ -559,15 +574,16 @@ A trigger opens an incident. The main source is the kernel log. Other sources ad
 
 | Source | Event | Notes |
 |---|---|---|
-| kmsg | `NVRM: Xid` lines with a trigger code | Default codes: 13, 31, 43, 45, 48, 61, 62, 63, 64, 74, 79, 92, 94, 95, 119, 120, 154. Other codes go only to `kmsg-tail.txt`. |
+| kmsg | `NVRM: Xid` lines with a trigger code | Default codes and their classes: [docs/xid-classes.md](docs/xid-classes.md). Other codes go only to `kmsg-tail.txt`. Add one with `trigger_xids_extra`. |
 | NVML | `XidCriticalError`, `DoubleBitEccError` events | Needs the NVML library. If kmsg shows the same GPU and code within `quiet_seconds`, it is one trigger with two sources. |
 | kmsg | PCIe AER, fatal | Quarantine until reboot. |
 
 Quarantine scope per Xid (set in `[policy.xid_quarantine]`):
 
-- `boot` (GPU is not probed until reboot): 79, 119, 120, 154.
-- `incident` (not probed until the incident closes): 48, 62, 63, 64, 74, 92, 94, 95.
+- `boot` (GPU is not probed until reboot): 79, 119, 120.
+- `incident` (not probed until the incident closes): 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157, 158.
 - `none` (application-level faults, GPU is usually fine): 13, 31, 43, 45, 61.
+- Xid 154 takes its scope from the new recovery action in the line. See [Xid classes](docs/xid-classes.md).
 
 ### AMD
 
@@ -603,7 +619,7 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 - The first incident of each boot is pinned. Rotation does not delete the pinned incidents of the newest 4 boots. Older pinned incidents can be removed. If the protected pins alone fill `max_incidents` or `max_total_bytes`, the daemon keeps the newest closed incident and adds a `pinned_over_budget` warning.
 - One incident keeps at most 1000 triggers. More are counted in `collection.triggers_dropped` and written to `followups.jsonl` of the same incident.
 - A long fault on one GPU (same GPU, same kind, within `chronic_seconds`) does not make new bundles. It adds lines to `followups.jsonl` of the earlier incident. If the earlier bundle is gone (rotated out or removed), the trigger opens a new incident.
-- At most `max_new_incidents_per_hour` bundles per node.
+- At most `max_new_incidents_per_hour` bundles per node for application and informational triggers. Hardware triggers have no cap. `suppressed.jsonl` keeps one line per GPU and kind with a count, and rotates at 1 MiB.
 - At startup, `boot` and `until_recovery` quarantines of bundles from the current boot are restored. A restart does not probe a GPU that faulted earlier in the same boot.
 - At startup the daemon reads old kernel lines (backfill). A fault during boot or during a restart is often the most important one. These triggers are marked `backfilled: true`. The ring is empty then, so such a bundle has no pre-fault data.
 
@@ -615,15 +631,17 @@ Read this before you trust a bundle.
 - `confidence` tells how a candidate was chosen. `line_pid`: the kernel line names the pid, and the process is in the ring. `correlation`: the process held a handle to that GPU in the last entries before the fault. `deduced`: the faulted GPU is unknown, and the process held a handle to some GPU.
 - Clients behind an NVIDIA MPS server are not resolved. The candidate seen through the server has `via_mps: true`. The real client process is not named. A process that holds only `/dev/nvidiactl` and `/dev/nvidia-uvm` has `gpu_bdf: null`.
 - pmsg survives a warm reboot only. It does not survive a power cycle. Most x86 servers have no ramoops region configured, so `doctor` will show `pmsg` as failed there.
+- MIG and vGPU are not supported. The kernel Xid line carries no GPU instance, so the bundle names the parent GPU and not the MIG instance. There are no MIG fixtures yet.
 - Silent hangs are not detected. If the kernel prints no line and no counter changes, there is no trigger.
 - A stuck driver thread can delay process exit. A thread in an uninterruptible kernel wait cannot be killed. The daemon leaves it behind, quarantines the target, and starts a new actor. At most 4 threads are left behind at one time. A thread that returns later gives its place back. An actor panic restarts the actor up to 3 times. If a left-behind thread blocks process teardown, the daemon does not hide that.
-- NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
+- An actor that exits without a panic (NVML open failed, kernel log read ended) is restarted with a back-off from 5 s to 5 min, and `gpu_blackbox_source_up` shows it as down until it works. NVML is not restarted after a stall. The bundle shows an `nvml_stalled` warning, and the daemon goes on in kernel-log mode.
 - If a bundle write fails (disk full, read-only file system), the daemon logs one `error` line per incident. The line names the path and the OS error. The incident stays dirty and the write is retried on every tick. A closed incident whose last write failed stays in memory and is retried on every tick. At most 8 such closed incidents wait. When a 9th arrives, the oldest is dropped with an `error` log line. When a write works again, one `info` line says the bundle was written.
 - `snapshot` and `doctor` stop after `--timeout` seconds (default 30) when a driver read is stuck, and exit with code 3. The stuck thread is left behind. See [Stuck driver reads](#stuck-driver-reads). The `snapshot` output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The daemon does not query a GPU while that GPU is quarantined. With the default policy:
-  - Xid 79, 119, 120 and 154 (scope `boot`): no queries until reboot.
-  - Xid 48, 62, 63, 64, 74, 92, 94 and 95 (scope `incident`): no queries until the incident closes.
+  - Xid 79, 119 and 120 (scope `boot`): no queries until reboot. NVML does not register a GPU with this quarantine when the daemon starts.
+  - Xid 154 with a recovery action of GPU reset (scope `until_recovery`): no queries until the driver reports `None` again.
+  - Xid 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157 and 158 (scope `incident`): no queries until the incident closes.
   - Xid 13, 31, 43, 45 and 61 (scope `none`): there is no quarantine, so the GPU is queried as usual. These are application-level faults and the GPU is usually fine.
   - AMD and Intel faults, and fatal PCIe AER, have their own scopes. See [Triggers](#triggers).
   - A quarantined GPU shows `skipped: quarantined` for driver data. For such a GPU, the bundle only has what the ring already held. The one read that can still happen is the devcoredump data, as described under [Triggers](#triggers).
