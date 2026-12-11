@@ -31,7 +31,7 @@ RUN set -eu; \
 FROM debian:bookworm-slim
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="gpu-blackbox" \
-      org.opencontainers.image.description="Flight recorder for Linux GPU nodes: saves who held the GPU when it faulted." \
+      org.opencontainers.image.description="GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults." \
       org.opencontainers.image.source="https://github.com/sv222/gpu-blackbox" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"

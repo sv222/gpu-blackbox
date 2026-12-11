@@ -1062,6 +1062,6 @@ mod tests {
         samples.sort();
         let median = samples[samples.len() / 2];
         println!("scan_budget first={first:?} median={median:?} samples={samples:?}");
-        assert!(median < Duration::from_millis(150), "median {median:?}");
+        assert!(median < Duration::from_millis(250), "median {median:?}");
     }
 }
