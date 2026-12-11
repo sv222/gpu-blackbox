@@ -20,6 +20,12 @@ Run this from the folder where you unpacked the release:
 ./gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
 ```
 
+In a plain clone of the repository this folder has only this file. The scenarios live in `tests/fixtures/scenarios/`, so use that path and a binary you built with `cargo build --release --locked`:
+
+```
+target/release/gpu-blackbox replay tests/fixtures/scenarios/xid79-single --out /tmp/gbb-demo
+```
+
 The command prints nothing on success. Then read the result:
 
 - `/tmp/gbb-demo/state/incidents/*/incident.json` is the incident: triggers, suspect processes, quarantine, timing.

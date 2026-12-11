@@ -1,6 +1,6 @@
 # Default trigger Xids
 
-Every code below is in `PolicyConfig::default().trigger_xids`. A code not listed is classified as info and only reaches the kmsg tail. Quarantine scope is the default from the design spec, section 5.2.
+Every code below is in `PolicyConfig::default().trigger_xids`. A code not listed is classified as info and only reaches the kmsg tail. Quarantine scope is the default listed in the table.
 
 Source for all codes: NVIDIA Xid catalog, https://docs.nvidia.com/deploy/xid-errors/index.html (anchor per code: `#xid-<code>`).
 
