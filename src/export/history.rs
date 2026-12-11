@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::{EventKind, IncidentEvent};
 use crate::bundle::append_lines;
@@ -16,7 +17,10 @@ pub struct HistoryLedger {
     boot_id: String,
     identities: BTreeMap<String, GpuIdentity>,
     failing: AtomicBool,
+    unwritten: Mutex<VecDeque<Line>>,
 }
+
+const MAX_UNWRITTEN_LINES: usize = 64;
 
 pub fn identities_of(table: Option<&NvidiaTable>) -> BTreeMap<String, GpuIdentity> {
     table
@@ -48,10 +52,31 @@ impl HistoryLedger {
             boot_id,
             identities,
             failing: AtomicBool::new(false),
+            unwritten: Mutex::new(VecDeque::new()),
         }
     }
 
+    fn retry_unwritten(&self) {
+        let mut queue = self.unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(line) = queue.front() {
+            if self.append(line).is_err() {
+                return;
+            }
+            queue.pop_front();
+            self.note_result(true);
+        }
+    }
+
+    fn keep_unwritten(&self, line: Line) {
+        let mut queue = self.unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_UNWRITTEN_LINES {
+            queue.pop_front();
+        }
+        queue.push_back(line);
+    }
+
     pub fn record(&self, event: &IncidentEvent) {
+        self.retry_unwritten();
         if event.event != EventKind::Opened {
             return;
         }
@@ -66,12 +91,15 @@ impl HistoryLedger {
         for line in lines {
             let result = self.append(&line);
             let first_failure = self.note_result(result.is_ok());
-            if let (Err(e), true) = (&result, first_failure) {
-                tracing::error!(
-                    path = %self.dir.join(LEDGER_FILE).display(),
-                    error = %e,
-                    "cannot write the GPU history ledger"
-                );
+            if let Err(e) = &result {
+                if first_failure {
+                    tracing::error!(
+                        path = %self.dir.join(LEDGER_FILE).display(),
+                        error = %e,
+                        "cannot write the GPU history ledger, will retry on the next incident event"
+                    );
+                }
+                self.keep_unwritten(line);
             }
         }
     }
@@ -274,6 +302,22 @@ mod tests {
         assert!(!ledger.note_result(false));
         assert!(!ledger.note_result(true));
         assert!(ledger.note_result(false));
+    }
+
+    #[test]
+    fn a_line_that_failed_is_written_on_the_next_event() {
+        let dir = TempDir::new().unwrap();
+        let blocked = dir.path().join(LEDGER_FILE);
+        fs::create_dir(&blocked).unwrap();
+        let ledger = ledger(&dir);
+        ledger.record(&event(EventKind::Opened, "i1"));
+        fs::remove_dir(&blocked).unwrap();
+        ledger.record(&event(EventKind::Closed, "i1"));
+        let lines = read_lines(&blocked);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].incident_id, "i1");
+        ledger.record(&event(EventKind::Closed, "i1"));
+        assert_eq!(read_lines(&blocked).len(), 1);
     }
 
     #[test]
