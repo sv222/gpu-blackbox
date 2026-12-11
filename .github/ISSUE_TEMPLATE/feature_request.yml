@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a change or a new trigger
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What fault or situation do you want to handle? Say who it affects.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Other ways you tried
+      description: For example other tools, or a script you wrote.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: For a new trigger, a real kernel log line (with the driver version) or a link to the vendor documentation.

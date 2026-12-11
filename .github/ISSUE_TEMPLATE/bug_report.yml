@@ -1,0 +1,68 @@
+name: Bug report
+description: Something does not work as the README says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste secrets. Bundles and `snapshot` output are redacted, but read them before you attach them. Security problems go through the private route in SECURITY.md, not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `gpu-blackbox --version`, or the image tag
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel and distribution
+      description: For example `6.8.0-45-generic`, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model and driver
+      description: For example `NVIDIA H100, driver 550.54.15`, or `none` if you used `replay`
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run it
+      options:
+        - Tarball and systemd
+        - Tarball, run by hand
+        - Helm chart
+        - Plain DaemonSet manifest
+        - Container image
+        - Built from source
+        - replay only
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `gpu-blackbox doctor`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A replay scenario or a kernel log line that triggers it is best.
+  - type: checkboxes
+    id: secrets
+    attributes:
+      label: Secrets
+      options:
+        - label: I removed secrets, tokens and private host names from everything I pasted.
+          required: true
