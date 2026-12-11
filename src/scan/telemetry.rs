@@ -10,6 +10,7 @@ use nvml_wrapper_sys::bindings::NvmlLib;
 use serde::Serialize;
 
 use crate::classify::Bdf;
+use crate::nvml::nvml_bus_id;
 
 const MAX_NVLINKS: u32 = 18;
 const DEFAULT_LIB: &str = "libnvidia-ml.so.1";
@@ -238,14 +239,28 @@ impl LiveTelemetry {
 
     pub fn sample<G>(
         &self,
+        gpus: Option<&[Bdf]>,
         skip: impl Fn(&Bdf) -> bool,
         enter: impl Fn(&Bdf) -> G,
     ) -> Result<Vec<GpuTelemetry>, String> {
+        let mut out = Vec::new();
+        if let Some(list) = gpus {
+            for bdf in list {
+                if skip(bdf) {
+                    continue;
+                }
+                let _guard = enter(bdf);
+                let Ok(device) = self.nvml.device_by_pci_bus_id(nvml_bus_id(bdf)) else {
+                    continue;
+                };
+                out.push(self.sample_device(&device, bdf));
+            }
+            return Ok(out);
+        }
         let count = self
             .nvml
             .device_count()
             .map_err(|e| format!("NVML device count failed: {e}"))?;
-        let mut out = Vec::new();
         for index in 0..count {
             let Ok(device) = self.nvml.device_by_index(index) else {
                 continue;

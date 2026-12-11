@@ -90,48 +90,123 @@ fn fresh_set(
     Ok(set)
 }
 
-fn register_all(raw: *mut Nvml, skip: &dyn Fn(&Bdf) -> bool) -> Result<Registered, String> {
+pub(crate) fn nvml_bus_id(bdf: &Bdf) -> String {
+    format!("0000{}", bdf.as_str())
+}
+
+enum Lookup<'a> {
+    Index(u32),
+    Bdf(&'a Bdf),
+}
+
+enum Opened<G> {
+    Skipped(String),
+    Failed(String),
+    Ready {
+        device: Device<'static>,
+        bdf: Bdf,
+        label: String,
+        guard: G,
+    },
+}
+
+fn open_device<G>(
+    nvml: &'static Nvml,
+    lookup: Lookup<'_>,
+    skip: &dyn Fn(&Bdf) -> bool,
+    enter: &dyn Fn(&Bdf) -> G,
+) -> Opened<G> {
+    match lookup {
+        Lookup::Bdf(bdf) => {
+            let label = format!("bdf={}", bdf.as_str());
+            if skip(bdf) {
+                return Opened::Skipped(format!(
+                    "{label} reason=quarantined, NVML does not touch it"
+                ));
+            }
+            let guard = enter(bdf);
+            match nvml.device_by_pci_bus_id(nvml_bus_id(bdf)) {
+                Ok(device) => Opened::Ready {
+                    device,
+                    bdf: bdf.clone(),
+                    label,
+                    guard,
+                },
+                Err(e) => Opened::Failed(format!("{label} reason=lookup failed: {e}")),
+            }
+        }
+        Lookup::Index(index) => {
+            let device = match nvml.device_by_index(index) {
+                Ok(device) => device,
+                Err(e) => {
+                    return Opened::Failed(format!("index={index} reason=lookup failed: {e}"));
+                }
+            };
+            let Some(bdf) = device
+                .pci_info()
+                .ok()
+                .and_then(|info| normalize_bus_id(&info.bus_id))
+            else {
+                return Opened::Failed(format!("index={index} reason=no PCI bus id"));
+            };
+            let label = format!("index={index} bdf={}", bdf.as_str());
+            if skip(&bdf) {
+                return Opened::Skipped(format!(
+                    "{label} reason=quarantined, NVML does not touch it"
+                ));
+            }
+            let guard = enter(&bdf);
+            Opened::Ready {
+                device,
+                bdf,
+                label,
+                guard,
+            }
+        }
+    }
+}
+
+fn register_all<G>(
+    raw: *mut Nvml,
+    gpus: Option<&[Bdf]>,
+    skip: &dyn Fn(&Bdf) -> bool,
+    enter: &dyn Fn(&Bdf) -> G,
+) -> Result<Registered, String> {
     let nvml: &'static Nvml = unsafe { &*raw };
-    let count = nvml
-        .device_count()
-        .map_err(|e| format!("NVML device count failed: {e}"))?;
     let wanted = EventTypes::CRITICAL_XID_ERROR | EventTypes::DOUBLE_BIT_ECC_ERROR;
     let mut set = fresh_set(nvml, &[])?;
     let mut accepted: Vec<(Device<'static>, EventTypes)> = Vec::new();
     let mut bdfs = BTreeMap::new();
     let mut skipped = Vec::new();
-    for index in 0..count {
-        let device = match nvml.device_by_index(index) {
-            Ok(device) => device,
-            Err(e) => {
-                skipped.push(format!("index={index} reason=lookup failed: {e}"));
+    let lookups: Vec<Lookup<'_>> = match gpus {
+        Some(list) => list.iter().map(Lookup::Bdf).collect(),
+        None => {
+            let count = nvml
+                .device_count()
+                .map_err(|e| format!("NVML device count failed: {e}"))?;
+            (0..count).map(Lookup::Index).collect()
+        }
+    };
+    let total = lookups.len();
+    for lookup in lookups {
+        let (device, bdf, label, _guard) = match open_device(nvml, lookup, skip, enter) {
+            Opened::Skipped(reason) | Opened::Failed(reason) => {
+                skipped.push(reason);
                 continue;
             }
+            Opened::Ready {
+                device,
+                bdf,
+                label,
+                guard,
+            } => (device, bdf, label, guard),
         };
-        let Some(bdf) = device
-            .pci_info()
-            .ok()
-            .and_then(|info| normalize_bus_id(&info.bus_id))
-        else {
-            skipped.push(format!("index={index} reason=no PCI bus id"));
-            continue;
-        };
-        if skip(&bdf) {
-            skipped.push(format!(
-                "index={index} bdf={} reason=quarantined, NVML does not touch it",
-                bdf.as_str()
-            ));
-            continue;
-        }
         let events = match device.supported_event_types() {
             Ok(supported) => wanted & supported,
             Err(_) => wanted,
         };
         if events.is_empty() {
-            skipped.push(format!(
-                "index={index} bdf={} reason=no Xid or DBE events supported",
-                bdf.as_str()
-            ));
+            skipped.push(format!("{label} reason=no Xid or DBE events supported"));
             continue;
         }
         set = match device.register_events(events, set) {
@@ -141,15 +216,12 @@ fn register_all(raw: *mut Nvml, skip: &dyn Fn(&Bdf) -> bool) -> Result<Registere
                 set
             }
             Err(e) => {
-                skipped.push(format!(
-                    "index={index} bdf={} reason=register events failed: {e}",
-                    bdf.as_str()
-                ));
+                skipped.push(format!("{label} reason=register events failed: {e}"));
                 fresh_set(nvml, &accepted)?
             }
         };
     }
-    if count > 0 && accepted.is_empty() && skipped.iter().all(|s| !s.contains("quarantined")) {
+    if total > 0 && accepted.is_empty() && skipped.iter().all(|s| !s.contains("quarantined")) {
         return Err(format!(
             "no NVML device accepted event registration: {}",
             skipped.join("; ")
@@ -158,13 +230,15 @@ fn register_all(raw: *mut Nvml, skip: &dyn Fn(&Bdf) -> bool) -> Result<Registere
     Ok(Registered { set, bdfs, skipped })
 }
 
-pub fn open_nvml(
+pub fn open_nvml<G>(
     lib: Option<&Path>,
+    gpus: Option<&[Bdf]>,
     skip: &dyn Fn(&Bdf) -> bool,
+    enter: &dyn Fn(&Bdf) -> G,
 ) -> Result<Box<dyn NvmlEvents>, String> {
     let nvml = init(lib)?;
     let raw = Box::into_raw(Box::new(nvml));
-    match register_all(raw, skip) {
+    match register_all(raw, gpus, skip, enter) {
         Ok(registered) => Ok(Box::new(LiveEvents {
             set: ManuallyDrop::new(registered.set),
             nvml: raw,

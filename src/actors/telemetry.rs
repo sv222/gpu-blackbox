@@ -1,6 +1,7 @@
 use crate::actors::ActorCtx;
 use crate::event::Event;
 use crate::quarantine::Target;
+use crate::scan::nvidia::gpu_candidates;
 use crate::scan::telemetry::{GpuTelemetry, LiveTelemetry};
 
 const RETRY_FIRST_MS: u64 = 30_000;
@@ -19,7 +20,11 @@ pub fn run_telemetry(ctx: &ActorCtx) {
         ctx,
         || LiveTelemetry::open(ctx.cfg.nvml_lib.as_deref()),
         |probe| {
+            let Ok(gpus) = gpu_candidates(&*ctx.fs, &ctx.quarantine) else {
+                return Ok(Vec::new());
+            };
             probe.sample(
+                gpus.as_deref(),
                 |bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone())),
                 |bdf| ctx.inflight.enter(Target::Gpu(bdf.clone())),
             )

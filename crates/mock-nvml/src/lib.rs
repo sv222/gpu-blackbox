@@ -30,6 +30,8 @@ struct DeviceSpec {
     #[serde(default)]
     lost_after_event: bool,
     #[serde(default)]
+    wedged: bool,
+    #[serde(default)]
     telemetry: Option<TelemetrySpec>,
 }
 
@@ -252,6 +254,7 @@ pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(
                 if (index as usize) >= state.devices.len() {
                     return INVALID_ARGUMENT;
                 }
+                note_touch(&state.devices[index as usize]);
                 unsafe { *device = (index as usize + 1) as *mut c_void };
                 SUCCESS
             }
@@ -259,9 +262,62 @@ pub unsafe extern "C" fn nvmlDeviceGetHandleByIndex_v2(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetHandleByPciBusId_v2(
+    pci_bus_id: *const c_char,
+    device: *mut *mut c_void,
+) -> c_int {
+    guarded(|| {
+        if pci_bus_id.is_null() || device.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let wanted = unsafe { std::ffi::CStr::from_ptr(pci_bus_id) }
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let Some((domain, rest)) = wanted.split_once(':') else {
+            return INVALID_ARGUMENT;
+        };
+        let tail = domain.len().saturating_sub(4);
+        let wanted = format!("{}:{rest}", &domain[tail..]);
+        match lock().as_ref() {
+            None => UNINITIALIZED,
+            Some(state) => {
+                let Some(index) = state
+                    .devices
+                    .iter()
+                    .position(|d| d.bdf.to_ascii_lowercase() == wanted)
+                else {
+                    return INVALID_ARGUMENT;
+                };
+                note_touch(&state.devices[index]);
+                unsafe { *device = (index + 1) as *mut c_void };
+                SUCCESS
+            }
+        }
+    })
+}
+
+fn note_touch(spec: &DeviceSpec) {
+    if !spec.wedged {
+        return;
+    }
+    let Some(path) = std::env::var_os("MOCK_NVML_TOUCH_LOG") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{}", spec.bdf);
+    }
+}
+
 fn device_index(state: &State, handle: *mut c_void) -> Option<usize> {
     let h = handle as usize;
     if h >= 1 && h <= state.devices.len() {
+        note_touch(&state.devices[h - 1]);
         Some(h - 1)
     } else {
         None

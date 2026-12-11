@@ -69,6 +69,27 @@ fn skipped_from_prev(prev_row: Option<&NvidiaGpu>, reason: &str) -> Option<Nvidi
     })
 }
 
+pub fn gpu_candidates(fs: &dyn RootFs, q: &Quarantine) -> Result<Option<Vec<Bdf>>, String> {
+    match fs.read_dir(GPUS_DIR) {
+        Ok(names) => {
+            let mut gpus: Vec<Bdf> = names.iter().filter_map(|n| Bdf::parse(n)).collect();
+            gpus.sort();
+            gpus.dedup();
+            Ok(Some(gpus))
+        }
+        Err(e)
+            if q.snapshot()
+                .iter()
+                .any(|(t, _)| matches!(t, Target::Gpu(_))) =>
+        {
+            Err(format!(
+                "{GPUS_DIR} is unreadable ({e}) and a GPU is quarantined: NVML cannot tell which device to leave alone"
+            ))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 pub fn read_nvidia(
     fs: &dyn RootFs,
     q: &Quarantine,

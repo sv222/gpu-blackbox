@@ -3,6 +3,7 @@ use crate::core::engine::SOURCE_OK;
 use crate::event::Event;
 use crate::nvml::{NvmlEvents, open_nvml};
 use crate::quarantine::Target;
+use crate::scan::nvidia::gpu_candidates;
 use crate::schema::v1::SourceState;
 
 const WAIT_MS: u32 = 1000;
@@ -10,8 +11,10 @@ pub const NVML_DEVICE_SKIPPED: &str = "nvml_device_skipped";
 
 pub fn run_nvml(ctx: &ActorCtx) {
     run_with(ctx, || {
+        let gpus = gpu_candidates(&*ctx.fs, &ctx.quarantine)?;
         let skip = |bdf: &crate::classify::Bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone()));
-        open_nvml(ctx.cfg.nvml_lib.as_deref(), &skip)
+        let enter = |bdf: &crate::classify::Bdf| ctx.inflight.enter(Target::Gpu(bdf.clone()));
+        open_nvml(ctx.cfg.nvml_lib.as_deref(), gpus.as_deref(), &skip, &enter)
     });
 }
 

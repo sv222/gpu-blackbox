@@ -19,6 +19,13 @@ use gpu_blackbox::scan::telemetry::LiveTelemetry;
 use tempfile::TempDir;
 
 const ENV: &str = "MOCK_NVML_SCENARIO";
+fn open_with(
+    gpus: Option<&[Bdf]>,
+    skip: &dyn Fn(&Bdf) -> bool,
+) -> Result<Box<dyn gpu_blackbox::nvml::NvmlEvents>, String> {
+    open_nvml(Some(&lib_path()), gpus, skip, &|_| ())
+}
+
 const SCENARIO: &str = r#"{"devices":[
 {"bdf":"0000:3b:00.0","uuid":"GPU-00000000-0000-0000-0000-000000000001"},
 {"bdf":"0000:af:00.0","uuid":"GPU-00000000-0000-0000-0000-000000000002"}],
@@ -51,7 +58,7 @@ fn mock_delivers_xid_once() {
     let _guard = serial();
     let dir = TempDir::new().unwrap();
     set_scenario(&dir, SCENARIO);
-    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
+    let mut events = open_with(None, &|_| false).unwrap();
     let started = Instant::now();
     let first = loop {
         if let Some(ev) = events.wait(200).unwrap() {
@@ -103,7 +110,7 @@ fn event_of_a_gpu_lost_at_the_fault_keeps_the_bdf_mapped_at_open() {
 {"bdf":"0000:3b:00.0","uuid":"GPU-1","lost_after_event":true}],
 "events":[{"after_ms":100,"device":0,"type":"xid","data":79}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
+    let mut events = open_with(None, &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -123,7 +130,7 @@ fn a_gpu_without_dbe_support_still_reports_xids() {
 {"bdf":"0000:3b:00.0","uuid":"GPU-1","supported":["xid"]}],
 "events":[{"after_ms":100,"device":0,"type":"xid","data":13}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
+    let mut events = open_with(None, &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -146,7 +153,7 @@ fn a_gpu_that_fails_registration_is_skipped_and_the_others_still_report() {
 {"after_ms":100,"device":0,"type":"xid","data":79},
 {"after_ms":150,"device":1,"type":"xid","data":48}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
+    let mut events = open_with(None, &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -170,7 +177,7 @@ fn a_quarantined_gpu_is_not_registered_and_the_others_still_report() {
 {"after_ms":100,"device":0,"type":"xid","data":79},
 {"after_ms":150,"device":1,"type":"xid","data":48}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path()), &|b| b.as_str() == "0000:3b:00.0").unwrap();
+    let mut events = open_with(None, &|b| b.as_str() == "0000:3b:00.0").unwrap();
     let skipped = events.skipped();
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert!(skipped[0].contains("0000:3b:00.0") && skipped[0].contains("quarantined"));
@@ -192,7 +199,7 @@ fn when_every_gpu_is_quarantined_nvml_stays_open_and_quiet() {
         r#"{"devices":[{"bdf":"0000:3b:00.0","uuid":"GPU-1"}],
 "events":[{"after_ms":50,"device":0,"type":"xid","data":79}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path()), &|_| true).unwrap();
+    let mut events = open_with(None, &|_| true).unwrap();
     assert_eq!(events.wait(200).unwrap(), None);
     assert_eq!(events.skipped().len(), 1);
 }
@@ -200,9 +207,14 @@ fn when_every_gpu_is_quarantined_nvml_stays_open_and_quiet() {
 #[test]
 fn missing_library_is_err() {
     let _guard = serial();
-    let err = open_nvml(Some(Path::new("/nonexistent.so")), &|_| false)
-        .err()
-        .unwrap();
+    let err = open_nvml(
+        Some(Path::new("/nonexistent.so")),
+        None,
+        &|_| false,
+        &|_| (),
+    )
+    .err()
+    .unwrap();
     assert!(!err.is_empty());
 }
 
@@ -210,7 +222,7 @@ fn missing_library_is_err() {
 fn no_scenario_env_is_err() {
     let _guard = serial();
     unsafe { std::env::remove_var(ENV) };
-    let err = open_nvml(Some(&lib_path()), &|_| false).err().unwrap();
+    let err = open_with(None, &|_| false).err().unwrap();
     assert!(
         err.to_lowercase().contains("library") || err.contains("LIBRARY_NOT_FOUND"),
         "unexpected reason: {err}"
@@ -346,7 +358,7 @@ const TELEMETRY_SCENARIO: &str = r#"{"devices":[
 
 fn sample_all(skip: impl Fn(&Bdf) -> bool) -> Vec<gpu_blackbox::scan::telemetry::GpuTelemetry> {
     let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
-    probe.sample(skip, |_| ()).unwrap()
+    probe.sample(None, skip, |_| ()).unwrap()
 }
 
 #[test]
@@ -417,6 +429,7 @@ fn a_quarantined_gpu_is_not_sampled() {
     let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
     let all = probe
         .sample(
+            None,
             |b| b.as_str() == "0000:3b:00.0",
             |b| entered.borrow_mut().push(b.as_str().to_string()),
         )
@@ -424,4 +437,185 @@ fn a_quarantined_gpu_is_not_sampled() {
     assert_eq!(all.len(), 2);
     assert!(all.iter().all(|g| g.bdf != "0000:3b:00.0"));
     assert_eq!(entered.borrow().len(), 2);
+}
+
+const WEDGED_SCENARIO: &str = r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","wedged":true,"telemetry":{"temperature":70}},
+{"bdf":"0000:af:00.0","uuid":"GPU-2","telemetry":{"temperature":50}}],
+"events":[{"after_ms":100,"device":1,"type":"xid","data":48}]}"#;
+
+const WEDGED: &str = "0000:3b:00.0";
+const HEALTHY: &str = "0000:af:00.0";
+
+fn touched(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn both() -> Vec<Bdf> {
+    vec![Bdf::parse(WEDGED).unwrap(), Bdf::parse(HEALTHY).unwrap()]
+}
+
+fn track(dir: &TempDir) -> PathBuf {
+    let log = dir.path().join("touch.log");
+    unsafe { std::env::set_var("MOCK_NVML_TOUCH_LOG", &log) };
+    log
+}
+
+fn untrack() {
+    unsafe { std::env::remove_var("MOCK_NVML_TOUCH_LOG") };
+}
+
+#[test]
+fn opening_nvml_never_touches_a_quarantined_gpu() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, WEDGED_SCENARIO);
+    let log = track(&dir);
+    let gpus = both();
+    let mut events = open_with(Some(&gpus), &|b| b.as_str() == WEDGED).unwrap();
+    untrack();
+    assert_eq!(touched(&log), Vec::<String>::new());
+    let skipped = events.skipped();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains(WEDGED) && skipped[0].contains("quarantined"));
+    assert_eq!(
+        first_event(&mut events),
+        NvmlEvent {
+            bdf: bdf(HEALTHY),
+            kind: TriggerKind::NvmlXid { code: 48 }
+        }
+    );
+}
+
+#[test]
+fn every_gpu_lookup_runs_under_the_in_flight_guard() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, WEDGED_SCENARIO);
+    let log = track(&dir);
+    let gpus = both();
+    let enter = |b: &Bdf| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        writeln!(file, "enter {}", b.as_str()).unwrap();
+    };
+    open_nvml(Some(&lib_path()), Some(&gpus), &|_| false, &enter).unwrap();
+    untrack();
+    let lines = touched(&log);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("enter 0000:3b:00.0")
+    );
+    assert!(lines.len() > 2, "{lines:?}");
+    let last = lines.iter().rposition(|l| l == WEDGED).unwrap();
+    let next_enter = lines
+        .iter()
+        .position(|l| l == "enter 0000:af:00.0")
+        .unwrap();
+    assert!(last < next_enter, "{lines:?}");
+}
+
+#[test]
+fn sampling_telemetry_never_touches_a_quarantined_gpu() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, WEDGED_SCENARIO);
+    let log = track(&dir);
+    let gpus = both();
+    let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
+    let all = probe
+        .sample(Some(&gpus), |b| b.as_str() == WEDGED, |_| ())
+        .unwrap();
+    untrack();
+    assert_eq!(touched(&log), Vec::<String>::new());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].bdf, HEALTHY);
+}
+
+fn proc_with_gpus(root: &Path, gpus: &[&str]) {
+    for gpu in gpus {
+        std::fs::create_dir_all(root.join("proc/driver/nvidia/gpus").join(gpu)).unwrap();
+    }
+}
+
+fn quarantine_boot(ctx: &ActorCtx, gpu: &str) {
+    use gpu_blackbox::classify::QuarantineScope;
+    use gpu_blackbox::quarantine::{QEntry, Target};
+    ctx.quarantine.add(
+        Target::Gpu(Bdf::parse(gpu).unwrap()),
+        QEntry {
+            reason: "nvidia_xid".to_string(),
+            scope: QuarantineScope::Boot,
+            since: Stamp {
+                mono_us: 1,
+                wall_ms: 1,
+            },
+            incident: None,
+        },
+    );
+}
+
+#[test]
+fn the_actor_maps_quarantined_gpus_from_proc_and_never_touches_them() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, WEDGED_SCENARIO);
+    let log = track(&dir);
+    let cfg = Config {
+        nvml_lib: Some(lib_path()),
+        ..Config::default()
+    };
+    let (ctx, rx, fs_dir) = actor_ctx(cfg);
+    proc_with_gpus(fs_dir.path(), &[WEDGED, HEALTHY]);
+    quarantine_boot(&ctx, WEDGED);
+    let stop = ctx.stop.clone();
+    let handle = spawn_actor(ActorKind::Nvml, ctx);
+    let mut got = None;
+    while let Some(event) = recv_event(&rx, Duration::from_secs(3)) {
+        if let Event::Nvml(ev) = event {
+            got = Some(ev);
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    untrack();
+    assert_eq!(
+        got,
+        Some(NvmlEvent {
+            bdf: bdf(HEALTHY),
+            kind: TriggerKind::NvmlXid { code: 48 }
+        })
+    );
+    assert_eq!(touched(&log), Vec::<String>::new());
+}
+
+#[test]
+fn the_actor_stays_off_nvml_when_proc_cannot_map_a_quarantined_gpu() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, WEDGED_SCENARIO);
+    let log = track(&dir);
+    let cfg = Config {
+        nvml_lib: Some(lib_path()),
+        ..Config::default()
+    };
+    let (ctx, rx, _fs_dir) = actor_ctx(cfg);
+    quarantine_boot(&ctx, WEDGED);
+    spawn_actor(ActorKind::Nvml, ctx).join().unwrap();
+    untrack();
+    match recv_event(&rx, Duration::from_secs(1)).expect("source state") {
+        Event::SourceState(s) => {
+            assert_eq!(s.state, "unavailable");
+            assert!(s.detail.is_some_and(|d| d.contains("quarantined")));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(touched(&log), Vec::<String>::new());
 }
