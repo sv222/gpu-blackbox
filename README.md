@@ -131,7 +131,7 @@ tar -xzf gpu-blackbox-x86_64-unknown-linux-gnu.tar.gz
 sudo install gpu-blackbox-x86_64-unknown-linux-gnu/gpu-blackbox /usr/local/bin/
 ```
 
-For `aarch64`, use `gpu-blackbox-aarch64-unknown-linux-gnu` in each name. The tarball unpacks to one directory with `gpu-blackbox`, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md`, `CHANGELOG.md` and `examples/`.
+For `aarch64`, use `gpu-blackbox-aarch64-unknown-linux-gnu` in each name. The tarball unpacks to one directory with `gpu-blackbox`, `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE`, `THIRD-PARTY-NOTICES.md`, `README.md`, `CHANGELOG.md` and `examples/`.
 
 ### Build from source
 
