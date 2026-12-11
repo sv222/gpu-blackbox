@@ -1,4 +1,5 @@
 use crate::actors::ActorCtx;
+use crate::classify::Bdf;
 use crate::core::engine::SOURCE_OK;
 use crate::event::Event;
 use crate::nvml::{NvmlEvents, open_nvml};
@@ -10,12 +11,17 @@ const WAIT_MS: u32 = 1000;
 pub const NVML_DEVICE_SKIPPED: &str = "nvml_device_skipped";
 
 pub fn run_nvml(ctx: &ActorCtx) {
-    run_with(ctx, || {
-        let gpus = gpu_candidates(&*ctx.fs, &ctx.quarantine)?;
-        let skip = |bdf: &crate::classify::Bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone()));
-        let enter = |bdf: &crate::classify::Bdf| ctx.inflight.enter(Target::Gpu(bdf.clone()));
-        open_nvml(ctx.cfg.nvml_lib.as_deref(), gpus.as_deref(), &skip, &enter)
-    });
+    run_with(
+        ctx,
+        || {
+            let gpus = gpu_candidates(&*ctx.fs, &ctx.quarantine)?;
+            let skip =
+                |bdf: &crate::classify::Bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone()));
+            let enter = |bdf: &crate::classify::Bdf| ctx.inflight.enter(Target::Gpu(bdf.clone()));
+            open_nvml(ctx.cfg.nvml_lib.as_deref(), gpus.as_deref(), &skip, &enter)
+        },
+        |bdf| !ctx.quarantine.contains(&Target::Gpu(bdf.clone())),
+    );
 }
 
 fn unavailable(ctx: &ActorCtx, reason: String) {
@@ -26,7 +32,11 @@ fn unavailable(ctx: &ActorCtx, reason: String) {
     }));
 }
 
-fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, String>) {
+fn run_with(
+    ctx: &ActorCtx,
+    mut open: impl FnMut() -> Result<Box<dyn NvmlEvents>, String>,
+    released: impl Fn(&Bdf) -> bool,
+) {
     if ctx.should_exit() {
         return;
     }
@@ -73,6 +83,19 @@ fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, S
                 return;
             }
         }
+        if events.held_back().iter().any(&released) {
+            ctx.heartbeat.begin_grace();
+            let reopened = open();
+            ctx.beat();
+            ctx.heartbeat.end_grace();
+            match reopened {
+                Ok(next) => events = next,
+                Err(reason) => {
+                    unavailable(ctx, reason);
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -95,11 +118,16 @@ mod tests {
         steps: VecDeque<Result<Option<NvmlEvent>, String>>,
         on_empty: Option<Box<dyn FnMut() + Send>>,
         skipped: Vec<String>,
+        held: Vec<Bdf>,
     }
 
     impl NvmlEvents for Script {
         fn skipped(&self) -> Vec<String> {
             self.skipped.clone()
+        }
+
+        fn held_back(&self) -> Vec<Bdf> {
+            self.held.clone()
         }
 
         fn wait(&mut self, _timeout_ms: u32) -> Result<Option<NvmlEvent>, String> {
@@ -113,6 +141,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn once<S: NvmlEvents + 'static>(
+        events: S,
+    ) -> impl FnMut() -> Result<Box<dyn NvmlEvents>, String> {
+        let mut slot = Some(events);
+        move || Ok(Box::new(slot.take().expect("opened once")))
     }
 
     fn is_ok(event: &Event) -> bool {
@@ -145,8 +180,9 @@ mod tests {
             steps: VecDeque::from([Ok(Some(xid(79))), Ok(Some(xid(45)))]),
             on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
             skipped: Vec::new(),
+            held: Vec::new(),
         };
-        run_with(&ctx, || Ok(Box::new(script)));
+        run_with(&ctx, once(script), |_| false);
         let got: Vec<Event> = rx
             .try_iter()
             .map(|e| e.event)
@@ -164,8 +200,9 @@ mod tests {
             steps: VecDeque::from([Ok(Some(xid(48)))]),
             on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
             skipped: vec!["index=1 bdf=0000:af:00.0 reason=register events failed: lost".into()],
+            held: Vec::new(),
         };
-        run_with(&ctx, || Ok(Box::new(script)));
+        run_with(&ctx, once(script), |_| false);
         let got: Vec<Event> = rx
             .try_iter()
             .map(|e| e.event)
@@ -186,7 +223,7 @@ mod tests {
     #[test]
     fn open_failure_sends_unavailable_once() {
         let (ctx, rx, _dir) = ctx();
-        run_with(&ctx, || Err("no library".to_string()));
+        run_with(&ctx, || Err("no library".to_string()), |_| false);
         let got: Vec<Event> = rx
             .try_iter()
             .map(|e| e.event)
@@ -209,8 +246,9 @@ mod tests {
             steps: VecDeque::from([Err("gpu lost".to_string())]),
             on_empty: None,
             skipped: Vec::new(),
+            held: Vec::new(),
         };
-        run_with(&ctx, || Ok(Box::new(script)));
+        run_with(&ctx, once(script), |_| false);
         let got: Vec<Event> = rx
             .try_iter()
             .map(|e| e.event)
@@ -230,6 +268,7 @@ mod tests {
             steps: VecDeque::from([Ok(Some(xid(79)))]),
             on_empty: None,
             skipped: Vec::new(),
+            held: Vec::new(),
         };
         struct CloseOnWait(Script, crate::actors::Heartbeat);
         impl NvmlEvents for CloseOnWait {
@@ -239,7 +278,7 @@ mod tests {
                 r
             }
         }
-        run_with(&ctx, || Ok(Box::new(CloseOnWait(script, hb))));
+        run_with(&ctx, once(CloseOnWait(script, hb)), |_| false);
         assert!(rx.try_iter().all(|e| is_ok(&e.event)));
     }
 
@@ -253,11 +292,17 @@ mod tests {
             steps: VecDeque::new(),
             on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
             skipped: Vec::new(),
+            held: Vec::new(),
         };
-        run_with(&ctx, || {
-            assert!(hb.in_grace());
-            Ok(Box::new(script))
-        });
+        let mut script = Some(script);
+        run_with(
+            &ctx,
+            || {
+                assert!(hb.in_grace());
+                Ok(Box::new(script.take().unwrap()))
+            },
+            |_| false,
+        );
         assert!(!ctx.heartbeat.in_grace());
         assert!(ctx.heartbeat.last() > 0);
     }
@@ -266,15 +311,66 @@ mod tests {
     fn failed_open_releases_grace() {
         let (ctx, _rx, _dir) = ctx();
         ctx.heartbeat.begin_grace();
-        run_with(&ctx, || Err("no library".to_string()));
+        run_with(&ctx, || Err("no library".to_string()), |_| false);
         assert!(!ctx.heartbeat.in_grace());
+    }
+
+    #[test]
+    fn a_gpu_released_from_quarantine_is_registered_by_reopening() {
+        let (ctx, rx, _dir) = ctx();
+        let stop = ctx.stop.clone();
+        let gpu = Bdf::parse("0000:3b:00.0").unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flip = released.clone();
+        let first = Script {
+            steps: VecDeque::new(),
+            on_empty: Some(Box::new(move || flip.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
+            held: vec![gpu.clone()],
+        };
+        let second = Script {
+            steps: VecDeque::from([Ok(Some(xid(119)))]),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
+            held: Vec::new(),
+        };
+        let mut queue = VecDeque::from([first, second]);
+        let opens = std::sync::atomic::AtomicU32::new(0);
+        run_with(
+            &ctx,
+            || {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(queue.pop_front().expect("two opens")))
+            },
+            |_| released.load(Ordering::Relaxed),
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect();
+        assert_eq!(got, vec![Event::Nvml(xid(119))]);
+    }
+
+    #[test]
+    fn a_gpu_still_in_quarantine_does_not_reopen() {
+        let (ctx, _rx, _dir) = ctx();
+        let stop = ctx.stop.clone();
+        let first = Script {
+            steps: VecDeque::new(),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
+            held: vec![Bdf::parse("0000:3b:00.0").unwrap()],
+        };
+        run_with(&ctx, once(first), |_| false);
     }
 
     #[test]
     fn closed_before_open_does_not_open() {
         let (ctx, rx, _dir) = ctx();
         ctx.heartbeat.close();
-        run_with(&ctx, || panic!("must not open"));
+        run_with(&ctx, || panic!("must not open"), |_| false);
         assert!(rx.try_iter().all(|e| is_ok(&e.event)));
     }
 }

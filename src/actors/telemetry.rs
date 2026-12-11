@@ -27,6 +27,7 @@ pub fn run_telemetry(ctx: &ActorCtx) {
                 gpus.as_deref(),
                 |bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone())),
                 |bdf| ctx.inflight.enter(Target::Gpu(bdf.clone())),
+                || ctx.beat(),
             )
         },
     );

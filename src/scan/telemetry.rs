@@ -242,27 +242,34 @@ impl LiveTelemetry {
         gpus: Option<&[Bdf]>,
         skip: impl Fn(&Bdf) -> bool,
         enter: impl Fn(&Bdf) -> G,
+        beat: impl Fn(),
     ) -> Result<Vec<GpuTelemetry>, String> {
         let mut out = Vec::new();
+        let mut tried = 0usize;
         if let Some(list) = gpus {
             for bdf in list {
+                beat();
                 if skip(bdf) {
                     continue;
                 }
+                tried += 1;
                 let _guard = enter(bdf);
                 let Ok(device) = self.nvml.device_by_pci_bus_id(nvml_bus_id(bdf)) else {
                     continue;
                 };
                 out.push(self.sample_device(&device, bdf));
             }
-            return Ok(out);
+            beat();
+            return lookups_failed(tried, out);
         }
         let count = self
             .nvml
             .device_count()
             .map_err(|e| format!("NVML device count failed: {e}"))?;
         for index in 0..count {
+            beat();
             let Ok(device) = self.nvml.device_by_index(index) else {
+                tried += 1;
                 continue;
             };
             let Some(bdf) = device
@@ -270,16 +277,26 @@ impl LiveTelemetry {
                 .ok()
                 .and_then(|info| crate::nvml::normalize_bus_id(&info.bus_id))
             else {
+                tried += 1;
                 continue;
             };
             if skip(&bdf) {
                 continue;
             }
+            tried += 1;
             let _guard = enter(&bdf);
             out.push(self.sample_device(&device, &bdf));
         }
-        Ok(out)
+        beat();
+        lookups_failed(tried, out)
     }
+}
+
+fn lookups_failed(tried: usize, out: Vec<GpuTelemetry>) -> Result<Vec<GpuTelemetry>, String> {
+    if tried > 0 && out.is_empty() {
+        return Err(format!("NVML lookup failed for all {tried} GPUs"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

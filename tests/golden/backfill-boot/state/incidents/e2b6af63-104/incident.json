@@ -7,13 +7,7 @@
   "followup_count": 0,
   "last_followup_at": null,
   "suppressed_before": 0,
-  "quarantine": [
-    {
-      "target": "gpu:0000:3b:00.0",
-      "reason": "nvidia_xid:79",
-      "until": "boot"
-    }
-  ],
+  "quarantine": [],
   "opened_at": {
     "mono_us": 150000000,
     "wall_ms": 1765180950000

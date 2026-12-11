@@ -19,6 +19,10 @@ pub trait NvmlEvents: Send {
     fn skipped(&self) -> Vec<String> {
         Vec::new()
     }
+
+    fn held_back(&self) -> Vec<Bdf> {
+        Vec::new()
+    }
 }
 
 struct LiveEvents {
@@ -26,6 +30,7 @@ struct LiveEvents {
     nvml: *mut Nvml,
     bdfs: BTreeMap<usize, Bdf>,
     skipped: Vec<String>,
+    held_back: Vec<Bdf>,
 }
 
 unsafe impl Send for LiveEvents {}
@@ -69,6 +74,7 @@ struct Registered {
     set: EventSet<'static>,
     bdfs: BTreeMap<usize, Bdf>,
     skipped: Vec<String>,
+    held_back: Vec<Bdf>,
 }
 
 fn handle_key(device: &Device<'_>) -> usize {
@@ -100,7 +106,7 @@ enum Lookup<'a> {
 }
 
 enum Opened<G> {
-    Skipped(String),
+    Skipped(String, Bdf),
     Failed(String),
     Ready {
         device: Device<'static>,
@@ -120,9 +126,10 @@ fn open_device<G>(
         Lookup::Bdf(bdf) => {
             let label = format!("bdf={}", bdf.as_str());
             if skip(bdf) {
-                return Opened::Skipped(format!(
-                    "{label} reason=quarantined, NVML does not touch it"
-                ));
+                return Opened::Skipped(
+                    format!("{label} reason=quarantined, NVML does not touch it"),
+                    bdf.clone(),
+                );
             }
             let guard = enter(bdf);
             match nvml.device_by_pci_bus_id(nvml_bus_id(bdf)) {
@@ -151,9 +158,10 @@ fn open_device<G>(
             };
             let label = format!("index={index} bdf={}", bdf.as_str());
             if skip(&bdf) {
-                return Opened::Skipped(format!(
-                    "{label} reason=quarantined, NVML does not touch it"
-                ));
+                return Opened::Skipped(
+                    format!("{label} reason=quarantined, NVML does not touch it"),
+                    bdf,
+                );
             }
             let guard = enter(&bdf);
             Opened::Ready {
@@ -178,6 +186,7 @@ fn register_all<G>(
     let mut accepted: Vec<(Device<'static>, EventTypes)> = Vec::new();
     let mut bdfs = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut held_back = Vec::new();
     let lookups: Vec<Lookup<'_>> = match gpus {
         Some(list) => list.iter().map(Lookup::Bdf).collect(),
         None => {
@@ -190,7 +199,12 @@ fn register_all<G>(
     let total = lookups.len();
     for lookup in lookups {
         let (device, bdf, label, _guard) = match open_device(nvml, lookup, skip, enter) {
-            Opened::Skipped(reason) | Opened::Failed(reason) => {
+            Opened::Skipped(reason, bdf) => {
+                skipped.push(reason);
+                held_back.push(bdf);
+                continue;
+            }
+            Opened::Failed(reason) => {
                 skipped.push(reason);
                 continue;
             }
@@ -227,7 +241,12 @@ fn register_all<G>(
             skipped.join("; ")
         ));
     }
-    Ok(Registered { set, bdfs, skipped })
+    Ok(Registered {
+        set,
+        bdfs,
+        skipped,
+        held_back,
+    })
 }
 
 pub fn open_nvml<G>(
@@ -244,6 +263,7 @@ pub fn open_nvml<G>(
             nvml: raw,
             bdfs: registered.bdfs,
             skipped: registered.skipped,
+            held_back: registered.held_back,
         })),
         Err(reason) => {
             unsafe { drop(Box::from_raw(raw)) };
@@ -286,6 +306,10 @@ impl NvmlEvents for LiveEvents {
 
     fn skipped(&self) -> Vec<String> {
         self.skipped.clone()
+    }
+
+    fn held_back(&self) -> Vec<Bdf> {
+        self.held_back.clone()
     }
 }
 

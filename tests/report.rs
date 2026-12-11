@@ -233,7 +233,7 @@ fn every_golden_bundle_renders() {
 #[test]
 fn npd_reports_a_fresh_incident_with_pod_and_bundle() {
     let state = root().join("tests/golden/xid79-single/state");
-    let verdict = npd::check(&state, 900, OPENED_MS + 100_000, Some("another-boot"));
+    let verdict = npd::check(&state, 900, OPENED_MS + 100_000, Some(GOLDEN_BOOT));
     assert_eq!(
         verdict,
         Verdict::Problem(
@@ -317,7 +317,7 @@ fn npd_adds_the_slurm_job_and_stays_within_80_bytes() {
     let state = state_copy(|v| {
         v["attribution"]["candidates"][0]["slurm_job_id"] = json!("4821377");
     });
-    let verdict = npd::check(state.path(), 900, OPENED_MS + 1_000, Some("x"));
+    let verdict = npd::check(state.path(), 900, OPENED_MS + 1_000, Some(GOLDEN_BOOT));
     let line = verdict.line();
     assert!(line.contains(" job 4821377 "), "{line}");
     assert!(line.len() <= MAX_LINE_BYTES, "{line}");
@@ -329,7 +329,7 @@ fn npd_drops_pod_before_job_when_the_line_is_too_long() {
     let state = state_copy(|v| {
         v["attribution"]["candidates"][0]["slurm_job_id"] = json!("48213770001");
     });
-    let line = npd::check(state.path(), 900, OPENED_MS + 1_000, Some("x")).line();
+    let line = npd::check(state.path(), 900, OPENED_MS + 1_000, Some(GOLDEN_BOOT)).line();
     assert!(line.len() <= MAX_LINE_BYTES, "{line}");
     assert!(line.contains("job 48213770001"), "{line}");
     assert!(!line.contains("pod "), "{line}");
@@ -344,14 +344,14 @@ fn npd_lines_for_every_golden_state_dir_fit_80_bytes() {
             &state,
             10_000_000_000,
             now_ms(),
-            Some("x"),
+            None,
             npd::NpdClass::Hardware,
         );
         let application = npd::check_class(
             &state,
             10_000_000_000,
             now_ms(),
-            Some("x"),
+            None,
             npd::NpdClass::Application,
         );
         assert!(
@@ -378,10 +378,12 @@ fn npd_check_cli_is_ok_on_a_golden_state_dir_with_the_default_window() {
 #[test]
 fn npd_check_cli_reports_a_fresh_incident_in_a_temp_dir() {
     let now = now_ms();
+    let boot = npd::current_boot_id().expect("a Linux host has a boot id");
     let state = state_copy(|v| {
         v["opened_at"]["wall_ms"] = json!(now - 5_000);
         v["closed_at"]["wall_ms"] = json!(now - 1_000);
         v["quarantine"] = json!([]);
+        v["node"]["boot_id"] = json!(boot);
     });
     let out = run(&["npd-check", "--state-dir", path_arg(state.path())]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -435,13 +437,13 @@ fn npd_hardware_check_ignores_an_application_incident_and_the_application_check_
         v["quarantine"] = json!([]);
     });
     let now = OPENED_MS + 100_000;
-    let hardware = npd::check(state.path(), 900, now, Some("another-boot"));
+    let hardware = npd::check(state.path(), 900, now, Some(GOLDEN_BOOT));
     assert_eq!(hardware, Verdict::Ok);
     let application = npd::check_class(
         state.path(),
         900,
         now,
-        Some("another-boot"),
+        Some(GOLDEN_BOOT),
         npd::NpdClass::Application,
     );
     assert_eq!(application.exit_code(), 1);

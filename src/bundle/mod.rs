@@ -9,7 +9,7 @@ use crate::classify::QuarantineScope;
 use crate::clock::Stamp;
 use crate::config::Config;
 use crate::core::ring::RingEntry;
-use crate::quarantine::{QEntry, Quarantine, STATE_FILE, StateFile, Target};
+use crate::quarantine::{HEARTBEAT_FILE, QEntry, Quarantine, STATE_FILE, StateFile, Target};
 use crate::safe_read::{BUNDLE_FILE_CAP, FileRead, read_regular_capped};
 use crate::scan::devcd::DevcdDump;
 use crate::schema::v1::{FileRec, Incident, IncidentStatus};
@@ -44,6 +44,7 @@ pub struct BundleWriter {
     state_dir: PathBuf,
     cfg_limits: Limits,
     writing: Mutex<BTreeSet<String>>,
+    heartbeat: bool,
 }
 
 struct WriteGuard<'a> {
@@ -320,6 +321,7 @@ impl BundleWriter {
                 max_total_bytes: cfg.max_total_bytes,
             },
             writing: Mutex::new(BTreeSet::new()),
+            heartbeat: false,
         };
         writer.cleanup_leftovers();
         Ok(writer)
@@ -734,6 +736,28 @@ impl BundleWriter {
         write_atomic(&self.state_dir, STATE_FILE, &pretty(state)?)
     }
 
+    pub fn enable_heartbeat(&mut self) {
+        self.heartbeat = true;
+    }
+
+    pub fn touch_heartbeat(&self, wall_ms: i64) {
+        if !self.heartbeat {
+            return;
+        }
+        let opened = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.state_dir.join(HEARTBEAT_FILE));
+        if let Ok(file) = opened {
+            let at = std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(u64::try_from(wall_ms).unwrap_or(0));
+            let _ = file.set_modified(at);
+        }
+    }
+
     pub fn has_quarantine_state(&self) -> bool {
         fs::symlink_metadata(self.state_dir.join(STATE_FILE)).is_ok()
     }
@@ -750,9 +774,7 @@ impl BundleWriter {
             return 0;
         }
         let state = self.read_quarantine_state();
-        let Ok(found) = self.scan() else {
-            return 0;
-        };
+        let found = self.scan().unwrap_or_default();
         let mut restored = 0;
         for incident in found.into_iter().filter_map(|f| f.incident) {
             if incident.node.boot_id != boot_id {
@@ -775,6 +797,34 @@ impl BundleWriter {
                         reason: rec.reason.clone(),
                         scope,
                         since: incident.opened_at,
+                        incident: None,
+                    },
+                );
+                restored += 1;
+            }
+        }
+        if state.boot_id == boot_id {
+            for entry in &state.entries {
+                let scope = match entry.until.as_str() {
+                    "boot" => QuarantineScope::Boot,
+                    "until_recovery" => QuarantineScope::UntilRecovery,
+                    _ => continue,
+                };
+                let Ok(target) = entry.target.parse::<Target>() else {
+                    continue;
+                };
+                if quarantine.contains(&target) {
+                    continue;
+                }
+                quarantine.add(
+                    target,
+                    QEntry {
+                        reason: entry.reason.clone(),
+                        scope,
+                        since: Stamp {
+                            mono_us: 0,
+                            wall_ms: 0,
+                        },
                         incident: None,
                     },
                 );
@@ -1856,6 +1906,30 @@ mod tests {
         assert!(!q.contains(&crate::quarantine::Target::Gpu(
             Bdf::parse("0000:19:00.0").unwrap()
         )));
+    }
+
+    #[test]
+    fn a_stalled_read_quarantine_without_a_bundle_is_restored() {
+        use crate::classify::QuarantineScope;
+        use crate::quarantine::{Quarantine, StateEntry, StateFile, Target};
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        w.write_quarantine_state(&StateFile {
+            boot_id: "a1b2c3d4-0000".into(),
+            entries: vec![StateEntry {
+                target: "gpu:0000:3b:00.0".into(),
+                until: "boot".into(),
+                reason: "stalled_read".into(),
+            }],
+        })
+        .unwrap();
+        let q = Quarantine::new();
+        assert_eq!(w.restore_quarantine("a1b2c3d4-0000", &q), 1);
+        let gpu = Target::Gpu(Bdf::parse("0000:3b:00.0").unwrap());
+        assert_eq!(q.scope_of(&gpu), Some(QuarantineScope::Boot));
+        let other_boot = Quarantine::new();
+        assert_eq!(w.restore_quarantine("ffffffff-0000", &other_boot), 0);
+        assert!(other_boot.snapshot().is_empty());
     }
 
     #[test]

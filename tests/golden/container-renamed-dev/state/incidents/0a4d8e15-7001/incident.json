@@ -11,7 +11,7 @@
     {
       "target": "gpu:0000:5e:00.0",
       "reason": "nvidia_xid:119",
-      "until": "boot"
+      "until": "until_recovery"
     }
   ],
   "opened_at": {

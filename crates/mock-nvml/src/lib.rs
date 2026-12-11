@@ -83,6 +83,8 @@ struct TelemetrySpec {
     nvlinks: Option<Vec<bool>>,
     #[serde(default)]
     errors: HashMap<String, c_int>,
+    #[serde(default)]
+    delay_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -580,6 +582,17 @@ fn with_telemetry<T>(
     guarded(|| {
         if device.is_null() {
             return INVALID_ARGUMENT;
+        }
+        let delay = {
+            let guard = lock();
+            guard
+                .as_ref()
+                .and_then(|state| state.devices.get((device as usize).wrapping_sub(1)))
+                .and_then(|d| d.telemetry.as_ref())
+                .map_or(0, |t| t.delay_ms)
+        };
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
         }
         let guard = lock();
         let Some(state) = guard.as_ref() else {

@@ -289,7 +289,10 @@ mod tests {
         expected.insert(79, QuarantineScope::Incident);
         assert_eq!(c.policy.xid_quarantine, expected);
         assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::None);
-        assert_eq!(c.policy.xid_quarantine[&119], QuarantineScope::Boot);
+        assert_eq!(
+            c.policy.xid_quarantine[&119],
+            QuarantineScope::UntilRecovery
+        );
         assert_eq!(c.policy.xid_quarantine[&95], QuarantineScope::Incident);
         assert_eq!(c.policy.trigger_xids, PolicyConfig::default().trigger_xids);
     }
@@ -319,7 +322,7 @@ mod tests {
             .quarantine
         };
         assert_eq!(quarantine(79), QuarantineScope::Incident);
-        assert_eq!(quarantine(119), QuarantineScope::Boot);
+        assert_eq!(quarantine(119), QuarantineScope::UntilRecovery);
         assert_eq!(quarantine(95), QuarantineScope::Incident);
     }
 
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn config_hash_is_stable() {
-        assert_eq!(Config::default().hash(), "7ccd7a163d0e2254");
+        assert_eq!(Config::default().hash(), "6a09755b975e8c5c");
     }
 
     #[test]

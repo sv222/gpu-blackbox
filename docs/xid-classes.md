@@ -10,7 +10,7 @@ Every trigger has a fault class. The class decides which hourly budget the trigg
 
 The budgets are separate. A storm of application Xids can use up the application budget. It cannot block a hardware incident.
 
-Suppressed triggers are not lost. They go to `suppressed.jsonl` in the state dir, one line per GPU, trigger kind and incident with `count`, `at` (first), `last_at`, `class` and the first `trigger`. The file rotates at 1 MiB to `suppressed.jsonl.1`. The metric `gpu_blackbox_suppressed_triggers_total{class}` counts them. If a hardware trigger is ever dropped (for example by the backfill cap on first install), `npd-check` reports it from `suppressed.jsonl` and the daemon warns `hardware_trigger_suppressed`.
+Suppressed triggers are not lost. They go to `suppressed.jsonl` in the state dir, one line per GPU, trigger kind and incident with `count`, `at` (first), `last_at`, `class`, `boot_id` and the first `trigger`. The file rotates at 1 MiB to `suppressed.jsonl.1`. The metric `gpu_blackbox_suppressed_triggers_total{class}` counts them. If a hardware trigger is ever dropped (for example by the backfill cap on first install), `npd-check` reports it from `suppressed.jsonl` and the daemon warns `hardware_trigger_suppressed`.
 
 ## Source
 
@@ -40,8 +40,8 @@ All classifications come from the NVIDIA Xid catalog, https://docs.nvidia.com/de
 | 92 | hardware | incident | High single-bit ECC error rate (ignore, contact support to investigate) |
 | 94 | hardware | incident | Contained ECC error (restart the application) |
 | 95 | hardware | incident | Uncontained ECC error (reset the GPU) |
-| 119 | hardware | boot | GSP RPC timeout (reset the GPU, investigate the software) |
-| 120 | hardware | boot | GSP error (reset the GPU, investigate the software) |
+| 119 | hardware | until_recovery | GSP RPC timeout (reset the GPU, investigate the software) |
+| 120 | hardware | until_recovery | GSP error (reset the GPU, investigate the software) |
 | 140 | hardware | incident | ECC unrecovered error escape (reset the GPU, contact support) |
 | 143 | hardware | incident | GPU initialization error (reset the GPU) |
 | 144 to 150 | hardware | incident | NVLink5 errors, decoded from `intrInfo` and `errorStatus` (workflow, fatal rows reset the GPU) |
@@ -66,6 +66,14 @@ Xid 154 reports a change of the GPU recovery action. The line looks like `GPU re
 | Node Reboot Required, unknown action text | hardware | boot |
 
 `until_recovery` ends when the driver reports `None` again, which it does after a successful reset. An explicit `xid_quarantine` entry for 154 in the config wins over the parsed action. Triggers read from old kernel log lines at first install (`backfilled: true`) that are older than 15 minutes start no `until_recovery` or `incident` quarantine, because the GPU may have been reset since. A backfilled `boot` quarantine (for example Xid 79) always starts: the kernel log holds the current boot only, and a reboot is the one thing that ends it.
+
+## What clears a quarantine
+
+| Scope | Cleared by |
+|---|---|
+| `incident` | The incident closes. `GPUFault` clears 15 minutes after the fault even if the GPU is still broken: Xid 48, 64, 95, 140, 143, 155 and 158 need a reset, and a remediation controller must act inside that window or watch `gpu_blackbox_incidents_total`. |
+| `until_recovery` (119, 120, 154 reset request, AMD and Intel hang) | The daemon reads Xid 154 with the action `None` for that GPU, or an AMD or Intel reset-done line. A reset with `nvidia-smi -r` prints no kernel line of its own, so the lift depends on the driver printing Xid 154 `to 0x0 (None)` afterwards. This is not yet confirmed on a real GPU. If it does not print, stop the daemon, delete `quarantine.json` in the state dir and start the daemon again, or reboot. After the lift NVML registers the GPU again and telemetry samples it again. |
+| `boot` (79, fatal AER, stalled read) | A reboot. A daemon restart in the same boot restores it from `quarantine.json`. |
 
 ## Reviewed codes that are not default triggers
 

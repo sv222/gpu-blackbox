@@ -35,6 +35,17 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - `docs/xid-classes.md`.
 - `state/quarantine.json`: the active `boot` and `until_recovery` GPU quarantines of the current boot.
 
+### Fixed
+
+- A bundle lists only the quarantine its own triggers started. A hardware quarantine of one GPU no longer holds `npd-check --class application` for an application incident on another GPU.
+- `npd-check` ignores incidents and suppressed triggers of an earlier boot, so `GPUFault` does not survive a reboot.
+- `npd-check` reports a GPU quarantined for a stalled read (no incident bundle) as a fault, and exits 2 when `quarantine.json` is corrupt, the daemon heartbeat file `.heartbeat` is older than 5 minutes, or the state dir has less than 1 MiB free.
+- Xid 119 and 120 use the scope `until_recovery` instead of `boot`: the quarantine ends when the driver reports the recovery action `None` after a reset. `docs/xid-classes.md` lists what clears each scope.
+- NVML registers a GPU again after its quarantine lifts. Before, its Xid and DBE events were lost until the actor restarted.
+- A restart in the same boot restores every `boot` and `until_recovery` entry of `quarantine.json`, including a stalled-read quarantine without a bundle.
+- A failed write of `quarantine.json` is retried once per tick, not once per kernel record.
+- The telemetry actor beats between GPUs, so a slow but healthy sample cycle no longer quarantines a GPU for the boot. When no GPU lookup works after a driver reload, the probe is reopened.
+
 ### Schema
 
 - `triggers[].class` is an optional field in `incident.json` schema v1.

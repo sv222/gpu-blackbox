@@ -41,6 +41,8 @@ const MAX_RECENT_TRIGGERS: usize = 256;
 const ENRICH_WINDOW_RECORDS: u64 = 3;
 const US: u64 = 1_000_000;
 const BACKFILL_QUARANTINE_MAX_AGE_US: u64 = 900 * US;
+const QUARANTINE_WARN_EVERY_US: u64 = 60 * US;
+const HEARTBEAT_EVERY_MS: i64 = 30_000;
 const SOURCE_KMSG: &str = "kmsg";
 pub const SOURCE_OK: &str = "ok";
 const KMSG_POST_TRUNCATED: &str = "kmsg-tail-after-open";
@@ -237,6 +239,9 @@ pub struct Engine {
     bundle_write_failures: u64,
     quarantine_synced: Option<u64>,
     quarantine_failed: Option<u64>,
+    quarantine_warned_us: Option<u64>,
+    heartbeat_at_ms: Option<i64>,
+    own_quarantine: (String, BTreeSet<Target>),
     #[cfg(test)]
     bundle_writes: u64,
     #[cfg(test)]
@@ -313,20 +318,27 @@ impl Engine {
             bundle_write_failures: 0,
             quarantine_synced: None,
             quarantine_failed: None,
+            quarantine_warned_us: None,
+            heartbeat_at_ms: None,
+            own_quarantine: (String::new(), BTreeSet::new()),
             #[cfg(test)]
             bundle_writes: 0,
             #[cfg(test)]
             fail_next_persist: false,
         };
-        engine.sync_quarantine_state(Stamp {
-            mono_us: 0,
-            wall_ms: 0,
-        });
+        engine.sync_quarantine_state(
+            Stamp {
+                mono_us: 0,
+                wall_ms: 0,
+            },
+            true,
+        );
         engine
     }
 
     pub fn handle(&mut self, env: Envelope) {
         let at = env.at;
+        let is_tick = matches!(env.event, Event::Tick);
         let outcome = catch_unwind(AssertUnwindSafe(|| self.dispatch(env)));
         if outcome.is_err() {
             self.warn(
@@ -335,12 +347,15 @@ impl Engine {
                 at,
             );
         }
-        self.sync_quarantine_state(at);
+        self.sync_quarantine_state(at, is_tick);
     }
 
-    fn sync_quarantine_state(&mut self, at: Stamp) {
+    fn sync_quarantine_state(&mut self, at: Stamp, is_tick: bool) {
         let generation = self.quarantine.generation();
         if self.quarantine_synced == Some(generation) {
+            return;
+        }
+        if self.quarantine_failed == Some(generation) && !is_tick {
             return;
         }
         let state = self.quarantine.durable(&self.node.boot_id);
@@ -351,8 +366,13 @@ impl Engine {
         match self.writer.write_quarantine_state(&state) {
             Ok(()) => self.quarantine_synced = Some(generation),
             Err(e) => {
-                if self.quarantine_failed != Some(generation) {
-                    self.quarantine_failed = Some(generation);
+                let due = self.quarantine_failed != Some(generation)
+                    || self
+                        .quarantine_warned_us
+                        .is_none_or(|w| at.mono_us.saturating_sub(w) >= QUARANTINE_WARN_EVERY_US);
+                self.quarantine_failed = Some(generation);
+                if due {
+                    self.quarantine_warned_us = Some(at.mono_us);
                     self.warn("quarantine_state_write_failed", e.to_string(), at);
                 }
             }
@@ -925,6 +945,7 @@ impl Engine {
 
     fn on_tick(&mut self, at: Stamp) {
         self.tick_seq += 1;
+        self.touch_heartbeat(at);
         self.recheck_dumps(at);
         self.retry_unwritten(at);
         let period_ms = self.cfg.period_ms;
@@ -958,6 +979,17 @@ impl Engine {
         if self.open.as_ref().is_some_and(|s| s.dirty) {
             self.write_open();
         }
+    }
+
+    fn touch_heartbeat(&mut self, at: Stamp) {
+        if self
+            .heartbeat_at_ms
+            .is_some_and(|last| at.wall_ms.saturating_sub(last) < HEARTBEAT_EVERY_MS)
+        {
+            return;
+        }
+        self.heartbeat_at_ms = Some(at.wall_ms);
+        self.writer.touch_heartbeat(at.wall_ms);
     }
 
     fn dispatch_trigger(
@@ -1083,7 +1115,7 @@ impl Engine {
         self.apply(at, actions, Some(sub))
     }
 
-    fn add_quarantine(&self, at: Stamp, sub: &Submission, action: &Action) {
+    fn add_quarantine(&mut self, at: Stamp, sub: &Submission, action: &Action) {
         if sub.handling.scope == QuarantineScope::None {
             return;
         }
@@ -1099,7 +1131,7 @@ impl Engine {
             if joined.is_none() {
                 return;
             }
-            joined
+            joined.clone()
         } else {
             None
         };
@@ -1114,6 +1146,12 @@ impl Engine {
                 .collect(),
         };
         for bdf in targets {
+            if let Some(id) = &joined {
+                if self.own_quarantine.0 != *id {
+                    self.own_quarantine = (id.clone(), BTreeSet::new());
+                }
+                self.own_quarantine.1.insert(Target::Gpu(bdf.clone()));
+            }
             self.quarantine.add(
                 Target::Gpu(bdf),
                 QEntry {
@@ -1364,6 +1402,7 @@ impl Engine {
                 "count": batch.count,
                 "class": batch.class,
                 "incident": incident,
+                "boot_id": self.node.boot_id,
                 "trigger": batch.trigger,
             }));
         }
@@ -1452,6 +1491,9 @@ impl Engine {
             }
         }
         self.quarantine.lift_incident(id);
+        if self.own_quarantine.0 == id {
+            self.own_quarantine = (String::new(), BTreeSet::new());
+        }
     }
 
     fn event_of(&self, event: EventKind, incident: &Incident) -> IncidentEvent {
@@ -1533,10 +1575,13 @@ impl Engine {
 
     fn refresh(&self, state: &mut OpenState) {
         let incident = &mut state.incident;
+        let own = &self.own_quarantine;
+        let own_incident = own.0 == incident.incident_id;
         incident.quarantine = self
             .quarantine
             .snapshot()
             .into_iter()
+            .filter(|(target, _)| own_incident && own.1.contains(target))
             .map(|(target, entry)| QuarantineRec {
                 target: target.to_string(),
                 reason: entry.reason,
@@ -2949,6 +2994,86 @@ mod tests {
     }
 
     #[test]
+    fn a_gsp_timeout_quarantines_until_the_reset_is_reported() {
+        let mut h = H::new();
+        h.xid(NV_XID, 119);
+        assert_eq!(
+            h.quarantine.scope_of(&Target::Gpu(bdf(NV))),
+            Some(QuarantineScope::UntilRecovery)
+        );
+        assert_eq!(state_entries(&h)[0]["until"], "until_recovery");
+        h.clock.advance_ms(1000);
+        h.kmsg(
+            &format!(
+                "NVRM: Xid (PCI:{NV_XID}): 154, GPU recovery action changed from 0x1 (GPU Reset Required) to 0x0 (None)"
+            ),
+            &[],
+        );
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf(NV))));
+        assert!(state_entries(&h).is_empty());
+    }
+
+    #[test]
+    fn a_failed_quarantine_write_is_retried_once_per_tick_not_once_per_record() {
+        let mut h = H::new();
+        let blocker = h.dir().join("quarantine.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        h.xid(NV_XID, 79);
+        assert!(!h.dir().join("quarantine.json").exists());
+        fs::remove_dir(&blocker).unwrap();
+        h.kmsg("noise one", &[]);
+        h.kmsg("noise two", &[]);
+        assert!(
+            !h.dir().join("quarantine.json").exists(),
+            "retried before the next tick"
+        );
+        h.tick();
+        assert_eq!(state_entries(&h).len(), 1);
+    }
+
+    #[test]
+    fn a_tick_refreshes_the_heartbeat_file_in_the_state_dir() {
+        let mut h = H::new();
+        h.engine.writer.enable_heartbeat();
+        h.tick();
+        let path = h.dir().join(".heartbeat");
+        let modified = |path: &Path| {
+            fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        let first = modified(&path);
+        assert_eq!(first, h.now().wall_ms);
+        h.tick();
+        assert_eq!(modified(&path), first);
+        h.clock.advance_ms(40_000);
+        h.send(Event::Tick);
+        assert_eq!(modified(&path), h.now().wall_ms);
+    }
+
+    #[test]
+    fn a_suppressed_line_names_its_boot() {
+        let cfg = Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 45);
+        h.ticks(2);
+        h.clock.advance_ms(20_000);
+        h.xid(NV2_XID, 45);
+        h.tick();
+        let path = h.dir().join("suppressed.jsonl");
+        let lines = json_lines(&fs::read_to_string(path).unwrap());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["boot_id"], BOOT);
+    }
+
+    #[test]
     fn an_incident_quarantine_is_not_written_to_the_state_dir() {
         let mut h = H::new();
         h.xid(NV_XID, 48);
@@ -3813,6 +3938,38 @@ mod tests {
             .find(|q| q.target == format!("gpu:{NV2}"))
             .expect("new bundle lists its own quarantine");
         assert_eq!(rec.until, "boot");
+    }
+
+    #[test]
+    fn an_application_bundle_does_not_list_the_hardware_quarantine_of_another_gpu() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.clock.advance_ms(30_000);
+        h.xid(NV2_XID, 31);
+        h.tick();
+        let ids = h.ids();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let hardware = h.incident(&ids[0]);
+        assert_eq!(hardware.quarantine.len(), 1);
+        assert_eq!(hardware.quarantine[0].target, format!("gpu:{NV}"));
+        let application = h.incident(&ids[1]);
+        assert!(
+            application.quarantine.is_empty(),
+            "{:?}",
+            application.quarantine
+        );
+    }
+
+    #[test]
+    fn an_application_bundle_on_a_quarantined_gpu_does_not_list_its_hardware_quarantine() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        h.clock.advance_ms(30_000);
+        h.xid(NV_XID, 31);
+        h.tick();
+        let ids = h.ids();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(h.incident(&ids[1]).quarantine.is_empty());
     }
 
     #[test]
