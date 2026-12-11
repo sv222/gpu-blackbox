@@ -12,7 +12,6 @@ description = "GPU flight recorder for Linux nodes: saves who held the GPU, and 
 repository = "https://github.com/sv222/gpu-blackbox"
 keywords = ["gpu", "nvidia", "xid", "nvml", "observability"]
 categories = ["command-line-utilities", "hardware-support"]
-homepage = "https://github.com/sv222/gpu-blackbox"
 exclude = ["/tests", "/scripts", "/fuzz", "/docs/demo.gif", "/.github", "/deploy/helm", "/.dockerignore", "/deny.toml"]
 
 [dependencies]

@@ -12,7 +12,13 @@ fn find_lib(exe: &Path) -> Option<PathBuf> {
 }
 
 fn build_mock(exe: &Path) {
-    let profile_dir = exe.parent().and_then(Path::parent).unwrap();
+    let profile_dir = exe
+        .ancestors()
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == "debug" || name == "release")
+        })
+        .expect("test binary is not under a debug or release directory");
     let target_dir = profile_dir.parent().unwrap();
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
