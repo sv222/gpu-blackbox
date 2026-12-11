@@ -118,7 +118,18 @@ enum Command {
 }
 
 impl Source {
+    fn check_root(&self) -> Result<(), String> {
+        if self.root.is_dir() {
+            return Ok(());
+        }
+        Err(format!(
+            "--root {}: not a directory. Pass an existing directory, or leave --root out to read the host at /",
+            self.root.display()
+        ))
+    }
+
     fn open(&self) -> Result<(Arc<dyn RootFs>, Config), String> {
+        self.check_root()?;
         let cfg = Config::load(self.config.as_deref()).map_err(|e| e.to_string())?;
         let fs: Arc<dyn RootFs> = if self.fixture_fs {
             Arc::new(FixtureFs::new(self.root.clone()))
@@ -199,7 +210,7 @@ fn run_doctor(source: &Source, state_dir: &Path, timeout: u64) -> Result<ExitCod
 
 fn run_snapshot(source: &Source, timeout: u64) -> Result<ExitCode, String> {
     let (fs, cfg) = source.open()?;
-    let redactor = Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra: {e}"))?;
+    let redactor = Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra in the config: {e}"))?;
     let work = move || -> Result<String, String> {
         let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
         let entry = redactor.redact_entry(&entry, &mut BTreeMap::new());
@@ -256,6 +267,9 @@ fn run_npd_check(state_dir: &Path, since: u64) -> Result<ExitCode, String> {
     let boot_id = npd::current_boot_id();
     let verdict = npd::check(state_dir, since, now_ms, boot_id.as_deref());
     println!("{}", verdict.line());
+    if verdict.exit_code() == 2 {
+        eprintln!("npd-check: pass the daemon state dir with --state-dir");
+    }
     Ok(ExitCode::from(verdict.exit_code()))
 }
 
@@ -314,6 +328,7 @@ fn run_daemon(source: &Source, state_dir: &Path) -> Result<ExitCode, String> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    source.check_root()?;
     install_signal_handlers()?;
     let stop = Arc::new(AtomicBool::new(false));
     forward_termination(stop.clone())?;
