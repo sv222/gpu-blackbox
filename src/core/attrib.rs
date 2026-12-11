@@ -542,6 +542,7 @@ mod tests {
             },
             nvidia: Part::Missing,
             ras: Part::Missing,
+            telemetry: Part::Missing,
         }
     }
 
@@ -553,6 +554,7 @@ mod tests {
             procs: Part::Stale { age_ms: 9000 },
             nvidia: Part::Missing,
             ras: Part::Missing,
+            telemetry: Part::Missing,
         }
     }
 
@@ -572,6 +574,7 @@ mod tests {
             event_time_us: 10_000_000,
             backfilled: false,
             raw: Vec::new(),
+            class: None,
         }
     }
 

@@ -4,6 +4,8 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::faults;
+use crate::classify::FaultClass;
+use crate::export::incident_class;
 use crate::quarantine::Target;
 use crate::safe_read::{BUNDLE_FILE_CAP, DirState, FileRead, dir_state, read_regular_capped};
 use crate::schema::v1::{Incident, IncidentStatus};
@@ -14,6 +16,29 @@ pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
 const INCIDENTS_DIR: &str = "incidents";
 const INCIDENT_FILE: &str = "incident.json";
+const SUPPRESSED_FILE: &str = "suppressed.jsonl";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpdClass {
+    Hardware,
+    Application,
+}
+
+impl NpdClass {
+    fn matches(self, class: FaultClass) -> bool {
+        match self {
+            NpdClass::Hardware => class == FaultClass::Hardware,
+            NpdClass::Application => class == FaultClass::Application,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            NpdClass::Hardware => "GPU fault",
+            NpdClass::Application => "GPU app fault",
+        }
+    }
+}
 const POD_CHARS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +131,7 @@ fn holds_quarantine(incident: &Incident, current_boot: &str) -> Option<String> {
         .quarantine
         .iter()
         .find(|q| match q.until.as_str() {
-            "boot" | "until_recovery" => true,
+            "boot" => true,
             "incident" => incident.status == IncidentStatus::Open,
             _ => false,
         })
@@ -124,7 +149,7 @@ fn first_text(raw: &Value, key: &str) -> Option<String> {
         })
 }
 
-fn describe(stored: &Stored, quarantined: Option<&str>) -> String {
+fn describe(stored: &Stored, quarantined: Option<&str>, class: NpdClass) -> String {
     let incident = &stored.incident;
     let first = incident.triggers.first();
     let kind = first.map_or("unknown", |t| faults::kind_name(&t.kind));
@@ -141,7 +166,7 @@ fn describe(stored: &Stored, quarantined: Option<&str>) -> String {
     let id = token(&incident.incident_id);
 
     let build = |with_pod: bool, with_job: bool| {
-        let mut line = format!("GPU fault: {kind}");
+        let mut line = format!("{}: {kind}", class.prefix());
         if let Some(code) = code {
             line.push_str(&format!(" {code}"));
         }
@@ -165,6 +190,65 @@ fn describe(stored: &Stored, quarantined: Option<&str>) -> String {
 }
 
 pub fn check(state_dir: &Path, since_seconds: u64, now_ms: i64, boot_id: Option<&str>) -> Verdict {
+    check_class(
+        state_dir,
+        since_seconds,
+        now_ms,
+        boot_id,
+        NpdClass::Hardware,
+    )
+}
+
+fn suppressed_hardware(state_dir: &Path, oldest_ms: i64) -> Option<String> {
+    let FileRead::Text(text) =
+        read_regular_capped(&state_dir.join(SUPPRESSED_FILE), BUNDLE_FILE_CAP)
+    else {
+        return None;
+    };
+    let mut newest: Option<(i64, String)> = None;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("class").and_then(Value::as_str) != Some("hardware") {
+            continue;
+        }
+        let at = value
+            .pointer("/last_at/wall_ms")
+            .or_else(|| value.pointer("/at/wall_ms"))
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MIN);
+        if at < oldest_ms {
+            continue;
+        }
+        let Some(trigger) = value
+            .get("trigger")
+            .and_then(|t| serde_json::from_value::<crate::schema::v1::TriggerRec>(t.clone()).ok())
+        else {
+            continue;
+        };
+        let mut text = format!("GPU fault: {}", faults::kind_name(&trigger.kind));
+        if let Some(code) = faults::kind_code(&trigger.kind) {
+            text.push_str(&format!(" {code}"));
+        }
+        if let Some(bdf) = &trigger.gpu_bdf {
+            text.push_str(&format!(" on {}", bdf.as_str()));
+        }
+        text.push_str(" suppressed");
+        if newest.as_ref().is_none_or(|(t, _)| at > *t) {
+            newest = Some((at, text));
+        }
+    }
+    newest.map(|(_, line)| line)
+}
+
+pub fn check_class(
+    state_dir: &Path,
+    since_seconds: u64,
+    now_ms: i64,
+    boot_id: Option<&str>,
+    class: NpdClass,
+) -> Verdict {
     let stored = match load_all(state_dir) {
         Ok(stored) => stored,
         Err(why) => return Verdict::Unknown(why),
@@ -182,6 +266,9 @@ pub fn check(state_dir: &Path, since_seconds: u64, now_ms: i64, boot_id: Option<
 
     let mut worst: Option<(&Stored, Option<String>)> = None;
     for s in &stored {
+        if !class.matches(incident_class(&s.incident)) {
+            continue;
+        }
         let fresh = s.incident.opened_at.wall_ms >= oldest;
         let quarantined = current_boot
             .as_deref()
@@ -197,7 +284,11 @@ pub fn check(state_dir: &Path, since_seconds: u64, now_ms: i64, boot_id: Option<
         }
     }
     match worst {
-        Some((s, quarantined)) => Verdict::Problem(describe(s, quarantined.as_deref())),
+        Some((s, quarantined)) => Verdict::Problem(describe(s, quarantined.as_deref(), class)),
+        None if class == NpdClass::Hardware => match suppressed_hardware(state_dir, oldest) {
+            Some(line) => Verdict::Problem(line),
+            None => Verdict::Ok,
+        },
         None => Verdict::Ok,
     }
 }

@@ -213,6 +213,7 @@ dependencies = [
  "libc",
  "nix",
  "nvml-wrapper",
+ "nvml-wrapper-sys",
  "regex",
  "schemars",
  "serde",

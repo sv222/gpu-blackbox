@@ -35,7 +35,7 @@ const PERSIST_EVERY_MS: u64 = 1000;
 const PERSISTER_JOIN_MS: u64 = 1000;
 const SHUTDOWN_HOOK_WAIT_MS: u64 = 5000;
 
-const ACTORS: [ActorKind; 7] = [
+const ACTORS: [ActorKind; 8] = [
     ActorKind::Kmsg,
     ActorKind::ProcScan,
     ActorKind::NvidiaProc,
@@ -43,6 +43,7 @@ const ACTORS: [ActorKind; 7] = [
     ActorKind::Devcd,
     ActorKind::Nvml,
     ActorKind::Pmsg,
+    ActorKind::Telemetry,
 ];
 
 pub struct RunOpts {
@@ -303,6 +304,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
         &tx,
         Duration::from_millis(STARTUP_NVIDIA_WAIT_MS),
     );
+    let stored_incidents = writer.read_all_incidents();
     let environment = build_environment(&*fs, table.as_ref(), &cfg, crate::VERSION);
     let redactor = Redactor::new(&cfg).map_err(DaemonError::Redact)?;
     let mut engine = Engine::new(
@@ -320,6 +322,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
             node.boot_id.clone(),
             identities_of(table.as_ref()),
         ));
+    exports.seed_last_incidents(&stored_incidents);
     exports.publish(&engine, &engine.pmsg_state(clock.now()));
 
     let shared = Arc::new(SharedTables::new(
@@ -983,7 +986,9 @@ mod tests {
         wait_until("the first metrics file", || {
             read_or_empty(&prom).contains("gpu_blackbox_incident_open 0\n")
         });
-        assert!(!read_or_empty(&prom).contains("gpu_blackbox_incidents_total"));
+        assert!(read_or_empty(&prom).contains(
+            "gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\",class=\"hardware\"} 0\n"
+        ));
         pump.handle(&mut engine, xid79_envelope(7));
         pump.tick(&mut engine, &RealClock);
         wait_until("the incident in the metrics file", || {
@@ -991,12 +996,14 @@ mod tests {
         });
         let text = read_or_empty(&prom);
         assert!(
-            text.contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\"} 1\n"),
+            text.contains(
+                "gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\",class=\"hardware\"} 1\n"
+            ),
             "{text}"
         );
         assert!(text.contains("gpu_blackbox_quarantined_gpus 1\n"), "{text}");
         assert!(
-            text.contains("gpu_blackbox_last_incident_timestamp_seconds "),
+            text.contains("gpu_blackbox_last_incident_timestamp_seconds{class=\"hardware\"} "),
             "{text}"
         );
         pump.shutdown(&mut engine, RealClock.now());

@@ -56,7 +56,27 @@ spec:
           args:
             {{- toYaml .Values.args | nindent 12 }}
           securityContext:
+            {{- if eq .Values.securityContext.profile "restricted" }}
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - SYSLOG
+                - SYS_PTRACE
+                - DAC_READ_SEARCH
+            seccompProfile:
+              type: RuntimeDefault
+            {{- with .Values.securityContext.appArmorProfileType }}
+            appArmorProfile:
+              type: {{ . }}
+            {{- end }}
+            {{- else }}
             privileged: true
+            readOnlyRootFilesystem: true
+            {{- end }}
           env:
             - name: NVIDIA_VISIBLE_DEVICES
               value: {{ .Values.nvidia.visibleDevices | quote }}
@@ -65,16 +85,25 @@ spec:
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- with .Values.resources }}
+          {{- $resources := deepCopy (default (dict) .Values.resources) }}
+          {{- if eq .Values.securityContext.profile "restricted" }}
+          {{- $device := required "securityContext.profile=restricted needs kmsgDevice.resourceName, the extended resource that a node device plugin uses to give the pod /dev/kmsg" .Values.kmsgDevice.resourceName }}
+          {{- $limits := default (dict) (get $resources "limits") }}
+          {{- $_ := set $limits $device 1 }}
+          {{- $_ := set $resources "limits" $limits }}
+          {{- end }}
+          {{- with $resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts:
             - name: state
               mountPath: /var/lib/gpu-blackbox
+            {{- if ne .Values.securityContext.profile "restricted" }}
             - name: kmsg
               mountPath: /dev/kmsg
               readOnly: true
+            {{- end }}
             - name: sys
               mountPath: /sys
               readOnly: true
@@ -90,10 +119,12 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
+        {{- if ne .Values.securityContext.profile "restricted" }}
         - name: kmsg
           hostPath:
             path: /dev/kmsg
             type: CharDevice
+        {{- end }}
         - name: sys
           hostPath:
             path: /sys

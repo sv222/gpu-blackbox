@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::classify::TriggerKind;
+use crate::classify::policy::NVML_UNKNOWN_XID;
+use crate::classify::{FaultClass, PolicyConfig, TriggerKind, policy_for};
+use crate::schema::v1::TriggerRec;
 
 pub const XID_CATALOG_URL: &str = "https://docs.nvidia.com/deploy/xid-errors/";
 
@@ -74,9 +76,9 @@ const XIDS: &[XidRow] = &[
     XidRow {
         code: 63,
         title: "Memory row remapping event",
-        meaning: "The GPU recorded a memory error and remapped a row. Older GPUs retire a page instead.",
-        cause: "hardware",
-        action: "Usually no action now. Check `nvidia-smi -q -d ROW_REMAPPER`. A pending remap needs a GPU reset to take effect. Watch how often it happens.",
+        meaning: "The GPU recorded a memory error and remapped a row. Older GPUs retire a page instead. NVIDIA lists the immediate and the investigatory action as ignore.",
+        cause: "informational",
+        action: "No action now. Check `nvidia-smi -q -d ROW_REMAPPER`. A pending remap needs a GPU reset to take effect. Xid 64 or Xid 140 means the remap failed or the pages could not be handled.",
     },
     XidRow {
         code: 64,
@@ -156,11 +158,88 @@ const XIDS: &[XidRow] = &[
         action: "Reset the GPU. If it persists, contact your hardware vendor.",
     },
     XidRow {
+        code: 143,
+        title: "GPU initialization error",
+        meaning: "The GPU did not initialize correctly.",
+        cause: "hardware",
+        action: "Reset the GPU. If it persists, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 144,
+        title: "NVLink5 SAW error",
+        meaning: "The GPU reported an NVLink error in the SAW unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 145,
+        title: "NVLink5 RLW error",
+        meaning: "The GPU reported an NVLink error in the RLW unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 146,
+        title: "NVLink5 TLW error",
+        meaning: "The GPU reported an NVLink error in the TLW unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 147,
+        title: "NVLink5 TREX error",
+        meaning: "The GPU reported an NVLink error in the TREX unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 148,
+        title: "NVLink5 NVLPW_CTRL error",
+        meaning: "The GPU reported an NVLink error in the NVLPW_CTRL unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 149,
+        title: "NVLink5 NETIR error",
+        meaning: "The GPU reported an NVLink error in the NETIR unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 150,
+        title: "NVLink5 MSE error",
+        meaning: "The GPU reported an NVLink error in the MSE unit. NVIDIA decodes these Xids from the intrInfo and errorStatus values in the log line: a non-fatal row is ignorable, a fatal row needs a GPU reset.",
+        cause: "hardware",
+        action: "Read the intrInfo and errorStatus values in the log line and decode them with the NVIDIA Xid 144-150 table. A fatal error needs a GPU reset. If it repeats after a reset, contact your hardware vendor.",
+    },
+    XidRow {
         code: 154,
         title: "GPU recovery action changed",
         meaning: "Information only. The GPU names the recovery it now needs because of another Xid: none, drain P2P, drain and reset, GPU reset or node reboot.",
         cause: "see the Xid that came first",
         action: "Read the new action in the log line and do it. Then handle the Xid that came first.",
+    },
+    XidRow {
+        code: 155,
+        title: "NVLink software-defined error",
+        meaning: "The driver raised a software-defined NVLink error. NVIDIA lists a GPU reset as the immediate action.",
+        cause: "hardware",
+        action: "Reset the GPU. Check `nvidia-smi nvlink` on this GPU and on its peers. If it repeats, contact your hardware vendor.",
+    },
+    XidRow {
+        code: 157,
+        title: "Resource retirement failure",
+        meaning: "The GPU could not retire a memory resource, because no repair resources are left. Workloads can still run, but the same error can come back.",
+        cause: "hardware",
+        action: "Watch for repeats. Drain the node and contact NVIDIA support about an RMA if it persists.",
+    },
+    XidRow {
+        code: 158,
+        title: "GPU fatal timeout",
+        meaning: "The GPU hit a fatal timeout.",
+        cause: "hardware",
+        action: "Reset the GPU. If it persists, contact your hardware vendor.",
     },
 ];
 
@@ -169,6 +248,17 @@ pub fn xid_codes() -> impl Iterator<Item = u32> {
 }
 
 pub fn xid_fault(code: u32) -> Fault {
+    if code == NVML_UNKNOWN_XID {
+        return Fault {
+            title: "NVML critical Xid event".to_string(),
+            meaning: "NVML reported a critical Xid event but gave no Xid number.".to_string(),
+            likely_cause: "unknown".to_string(),
+            next_action: format!(
+                "Read the kernel log for the matching Xid line and look it up in the NVIDIA Xid catalog at {XID_CATALOG_URL}. Attach this bundle to the vendor ticket."
+            ),
+            known: false,
+        };
+    }
     match XIDS.iter().find(|r| r.code == code) {
         Some(row) => Fault {
             title: format!("Xid {code}: {}", row.title),
@@ -239,6 +329,11 @@ pub fn is_nvidia(kind: &TriggerKind) -> bool {
     )
 }
 
+pub fn trigger_class(rec: &TriggerRec) -> FaultClass {
+    rec.class
+        .unwrap_or_else(|| policy_for(&rec.kind, &PolicyConfig::default()).class)
+}
+
 pub fn is_hardware(kind: &TriggerKind) -> bool {
     matches!(kind, TriggerKind::PcieAer { fatal: true })
         || fault_for(kind).likely_cause == "hardware"
@@ -265,6 +360,9 @@ pub fn is_intel(kind: &TriggerKind) -> bool {
 
 pub fn label(kind: &TriggerKind) -> String {
     match kind {
+        TriggerKind::NvmlXid { code } if *code == NVML_UNKNOWN_XID => {
+            "NVML critical Xid event (no code)".to_string()
+        }
         TriggerKind::NvidiaXid { code, .. } | TriggerKind::NvmlXid { code } => {
             format!("NVIDIA Xid {code}")
         }
@@ -396,6 +494,8 @@ mod tests {
         assert!(is_hardware(&nvidia(79)));
         assert!(is_hardware(&nvidia(48)));
         assert!(!is_hardware(&nvidia(13)));
+        assert!(!is_hardware(&nvidia(63)));
+        assert!(!is_hardware(&nvidia(154)));
         assert!(!is_hardware(&nvidia(74)));
         assert!(!is_hardware(&nvidia(9999)));
         assert!(is_hardware(&TriggerKind::NvmlXid { code: 95 }));

@@ -50,7 +50,8 @@
       "backfilled": false,
       "raw": [
         "4,104,150000000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     }
   ],
   "windows": {

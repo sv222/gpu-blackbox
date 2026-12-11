@@ -48,7 +48,8 @@
       "backfilled": false,
       "raw": [
         "3,9001,11957801,-;i915 0000:00:02.0: [drm] GPU HANG: ecode 7:1:85ddfffd, in Xorg [7500]\n SUBSYSTEM=pci\n DEVICE=+pci:0000:00:02.0"
-      ]
+      ],
+      "class": "hardware"
     },
     {
       "kind": {
@@ -69,7 +70,8 @@
       "backfilled": false,
       "raw": [
         "devcoredump devcd1"
-      ]
+      ],
+      "class": "hardware"
     }
   ],
   "windows": {

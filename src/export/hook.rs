@@ -338,6 +338,7 @@ mod tests {
             bundle_dir: PathBuf::from("/var/lib/gpu-blackbox/incidents/6f1c2a9e-2001"),
             kind: "nvidia_xid".to_string(),
             code: Some(79),
+            class: crate::classify::FaultClass::Hardware,
             gpu: Some("0000:3b:00.0".to_string()),
             triggers: Vec::new(),
             container_id: Some("0123abcd".to_string()),
@@ -354,6 +355,7 @@ mod tests {
         IncidentEvent {
             event: EventKind::Closed,
             code: None,
+            class: crate::classify::FaultClass::Hardware,
             gpu: None,
             container_id: None,
             pod_uid: None,

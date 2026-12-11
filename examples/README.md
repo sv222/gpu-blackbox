@@ -51,7 +51,7 @@ The runner writes a marker file `.replay-output` into `--out`. Before it writes,
 - `xid79-single`: one Xid 79 (GPU fell off the bus). One incident with the pod that held the GPU as suspect.
 - `slurm-job`: Xid 79 on a GPU held by a Slurm job step. The candidate has the Slurm job and step, and the allowlisted environment variables with secrets masked.
 - `xid45-storm`: 40 Xid 45 lines in a burst. They stay in one incident, and 4 targets are quarantined.
-- `xid45-then-154`: 10 Xid 45 lines, then Xid 154. One incident, and the GPU is quarantined until reboot.
+- `xid45-then-154`: 10 Xid 45 lines, then Xid 154. One incident, and the GPU is quarantined until the next Xid 154 reports that no action is needed any more.
 - `amdgpu-timeout-pid0`: an AMD ring timeout and a reset where the kernel gives pid 0. Suspects come only from correlation.
 - `amdgpu-ras-ue`: an AMD RAS uncorrectable error count rises and makes one trigger. A rise in correctable errors does not.
 - `i915-hang-devcd`: an Intel i915 GPU hang. The devcoredump is saved as an attachment in the bundle.

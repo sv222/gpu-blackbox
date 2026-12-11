@@ -65,7 +65,8 @@
       "backfilled": false,
       "raw": [
         "4,3001,12000000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -89,7 +90,8 @@
       "backfilled": false,
       "raw": [
         "4,3002,12073500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -113,7 +115,8 @@
       "backfilled": false,
       "raw": [
         "4,3003,12147000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -137,7 +140,8 @@
       "backfilled": false,
       "raw": [
         "4,3004,12220500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -161,7 +165,8 @@
       "backfilled": false,
       "raw": [
         "4,3005,12294000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -185,7 +190,8 @@
       "backfilled": false,
       "raw": [
         "4,3006,12367500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -209,7 +215,8 @@
       "backfilled": false,
       "raw": [
         "4,3007,12441000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -233,7 +240,8 @@
       "backfilled": false,
       "raw": [
         "4,3008,12514500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -257,7 +265,8 @@
       "backfilled": false,
       "raw": [
         "4,3009,12588000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -281,7 +290,8 @@
       "backfilled": false,
       "raw": [
         "4,3010,12661500,-;NVRM: Xid (PCI:0000:3b:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 1(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
-      ]
+      ],
+      "class": "hardware"
     },
     {
       "kind": {
@@ -305,7 +315,8 @@
       "backfilled": false,
       "raw": [
         "4,3011,12735000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -329,7 +340,8 @@
       "backfilled": false,
       "raw": [
         "4,3012,12808500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -353,7 +365,8 @@
       "backfilled": false,
       "raw": [
         "4,3013,12882000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -377,7 +390,8 @@
       "backfilled": false,
       "raw": [
         "4,3014,12955500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -401,7 +415,8 @@
       "backfilled": false,
       "raw": [
         "4,3015,13029000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -425,7 +440,8 @@
       "backfilled": false,
       "raw": [
         "4,3016,13102500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -449,7 +465,8 @@
       "backfilled": false,
       "raw": [
         "4,3017,13176000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -473,7 +490,8 @@
       "backfilled": false,
       "raw": [
         "4,3018,13249500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -497,7 +515,8 @@
       "backfilled": false,
       "raw": [
         "4,3019,13323000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -521,7 +540,8 @@
       "backfilled": false,
       "raw": [
         "4,3020,13396500,-;NVRM: Xid (PCI:0000:5e:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 3(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
-      ]
+      ],
+      "class": "hardware"
     },
     {
       "kind": {
@@ -545,7 +565,8 @@
       "backfilled": false,
       "raw": [
         "4,3021,13470000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -569,7 +590,8 @@
       "backfilled": false,
       "raw": [
         "4,3022,13543500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -593,7 +615,8 @@
       "backfilled": false,
       "raw": [
         "4,3023,13617000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -617,7 +640,8 @@
       "backfilled": false,
       "raw": [
         "4,3024,13690500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -641,7 +665,8 @@
       "backfilled": false,
       "raw": [
         "4,3025,13764000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -665,7 +690,8 @@
       "backfilled": false,
       "raw": [
         "4,3026,13837500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -689,7 +715,8 @@
       "backfilled": false,
       "raw": [
         "4,3027,13911000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -713,7 +740,8 @@
       "backfilled": false,
       "raw": [
         "4,3028,13984500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -737,7 +765,8 @@
       "backfilled": false,
       "raw": [
         "4,3029,14058000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -761,7 +790,8 @@
       "backfilled": false,
       "raw": [
         "4,3030,14131500,-;NVRM: Xid (PCI:0000:bb:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 1(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
-      ]
+      ],
+      "class": "hardware"
     },
     {
       "kind": {
@@ -785,7 +815,8 @@
       "backfilled": false,
       "raw": [
         "4,3031,14205000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -809,7 +840,8 @@
       "backfilled": false,
       "raw": [
         "4,3032,14278500,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -833,7 +865,8 @@
       "backfilled": false,
       "raw": [
         "4,3033,14352000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -857,7 +890,8 @@
       "backfilled": false,
       "raw": [
         "4,3034,14425500,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -881,7 +915,8 @@
       "backfilled": false,
       "raw": [
         "4,3035,14499000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -905,7 +940,8 @@
       "backfilled": false,
       "raw": [
         "4,3036,14572500,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -929,7 +965,8 @@
       "backfilled": false,
       "raw": [
         "4,3037,14646000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -953,7 +990,8 @@
       "backfilled": false,
       "raw": [
         "4,3038,14719500,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -977,7 +1015,8 @@
       "backfilled": false,
       "raw": [
         "4,3039,14793000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -1001,7 +1040,8 @@
       "backfilled": false,
       "raw": [
         "4,3040,14866500,-;NVRM: Xid (PCI:0000:db:00): 74, pid=<unknown>, name=<unknown>, NVLink: fatal error detected on link 3(0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x0)"
-      ]
+      ],
+      "class": "hardware"
     }
   ],
   "windows": {

@@ -1,13 +1,18 @@
 use crate::actors::ActorCtx;
+use crate::core::engine::SOURCE_OK;
 use crate::event::Event;
 use crate::nvml::{NvmlEvents, open_nvml};
+use crate::quarantine::Target;
 use crate::schema::v1::SourceState;
 
 const WAIT_MS: u32 = 1000;
 pub const NVML_DEVICE_SKIPPED: &str = "nvml_device_skipped";
 
 pub fn run_nvml(ctx: &ActorCtx) {
-    run_with(ctx, || open_nvml(ctx.cfg.nvml_lib.as_deref()));
+    run_with(ctx, || {
+        let skip = |bdf: &crate::classify::Bdf| ctx.quarantine.contains(&Target::Gpu(bdf.clone()));
+        open_nvml(ctx.cfg.nvml_lib.as_deref(), &skip)
+    });
 }
 
 fn unavailable(ctx: &ActorCtx, reason: String) {
@@ -32,6 +37,13 @@ fn run_with(ctx: &ActorCtx, open: impl FnOnce() -> Result<Box<dyn NvmlEvents>, S
             return;
         }
     };
+    if !ctx.send(Event::SourceState(SourceState {
+        name: "nvml".into(),
+        state: SOURCE_OK.into(),
+        detail: None,
+    })) {
+        return;
+    }
     for detail in events.skipped() {
         if !ctx.send(Event::KmsgIssue {
             code: NVML_DEVICE_SKIPPED.to_string(),
@@ -100,6 +112,10 @@ mod tests {
         }
     }
 
+    fn is_ok(event: &Event) -> bool {
+        matches!(event, Event::SourceState(s) if s.state == SOURCE_OK)
+    }
+
     fn xid(code: u32) -> NvmlEvent {
         NvmlEvent {
             bdf: None,
@@ -128,7 +144,11 @@ mod tests {
             skipped: Vec::new(),
         };
         run_with(&ctx, || Ok(Box::new(script)));
-        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect();
         assert_eq!(got, vec![Event::Nvml(xid(79)), Event::Nvml(xid(45))]);
         assert!(ctx.heartbeat.last() > 0);
     }
@@ -143,7 +163,11 @@ mod tests {
             skipped: vec!["index=1 bdf=0000:af:00.0 reason=register events failed: lost".into()],
         };
         run_with(&ctx, || Ok(Box::new(script)));
-        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -160,7 +184,11 @@ mod tests {
     fn open_failure_sends_unavailable_once() {
         let (ctx, rx, _dir) = ctx();
         run_with(&ctx, || Err("no library".to_string()));
-        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect();
         assert_eq!(
             got,
             vec![Event::SourceState(SourceState {
@@ -180,7 +208,11 @@ mod tests {
             skipped: Vec::new(),
         };
         run_with(&ctx, || Ok(Box::new(script)));
-        let got: Vec<Event> = rx.try_iter().map(|e| e.event).collect();
+        let got: Vec<Event> = rx
+            .try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect();
         assert_eq!(got.len(), 1);
         assert!(
             matches!(&got[0], Event::SourceState(s) if s.detail.as_deref() == Some("gpu lost"))
@@ -205,7 +237,7 @@ mod tests {
             }
         }
         run_with(&ctx, || Ok(Box::new(CloseOnWait(script, hb))));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_iter().all(|e| is_ok(&e.event)));
     }
 
     #[test]
@@ -240,6 +272,6 @@ mod tests {
         let (ctx, rx, _dir) = ctx();
         ctx.heartbeat.close();
         run_with(&ctx, || panic!("must not open"));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_iter().all(|e| is_ok(&e.event)));
     }
 }

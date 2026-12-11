@@ -15,6 +15,7 @@ use gpu_blackbox::fs::{FixtureFs, RootFs};
 use gpu_blackbox::nvml::open_nvml;
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
 use gpu_blackbox::scan::devices::Majors;
+use gpu_blackbox::scan::telemetry::LiveTelemetry;
 use tempfile::TempDir;
 
 const ENV: &str = "MOCK_NVML_SCENARIO";
@@ -50,7 +51,7 @@ fn mock_delivers_xid_once() {
     let _guard = serial();
     let dir = TempDir::new().unwrap();
     set_scenario(&dir, SCENARIO);
-    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
     let started = Instant::now();
     let first = loop {
         if let Some(ev) = events.wait(200).unwrap() {
@@ -102,7 +103,7 @@ fn event_of_a_gpu_lost_at_the_fault_keeps_the_bdf_mapped_at_open() {
 {"bdf":"0000:3b:00.0","uuid":"GPU-1","lost_after_event":true}],
 "events":[{"after_ms":100,"device":0,"type":"xid","data":79}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -122,7 +123,7 @@ fn a_gpu_without_dbe_support_still_reports_xids() {
 {"bdf":"0000:3b:00.0","uuid":"GPU-1","supported":["xid"]}],
 "events":[{"after_ms":100,"device":0,"type":"xid","data":13}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -145,7 +146,7 @@ fn a_gpu_that_fails_registration_is_skipped_and_the_others_still_report() {
 {"after_ms":100,"device":0,"type":"xid","data":79},
 {"after_ms":150,"device":1,"type":"xid","data":48}]}"#,
     );
-    let mut events = open_nvml(Some(&lib_path())).unwrap();
+    let mut events = open_nvml(Some(&lib_path()), &|_| false).unwrap();
     assert_eq!(
         first_event(&mut events),
         NvmlEvent {
@@ -157,9 +158,51 @@ fn a_gpu_that_fails_registration_is_skipped_and_the_others_still_report() {
 }
 
 #[test]
+fn a_quarantined_gpu_is_not_registered_and_the_others_still_report() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1"},
+{"bdf":"0000:af:00.0","uuid":"GPU-2"}],
+"events":[
+{"after_ms":100,"device":0,"type":"xid","data":79},
+{"after_ms":150,"device":1,"type":"xid","data":48}]}"#,
+    );
+    let mut events = open_nvml(Some(&lib_path()), &|b| b.as_str() == "0000:3b:00.0").unwrap();
+    let skipped = events.skipped();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("0000:3b:00.0") && skipped[0].contains("quarantined"));
+    assert_eq!(
+        first_event(&mut events),
+        NvmlEvent {
+            bdf: bdf("0000:af:00.0"),
+            kind: TriggerKind::NvmlXid { code: 48 }
+        }
+    );
+}
+
+#[test]
+fn when_every_gpu_is_quarantined_nvml_stays_open_and_quiet() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(
+        &dir,
+        r#"{"devices":[{"bdf":"0000:3b:00.0","uuid":"GPU-1"}],
+"events":[{"after_ms":50,"device":0,"type":"xid","data":79}]}"#,
+    );
+    let mut events = open_nvml(Some(&lib_path()), &|_| true).unwrap();
+    assert_eq!(events.wait(200).unwrap(), None);
+    assert_eq!(events.skipped().len(), 1);
+}
+
+#[test]
 fn missing_library_is_err() {
     let _guard = serial();
-    let err = open_nvml(Some(Path::new("/nonexistent.so"))).err().unwrap();
+    let err = open_nvml(Some(Path::new("/nonexistent.so")), &|_| false)
+        .err()
+        .unwrap();
     assert!(!err.is_empty());
 }
 
@@ -167,7 +210,7 @@ fn missing_library_is_err() {
 fn no_scenario_env_is_err() {
     let _guard = serial();
     unsafe { std::env::remove_var(ENV) };
-    let err = open_nvml(Some(&lib_path())).err().unwrap();
+    let err = open_nvml(Some(&lib_path()), &|_| false).err().unwrap();
     assert!(
         err.to_lowercase().contains("library") || err.contains("LIBRARY_NOT_FOUND"),
         "unexpected reason: {err}"
@@ -201,9 +244,17 @@ fn actor_ctx(cfg: Config) -> (ActorCtx, mpsc::Receiver<Envelope>, TempDir) {
 }
 
 fn recv_event(rx: &mpsc::Receiver<Envelope>, within: Duration) -> Option<Event> {
-    match rx.recv_timeout(within) {
-        Ok(e) => Some(e.event),
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+    let deadline = Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Envelope {
+                event: Event::SourceState(state),
+                ..
+            }) if state.state == "ok" => continue,
+            Ok(e) => return Some(e.event),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+        }
     }
 }
 
@@ -279,4 +330,98 @@ fn closed_heartbeat_actor_sends_nothing() {
     spawn_actor(ActorKind::Nvml, ctx).join().unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(rx.try_recv().is_err());
+}
+
+const TELEMETRY_SCENARIO: &str = r#"{"devices":[
+{"bdf":"0000:3b:00.0","uuid":"GPU-1","telemetry":{
+ "temperature":71,"power_mw":312000,"throttle":72,
+ "ecc":{"volatile_corrected":3,"volatile_uncorrected":0,"aggregate_corrected":40,"aggregate_uncorrected":2},
+ "remap":{"correctable":4,"uncorrectable":1,"pending":true,"failure":false},
+ "pcie_gen":4,"pcie_width":16,"nvlinks":[true,true,false]}},
+{"bdf":"0000:af:00.0","uuid":"GPU-2","telemetry":{
+ "temperature":55,
+ "errors":{"power":15,"ecc":3,"remap":3}}},
+{"bdf":"0000:d8:00.0","uuid":"GPU-3"}],
+"events":[]}"#;
+
+fn sample_all(skip: impl Fn(&Bdf) -> bool) -> Vec<gpu_blackbox::scan::telemetry::GpuTelemetry> {
+    let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
+    probe.sample(skip, |_| ()).unwrap()
+}
+
+#[test]
+fn telemetry_reads_every_field_of_a_healthy_gpu() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let all = sample_all(|_| false);
+    assert_eq!(all.len(), 3);
+    let gpu = &all[0];
+    assert_eq!(gpu.bdf, "0000:3b:00.0");
+    assert_eq!(gpu.temperature_c, Some(71));
+    assert_eq!(gpu.power_mw, Some(312000));
+    let throttle = gpu.throttle.as_ref().unwrap();
+    assert_eq!(throttle.bits, 72);
+    assert_eq!(throttle.reasons, ["hw_slowdown", "hw_thermal_slowdown"]);
+    let ecc = gpu.ecc.as_ref().unwrap();
+    assert_eq!(ecc.volatile_corrected, Some(3));
+    assert_eq!(ecc.volatile_uncorrected, Some(0));
+    assert_eq!(ecc.aggregate_corrected, Some(40));
+    assert_eq!(ecc.aggregate_uncorrected, Some(2));
+    let remap = gpu.row_remap.as_ref().unwrap();
+    assert_eq!((remap.correctable, remap.uncorrectable), (4, 1));
+    assert!(remap.pending && !remap.failure);
+    let pcie = gpu.pcie.as_ref().unwrap();
+    assert_eq!((pcie.generation, pcie.width), (Some(4), Some(16)));
+    let links = gpu.nvlink.as_ref().unwrap();
+    assert_eq!((links.active, links.inactive), (2, 1));
+    assert_eq!(links.links, [true, true, false]);
+    assert!(gpu.errors.is_empty(), "{:?}", gpu.errors);
+}
+
+#[test]
+fn a_failing_field_is_listed_and_the_other_fields_survive() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let all = sample_all(|_| false);
+    let gpu = &all[1];
+    assert_eq!(gpu.temperature_c, Some(55));
+    assert_eq!(gpu.power_mw, None);
+    assert!(gpu.ecc.is_none());
+    assert!(gpu.row_remap.is_none());
+    for key in ["power_mw", "ecc", "row_remap"] {
+        assert!(gpu.errors.contains_key(key), "{key} in {:?}", gpu.errors);
+    }
+    assert!(!gpu.errors.contains_key("temperature_c"));
+}
+
+#[test]
+fn a_gpu_without_telemetry_support_still_yields_a_record() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let all = sample_all(|_| false);
+    let gpu = &all[2];
+    assert_eq!(gpu.bdf, "0000:d8:00.0");
+    assert!(gpu.temperature_c.is_none() && gpu.nvlink.is_none() && gpu.pcie.is_none());
+    assert!(gpu.errors.len() >= 5, "{:?}", gpu.errors);
+}
+
+#[test]
+fn a_quarantined_gpu_is_not_sampled() {
+    let _guard = serial();
+    let dir = TempDir::new().unwrap();
+    set_scenario(&dir, TELEMETRY_SCENARIO);
+    let entered = std::cell::RefCell::new(Vec::new());
+    let probe = LiveTelemetry::open(Some(&lib_path())).unwrap();
+    let all = probe
+        .sample(
+            |b| b.as_str() == "0000:3b:00.0",
+            |b| entered.borrow_mut().push(b.as_str().to_string()),
+        )
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|g| g.bdf != "0000:3b:00.0"));
+    assert_eq!(entered.borrow().len(), 2);
 }

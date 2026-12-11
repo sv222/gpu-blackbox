@@ -50,7 +50,8 @@
       "backfilled": true,
       "raw": [
         "4,2004,31000000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -74,7 +75,8 @@
       "backfilled": true,
       "raw": [
         "4,2005,31200000,-;NVRM: Xid (PCI:0000:86:00): 45, pid=4200, name=cuda-app, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     }
   ],
   "windows": {

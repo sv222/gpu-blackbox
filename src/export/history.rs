@@ -164,6 +164,7 @@ mod tests {
             bundle_dir: PathBuf::from("/x"),
             kind: "nvidia_xid".to_string(),
             code: Some(79),
+            class: crate::classify::FaultClass::Hardware,
             gpu: Some("0000:3b:00.0".to_string()),
             triggers: vec![TriggerBrief {
                 gpu: Some("0000:3b:00.0".to_string()),

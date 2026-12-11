@@ -22,6 +22,8 @@ const KMSG_FILE: &str = "kmsg-tail.txt";
 const ENVIRONMENT_FILE: &str = "environment.json";
 const FOLLOWUPS_FILE: &str = "followups.jsonl";
 const SUPPRESSED_FILE: &str = "suppressed.jsonl";
+const SUPPRESSED_ROTATED_FILE: &str = "suppressed.jsonl.1";
+pub const SUPPRESSED_MAX_BYTES: u64 = 1024 * 1024;
 const KMSG_TRUNCATED: &str = "kmsg-tail";
 const ATTACHMENTS_DIR: &str = "attachments";
 const REMOVING_SUFFIX: &str = ".removing";
@@ -491,6 +493,9 @@ impl BundleWriter {
         create_private_dir_all(&dir)?;
         if !existed {
             fsync_dir(&self.incidents_dir())?;
+            let mut head = u.incident.clone();
+            head.files = Vec::new();
+            write_atomic(&dir, INCIDENT_FILE, &pretty(&head)?)?;
         }
         for (name, data) in &plan.files {
             match name.split_once('/') {
@@ -624,6 +629,12 @@ impl BundleWriter {
         Ok(sweep)
     }
 
+    pub fn read_all_incidents(&self) -> Vec<Incident> {
+        self.scan()
+            .map(|found| found.into_iter().filter_map(|f| f.incident).collect())
+            .unwrap_or_default()
+    }
+
     pub fn unreadable_incidents(&self) -> io::Result<Vec<String>> {
         Ok(self
             .scan()?
@@ -755,7 +766,19 @@ impl BundleWriter {
     }
 
     pub fn append_suppressed(&self, lines: &[serde_json::Value]) -> io::Result<()> {
-        append_json_lines(&self.state_dir.join(SUPPRESSED_FILE), lines)
+        let path = self.state_dir.join(SUPPRESSED_FILE);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.len() > SUPPRESSED_MAX_BYTES => {
+                fs::rename(&path, self.state_dir.join(SUPPRESSED_ROTATED_FILE))?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        append_json_lines(&path, lines)
     }
 }
 
@@ -816,6 +839,7 @@ mod tests {
                 event_time_us: 1,
                 backfilled: false,
                 raw: vec!["NVRM: Xid 79".into()],
+                class: None,
             }],
             windows: Windows {
                 pre_count: 0,
@@ -848,6 +872,7 @@ mod tests {
             procs: Part::Missing,
             nvidia: Part::Missing,
             ras: Part::Missing,
+            telemetry: Part::Missing,
         }
     }
 
@@ -1196,6 +1221,42 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().last().unwrap(), "{\"n\":3}");
         assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_big_suppressed_file_is_rotated_once() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let path = state.path().join("suppressed.jsonl");
+        fs::write(&path, vec![b'x'; (SUPPRESSED_MAX_BYTES + 1) as usize]).unwrap();
+        w.append_suppressed(&[json!({"a": 1})]).unwrap();
+        let rotated = fs::read(state.path().join("suppressed.jsonl.1")).unwrap();
+        assert_eq!(rotated.len() as u64, SUPPRESSED_MAX_BYTES + 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}\n");
+        fs::write(&path, vec![b'y'; (SUPPRESSED_MAX_BYTES + 1) as usize]).unwrap();
+        w.append_suppressed(&[json!({"a": 2})]).unwrap();
+        let rotated = fs::read(state.path().join("suppressed.jsonl.1")).unwrap();
+        assert_eq!(rotated[0], b'y');
+    }
+
+    #[test]
+    fn a_bundle_with_only_the_first_incident_json_is_adopted_as_interrupted() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let parts = Parts::new(incident("aa-1", IncidentStatus::Open, 1, false));
+        w.write(&parts.update()).unwrap();
+        let dir = bundle_dir(state.path(), "aa-1");
+        for name in ["ring.jsonl", "kmsg-tail.txt", "environment.json"] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        let swept = w.mark_interrupted_on_startup().unwrap();
+        assert_eq!(swept.ids, ["aa-1"]);
+        assert_eq!(
+            read_incident(state.path(), "aa-1").status,
+            IncidentStatus::Interrupted
+        );
+        assert!(w.rotate().unwrap().ids.is_empty());
+        assert!(dir.join("incident.json").is_file());
     }
 
     #[test]

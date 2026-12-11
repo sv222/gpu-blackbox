@@ -7,6 +7,7 @@ use crate::event::Part;
 use crate::scan::nvidia::NvidiaTable;
 use crate::scan::proc::ProcSnapshot;
 use crate::scan::ras::RasReading;
+use crate::scan::telemetry::GpuTelemetry;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +24,8 @@ pub struct RingEntry {
     pub procs: Part<ProcSnapshot>,
     pub nvidia: Part<NvidiaTable>,
     pub ras: Part<RasReading>,
+    #[serde(skip_serializing_if = "Part::is_missing")]
+    pub telemetry: Part<Vec<GpuTelemetry>>,
 }
 
 pub struct Ring {
@@ -78,6 +81,7 @@ mod tests {
             procs: Part::Missing,
             nvidia: Part::Missing,
             ras: Part::Missing,
+            telemetry: Part::Missing,
         }
     }
 

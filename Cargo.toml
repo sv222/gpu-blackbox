@@ -27,6 +27,7 @@ nix = { version = "0.32", features = ["fs", "signal", "process", "poll", "time"]
 libc = "0.2"
 regex = "1"
 nvml-wrapper = "0.13"
+nvml-wrapper-sys = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

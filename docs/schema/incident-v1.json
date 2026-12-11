@@ -290,6 +290,14 @@
         "deduced"
       ]
     },
+    "FaultClass": {
+      "type": "string",
+      "enum": [
+        "hardware",
+        "informational",
+        "application"
+      ]
+    },
     "FileRec": {
       "type": "object",
       "properties": {
@@ -654,6 +662,16 @@
       "properties": {
         "backfilled": {
           "type": "boolean"
+        },
+        "class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FaultClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "code": {
           "type": [

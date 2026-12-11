@@ -369,6 +369,25 @@ mod tests {
     }
 
     #[test]
+    fn healthy_row_remaps_never_reach_replace() {
+        let lines = (0..5)
+            .map(|i| {
+                line(
+                    &format!("i{i}"),
+                    &format!("b{i}"),
+                    i,
+                    Some("GPU-1"),
+                    "x:00",
+                    63,
+                )
+            })
+            .collect();
+        let s = summarize(&loaded(lines), 30, NOW);
+        assert_eq!(s.gpus[0].hardware_incidents, 0);
+        assert!(!s.any_replace());
+    }
+
+    #[test]
     fn three_hardware_incidents_in_one_boot_is_replace() {
         let lines = (0..3)
             .map(|i| line(&format!("i{i}"), "b1", i, Some("GPU-1"), "x:00", 79))

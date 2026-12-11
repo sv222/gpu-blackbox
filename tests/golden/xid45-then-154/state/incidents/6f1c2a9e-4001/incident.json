@@ -11,7 +11,7 @@
     {
       "target": "gpu:0000:4c:00.0",
       "reason": "nvidia_xid:154",
-      "until": "boot"
+      "until": "until_recovery"
     }
   ],
   "opened_at": {
@@ -50,7 +50,8 @@
       "backfilled": false,
       "raw": [
         "4,4001,20200000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x0000000a"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -74,7 +75,8 @@
       "backfilled": false,
       "raw": [
         "4,4002,20370000,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x0000000b"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -98,7 +100,8 @@
       "backfilled": false,
       "raw": [
         "4,4003,20540000,-;NVRM: Xid (PCI:0000:4c:00): 45, pid=4100, name=python, channel 0x0000000c"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -122,7 +125,8 @@
       "backfilled": false,
       "raw": [
         "4,4004,20710000,-;NVRM: Xid (PCI:0000:5e:00): 45, pid=4100, name=python, channel 0x0000000d"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -146,7 +150,8 @@
       "backfilled": false,
       "raw": [
         "4,4005,20880000,-;NVRM: Xid (PCI:0000:9b:00): 45, pid=4200, name=cuda-app, channel 0x0000000e"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -170,7 +175,8 @@
       "backfilled": false,
       "raw": [
         "4,4006,21050000,-;NVRM: Xid (PCI:0000:bb:00): 45, pid=4200, name=cuda-app, channel 0x0000000f"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -194,7 +200,8 @@
       "backfilled": false,
       "raw": [
         "4,4007,21220000,-;NVRM: Xid (PCI:0000:cb:00): 45, pid=4200, name=cuda-app, channel 0x00000010"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -218,7 +225,8 @@
       "backfilled": false,
       "raw": [
         "4,4008,21390000,-;NVRM: Xid (PCI:0000:db:00): 45, pid=4200, name=cuda-app, channel 0x00000011"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -242,7 +250,8 @@
       "backfilled": false,
       "raw": [
         "4,4009,21560000,-;NVRM: Xid (PCI:0000:19:00): 45, pid=4100, name=python, channel 0x00000012"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -266,7 +275,8 @@
       "backfilled": false,
       "raw": [
         "4,4010,21730000,-;NVRM: Xid (PCI:0000:3b:00): 45, pid=4100, name=python, channel 0x00000013"
-      ]
+      ],
+      "class": "application"
     },
     {
       "kind": {
@@ -290,7 +300,8 @@
       "backfilled": false,
       "raw": [
         "4,4011,29730000,-;NVRM: Xid (PCI:0000:4c:00): 154, GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)"
-      ]
+      ],
+      "class": "hardware"
     }
   ],
   "windows": {

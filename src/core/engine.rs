@@ -2,9 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use crate::actors::supervisor::ACTOR_EXITED_DETAIL;
 use crate::bundle::{BundleUpdate, BundleWriter};
+use crate::classify::policy::NVML_UNKNOWN_XID;
 use crate::classify::{
-    Bdf, Classified, QuarantineScope, Role, Severity, TriggerKind, Vendor, classify, policy_for,
+    Bdf, Classified, FaultClass, Policy, QuarantineScope, RecoveryAction, Role, Severity,
+    TriggerKind, Vendor, classify, parse_recovery_action, policy_for, refine_recovery_action,
 };
 use crate::clock::Stamp;
 use crate::config::Config;
@@ -21,6 +24,7 @@ use crate::scan::devices::DevClass;
 use crate::scan::nvidia::NvidiaTable;
 use crate::scan::proc::{GpuRef, ProcSnapshot};
 use crate::scan::ras::{RasReading, ras_deltas};
+use crate::scan::telemetry::GpuTelemetry;
 use crate::schema::SCHEMA_VERSION;
 use crate::schema::v1::{
     Attribution, Collection, Incident, IncidentStatus, NodeInfo, QuarantineRec, RedactionCount,
@@ -36,7 +40,10 @@ const PARSE_ERROR_DETAIL_MAX: usize = 256;
 const MAX_RECENT_TRIGGERS: usize = 256;
 const ENRICH_WINDOW_RECORDS: u64 = 3;
 const US: u64 = 1_000_000;
+const BACKFILL_QUARANTINE_MAX_AGE_US: u64 = 900 * US;
 const SOURCE_KMSG: &str = "kmsg";
+pub const SOURCE_OK: &str = "ok";
+const KMSG_POST_TRUNCATED: &str = "kmsg-tail-after-open";
 const SOURCE_NVML: &str = "nvml";
 
 #[derive(Clone, Debug)]
@@ -57,11 +64,32 @@ pub struct PmsgState {
     pub warnings: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Handling {
+    scope: QuarantineScope,
+    class: FaultClass,
+    time_us: u64,
+}
+
 struct Submission {
     rec: TriggerRec,
     vendor: Vendor,
-    scope: QuarantineScope,
+    handling: Handling,
     attachment: Option<DevcdDump>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineCounters {
+    pub suppressed: BTreeMap<FaultClass, u64>,
+    pub followups: u64,
+}
+
+struct SuppressedBatch {
+    first_at: Stamp,
+    last_at: Stamp,
+    count: u64,
+    class: FaultClass,
+    trigger: serde_json::Value,
 }
 
 struct RecentTrigger {
@@ -106,10 +134,12 @@ struct OpenState {
     backfilled: bool,
     dirty: bool,
     write_failed: bool,
+    tail_pre: Vec<String>,
+    tail_post: Vec<String>,
 }
 
 impl OpenState {
-    fn absorb(&mut self, dump: DevcdDump) {
+    fn absorb(&mut self, dump: DevcdDump, cap: u64) {
         let collection = &mut self.incident.collection;
         if dump.truncated {
             push_unique(
@@ -121,6 +151,26 @@ impl OpenState {
             push_unique(
                 &mut collection.errors,
                 format!("devcd {}: {error}", dump.name),
+            );
+            return;
+        }
+        let held: u64 = self
+            .attachments
+            .iter()
+            .filter(|a| a.name != dump.name)
+            .map(|a| a.data.len() as u64)
+            .sum();
+        if held.saturating_add(dump.data.len() as u64) > cap {
+            push_unique(
+                &mut collection.truncated,
+                format!("attachment:{}", dump.name),
+            );
+            push_unique(
+                &mut collection.errors,
+                format!(
+                    "devcd {}: dropped, attachments would pass {cap} bytes",
+                    dump.name
+                ),
             );
             return;
         }
@@ -147,6 +197,7 @@ pub struct Engine {
     procs: Option<(Stamp, ProcSnapshot)>,
     nvidia: Option<(Stamp, NvidiaTable)>,
     ras: Option<(Stamp, RasReading)>,
+    telemetry: Option<(Stamp, Vec<GpuTelemetry>)>,
     ras_baseline: RasReading,
     known: BTreeMap<Bdf, Vendor>,
     upstream: BTreeMap<Bdf, Vec<Bdf>>,
@@ -160,7 +211,8 @@ pub struct Engine {
     dropped_total: u64,
     last_dropped_at: Option<Stamp>,
     pending_followups: BTreeMap<String, PendingFollowups>,
-    pending_suppressed: Vec<serde_json::Value>,
+    pending_suppressed: BTreeMap<(Option<String>, String, Option<String>), SuppressedBatch>,
+    counters: EngineCounters,
     followup_lines: BTreeMap<String, u64>,
     waiting_dumps: Vec<WaitingDump>,
     recent: Vec<RecentTrigger>,
@@ -216,6 +268,7 @@ impl Engine {
             procs: None,
             nvidia: None,
             ras: None,
+            telemetry: None,
             ras_baseline: RasReading::default(),
             known,
             upstream,
@@ -229,7 +282,8 @@ impl Engine {
             dropped_total: 0,
             last_dropped_at: None,
             pending_followups: BTreeMap::new(),
-            pending_suppressed: Vec::new(),
+            pending_suppressed: BTreeMap::new(),
+            counters: EngineCounters::default(),
             followup_lines: BTreeMap::new(),
             waiting_dumps: Vec::new(),
             recent: Vec::new(),
@@ -276,6 +330,14 @@ impl Engine {
 
     pub fn bundle_write_failures(&self) -> u64 {
         self.bundle_write_failures
+    }
+
+    pub fn counters(&self) -> EngineCounters {
+        self.counters.clone()
+    }
+
+    pub fn known_gpus(&self) -> Vec<String> {
+        self.known.keys().map(|b| b.as_str().to_string()).collect()
     }
 
     pub fn warnings(&self) -> Vec<Warning> {
@@ -399,6 +461,9 @@ impl Engine {
                 self.nvidia = Some((at, table));
                 self.recheck_dumps(at);
             }
+            Event::Telemetry(samples) => {
+                self.telemetry = Some((at, samples));
+            }
             Event::Ras(reading) => {
                 self.on_ras(at, reading);
                 self.recheck_dumps(at);
@@ -406,6 +471,15 @@ impl Engine {
             Event::Devcd(dump) => self.on_devcd(at, dump),
             Event::Nvml(event) => self.on_nvml(at, event),
             Event::Stall(stall) => self.on_stall(at, stall),
+            Event::SourceState(state) if state.state == SOURCE_OK => {
+                self.sources.remove(&state.name);
+            }
+            Event::SourceState(state)
+                if state
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(ACTOR_EXITED_DETAIL))
+                    && self.sources.contains_key(&state.name) => {}
             Event::SourceState(state) => {
                 self.sources.insert(state.name.clone(), state);
             }
@@ -428,10 +502,10 @@ impl Engine {
         {
             self.learn_gpu(gpu, classified.vendor);
         }
-        let policy = policy_for(&classified.kind, &self.cfg.policy);
+        let policy = self.kmsg_policy(&rec, &classified);
         match policy.role {
             Role::Trigger if policy.severity == Severity::Trigger => {
-                self.kmsg_trigger(at, &rec, classified, policy.quarantine);
+                self.kmsg_trigger(at, &rec, classified, policy);
             }
             Role::Trigger | Role::Ignore => self.note_warned(classified.gpu.as_ref()),
             Role::Enrichment => self.enrich(at, &rec, &classified),
@@ -443,13 +517,45 @@ impl Engine {
         }
     }
 
+    fn kmsg_policy(&mut self, rec: &KmsgRecord, classified: &Classified) -> Policy {
+        let mut policy = policy_for(&classified.kind, &self.cfg.policy);
+        let TriggerKind::NvidiaXid { code, .. } = &classified.kind else {
+            return policy;
+        };
+        if *code != crate::classify::policy::RECOVERY_ACTION_XID {
+            return policy;
+        }
+        policy = refine_recovery_action(policy, &rec.message, &self.cfg.policy);
+        if parse_recovery_action(&rec.message) == Some(RecoveryAction::None)
+            && let Some(gpu) = &classified.gpu
+        {
+            self.quarantine.lift_recovery(gpu);
+        }
+        policy
+    }
+
     fn kmsg_trigger(
         &mut self,
         at: Stamp,
         rec: &KmsgRecord,
         classified: Classified,
-        scope: QuarantineScope,
+        policy: Policy,
     ) {
+        let mut scope = policy.quarantine;
+        let clock_us = if rec.backfilled {
+            rec.ts_usec
+        } else {
+            at.mono_us
+        };
+        if rec.backfilled && at.mono_us.saturating_sub(rec.ts_usec) > BACKFILL_QUARANTINE_MAX_AGE_US
+        {
+            scope = QuarantineScope::None;
+        }
+        let handling = Handling {
+            scope,
+            class: policy.class,
+            time_us: clock_us,
+        };
         let mut gpus = vec![classified.gpu.clone()];
         if matches!(classified.kind, TriggerKind::PcieAer { .. }) {
             let source = aer_source(&rec.message);
@@ -502,9 +608,10 @@ impl Engine {
                 received_at: at,
                 event_time_us: rec.ts_usec,
                 backfilled: rec.backfilled,
-                raw: vec![rec.raw.trim_end().to_string()],
+                raw: vec![self.redactor.redact_path(rec.raw.trim_end()).0],
+                class: Some(handling.class),
             };
-            self.dispatch_trigger(at, trigger, classified.vendor, scope, None);
+            self.dispatch_trigger(at, trigger, classified.vendor, handling, None);
         }
     }
 
@@ -526,7 +633,7 @@ impl Engine {
         let Some(pending) = self.pending_timeout.take() else {
             return;
         };
-        let line = rec.raw.trim_end().to_string();
+        let line = self.redactor.redact_path(rec.raw.trim_end()).0;
         let Some(state) = self
             .open
             .as_mut()
@@ -552,6 +659,7 @@ impl Engine {
             event_time_us: rec.ts_usec,
             backfilled: rec.backfilled,
             raw: vec![line],
+            class: None,
         };
         if state.incident.triggers.len() < MAX_TRIGGERS_PER_INCIDENT {
             state.incident.triggers.push(info);
@@ -574,6 +682,13 @@ impl Engine {
             TriggerKind::NvmlXid { code } => Some(*code),
             _ => None,
         };
+        if code == Some(NVML_UNKNOWN_XID) {
+            self.warn(
+                "nvml_xid_unknown",
+                "NVML reported a critical Xid event without a numeric code".to_string(),
+                at,
+            );
+        }
         let trigger = TriggerRec {
             raw: vec![format!("nvml {}", kind_name(&event.kind))],
             kind: event.kind,
@@ -585,8 +700,14 @@ impl Engine {
             received_at: at,
             event_time_us: at.mono_us,
             backfilled: false,
+            class: Some(policy.class),
         };
-        self.dispatch_trigger(at, trigger, Vendor::Nvidia, policy.quarantine, None);
+        let handling = Handling {
+            scope: policy.quarantine,
+            class: policy.class,
+            time_us: at.mono_us,
+        };
+        self.dispatch_trigger(at, trigger, Vendor::Nvidia, handling, None);
     }
 
     fn on_ras(&mut self, at: Stamp, reading: RasReading) {
@@ -628,8 +749,14 @@ impl Engine {
                 event_time_us: at.mono_us,
                 backfilled: false,
                 raw: vec![format!("{}/{} ue +{ue_delta}", block.card, block.block)],
+                class: Some(policy.class),
             };
-            self.dispatch_trigger(at, trigger, Vendor::Amd, policy.quarantine, None);
+            let handling = Handling {
+                scope: policy.quarantine,
+                class: policy.class,
+                time_us: at.mono_us,
+            };
+            self.dispatch_trigger(at, trigger, Vendor::Amd, handling, None);
         }
     }
 
@@ -699,8 +826,14 @@ impl Engine {
             event_time_us: at.mono_us,
             backfilled: false,
             raw: vec![format!("devcoredump {}", dump.name)],
+            class: Some(policy.class),
         };
-        self.dispatch_trigger(at, trigger, Vendor::Unknown, policy.quarantine, Some(dump));
+        let handling = Handling {
+            scope: policy.quarantine,
+            class: policy.class,
+            time_us: at.mono_us,
+        };
+        self.dispatch_trigger(at, trigger, Vendor::Unknown, handling, Some(dump));
     }
 
     fn on_stall(&mut self, at: Stamp, stall: StallRecord) {
@@ -741,6 +874,7 @@ impl Engine {
         self.recheck_dumps(at);
         self.retry_unwritten(at);
         let period_ms = self.cfg.period_ms;
+        let telemetry_ms = self.cfg.telemetry_period_ms.max(period_ms);
         let entry = RingEntry {
             seq: self.tick_seq,
             at,
@@ -748,6 +882,7 @@ impl Engine {
             procs: part_of(&self.procs, at, period_ms),
             nvidia: part_of(&self.nvidia, at, period_ms),
             ras: part_of(&self.ras, at, period_ms),
+            telemetry: part_of(&self.telemetry, at, telemetry_ms),
         };
         if let Some(state) = &mut self.open
             && !state.backfilled
@@ -776,7 +911,7 @@ impl Engine {
         at: Stamp,
         rec: TriggerRec,
         vendor: Vendor,
-        scope: QuarantineScope,
+        handling: Handling,
         attachment: Option<DevcdDump>,
     ) {
         if attachment.is_none() && self.try_merge(at, &rec) {
@@ -787,7 +922,7 @@ impl Engine {
             Submission {
                 rec: rec.clone(),
                 vendor,
-                scope,
+                handling,
                 attachment,
             },
         );
@@ -878,10 +1013,11 @@ impl Engine {
             None => format!("x{}", at.mono_us / 1000),
         };
         let incoming = Incoming {
-            event_time_us: sub.rec.event_time_us,
+            event_time_us: sub.handling.time_us,
             key,
             backfilled: sub.rec.backfilled,
             seq_hint,
+            class: sub.handling.class,
         };
         let writer = &self.writer;
         let actions = self
@@ -891,7 +1027,7 @@ impl Engine {
     }
 
     fn add_quarantine(&self, at: Stamp, sub: &Submission, action: &Action) {
-        if sub.scope == QuarantineScope::None {
+        if sub.handling.scope == QuarantineScope::None {
             return;
         }
         let joined = match action {
@@ -902,7 +1038,7 @@ impl Engine {
             }
             _ => None,
         };
-        let incident = if sub.scope == QuarantineScope::Incident {
+        let incident = if sub.handling.scope == QuarantineScope::Incident {
             if joined.is_none() {
                 return;
             }
@@ -925,7 +1061,7 @@ impl Engine {
                 Target::Gpu(bdf),
                 QEntry {
                     reason: kind_name(&sub.rec.kind),
-                    scope: sub.scope,
+                    scope: sub.handling.scope,
                     since: at,
                     incident: incident.clone(),
                 },
@@ -1000,6 +1136,7 @@ impl Engine {
             return Placement::Dropped;
         }
         let backfilled = sub.rec.backfilled;
+        let attachment_cap = self.cfg.max_bundle_bytes;
         let pre = self.ring.entries();
         let mut ring_redactions = BTreeMap::new();
         let ring: Vec<RingEntry> = pre
@@ -1044,9 +1181,11 @@ impl Engine {
             backfilled,
             dirty: false,
             write_failed: false,
+            tail_pre: self.kmsg_tail.iter().cloned().collect(),
+            tail_post: Vec::new(),
         };
         if let Some(dump) = sub.attachment {
-            state.absorb(dump);
+            state.absorb(dump, attachment_cap);
         }
         self.open = Some(state);
         self.write_open();
@@ -1063,13 +1202,14 @@ impl Engine {
             self.note_dropped_attachment(at, sub.attachment.as_ref());
             return Placement::Dropped;
         }
+        let attachment_cap = self.cfg.max_bundle_bytes;
         let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) else {
             return self.suppress(at, Some(id), &sub.rec, sub.attachment.as_ref());
         };
         if state.incident.triggers.len() >= MAX_TRIGGERS_PER_INCIDENT {
             state.incident.collection.triggers_dropped += 1;
             if let Some(dump) = sub.attachment {
-                state.absorb(dump);
+                state.absorb(dump, attachment_cap);
             }
             state.dirty = true;
             return self.followup(at, &id, &sub.rec, None);
@@ -1077,7 +1217,7 @@ impl Engine {
         state.incident.triggers.push(sub.rec);
         let index = state.incident.triggers.len() - 1;
         if let Some(dump) = sub.attachment {
-            state.absorb(dump);
+            state.absorb(dump, attachment_cap);
         }
         state.dirty = true;
         Placement::Incident(id, index)
@@ -1091,6 +1231,7 @@ impl Engine {
         attachment: Option<&DevcdDump>,
     ) -> Placement {
         self.note_dropped_attachment(at, attachment);
+        self.counters.followups += 1;
         let max = self.cfg.max_followups;
         let pending = self
             .pending_followups
@@ -1141,7 +1282,29 @@ impl Engine {
                 self.warn("followup_counter_failed", format!("{id}: {e}"), at);
             }
         }
-        let lines = std::mem::take(&mut self.pending_suppressed);
+        let batches = std::mem::take(&mut self.pending_suppressed);
+        let mut lines = Vec::with_capacity(batches.len());
+        for ((gpu, kind, incident), batch) in batches {
+            if batch.class == FaultClass::Hardware {
+                self.warn(
+                    "hardware_trigger_suppressed",
+                    format!(
+                        "{kind} on {} suppressed {} time(s), see suppressed.jsonl",
+                        gpu.as_deref().unwrap_or("unknown"),
+                        batch.count
+                    ),
+                    at,
+                );
+            }
+            lines.push(serde_json::json!({
+                "at": batch.first_at,
+                "last_at": batch.last_at,
+                "count": batch.count,
+                "class": batch.class,
+                "incident": incident,
+                "trigger": batch.trigger,
+            }));
+        }
         if let Err(e) = self.writer.append_suppressed(&lines) {
             self.warn("suppressed_write_failed", e.to_string(), at);
         }
@@ -1171,8 +1334,28 @@ impl Engine {
         attachment: Option<&DevcdDump>,
     ) -> Placement {
         self.note_dropped_attachment(at, attachment);
+        let class = rec
+            .class
+            .unwrap_or_else(|| policy_for(&rec.kind, &self.cfg.policy).class);
+        *self.counters.suppressed.entry(class).or_insert(0) += 1;
+        let key = (
+            rec.gpu_bdf.as_ref().map(|b| b.as_str().to_string()),
+            kind_name(&rec.kind),
+            joined.clone(),
+        );
         self.pending_suppressed
-            .push(serde_json::json!({ "at": at, "incident": joined, "trigger": rec }));
+            .entry(key)
+            .and_modify(|batch| {
+                batch.count += 1;
+                batch.last_at = at;
+            })
+            .or_insert_with(|| SuppressedBatch {
+                first_at: at,
+                last_at: at,
+                count: 1,
+                class,
+                trigger: serde_json::json!(rec),
+            });
         Placement::Suppressed(joined)
     }
 
@@ -1321,7 +1504,12 @@ impl Engine {
             }
             self.bundle_writes += 1;
         }
-        let tail: Vec<String> = self.kmsg_tail.iter().cloned().collect();
+        let tail: Vec<String> = state
+            .tail_pre
+            .iter()
+            .chain(state.tail_post.iter())
+            .cloned()
+            .collect();
         let written = self.writer.write(&BundleUpdate {
             incident: &state.incident,
             ring: &state.ring,
@@ -1399,7 +1587,26 @@ impl Engine {
         if self.cfg.kmsg_tail_records == 0 {
             return;
         }
-        self.kmsg_tail.push_back(raw.to_string());
+        let (line, _) = self.redactor.redact_path(raw);
+        if let Some(state) = self.open.as_mut() {
+            if state.tail_post.len() < self.cfg.kmsg_tail_records {
+                state.tail_post.push(line.clone());
+            } else if !state
+                .incident
+                .collection
+                .truncated
+                .iter()
+                .any(|t| t == KMSG_POST_TRUNCATED)
+            {
+                state
+                    .incident
+                    .collection
+                    .truncated
+                    .push(KMSG_POST_TRUNCATED.to_string());
+                state.dirty = true;
+            }
+        }
+        self.kmsg_tail.push_back(line);
         while self.kmsg_tail.len() > self.cfg.kmsg_tail_records {
             self.kmsg_tail.pop_front();
         }
@@ -2785,6 +2992,36 @@ mod tests {
     }
 
     #[test]
+    fn gpu_telemetry_lands_in_the_ring_and_a_failed_field_keeps_the_bundle() {
+        use crate::scan::telemetry::GpuTelemetry;
+        let mut h = H::new();
+        let mut sample = GpuTelemetry {
+            bdf: NV.to_string(),
+            temperature_c: Some(66),
+            ..GpuTelemetry::default()
+        };
+        sample
+            .errors
+            .insert("ecc".to_string(), "not supported".to_string());
+        h.send(Event::Telemetry(vec![sample]));
+        h.ticks(2);
+        h.xid(NV_XID, 79);
+        h.ticks(2);
+        let id = h.only().incident_id;
+        let ring = h.ring(&id);
+        let with = ring
+            .iter()
+            .find(|l| l.get("telemetry").is_some())
+            .expect("a ring entry carries telemetry");
+        assert_eq!(with["telemetry"]["state"], json!("fresh"));
+        assert_eq!(with["telemetry"]["data"][0]["temperature_c"], json!(66));
+        assert_eq!(
+            with["telemetry"]["data"][0]["errors"]["ecc"],
+            json!("not supported")
+        );
+    }
+
+    #[test]
     fn pmsg_state_reports_gpu_states() {
         let mut h = H::new();
         h.send(Event::Nvidia(nvidia_table(&[NV, NV2])));
@@ -3309,19 +3546,20 @@ mod tests {
             ..Config::default()
         };
         let mut h = H::with(cfg);
-        h.xid(NV_XID, 79);
+        h.xid(NV_XID, 45);
         h.ticks(2);
         h.clock.advance_ms(20_000);
-        h.xid(NV2_XID, 79);
+        h.xid(NV2_XID, 45);
         h.clock.advance_ms(1000);
-        h.nvml_xid(NV2, 79);
+        h.nvml_xid(NV2, 45);
         h.tick();
         assert_eq!(h.ids().len(), 1);
         let lines = json_lines(&fs::read_to_string(h.dir().join("suppressed.jsonl")).unwrap());
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["count"], json!(2));
+        assert_eq!(lines[0]["class"], json!("application"));
         assert_eq!(lines[0]["trigger"]["source"], json!(["kmsg"]));
-        assert_eq!(lines[1]["trigger"]["source"], json!(["nvml"]));
-        assert_eq!(lines[1]["trigger"]["gpu_bdf"], NV2);
+        assert_eq!(lines[0]["trigger"]["gpu_bdf"], NV2);
     }
 
     #[test]
@@ -3523,15 +3761,92 @@ mod tests {
             ..Config::default()
         };
         let mut h = H::with(cfg);
-        h.xid(NV_XID, 79);
+        h.xid(NV_XID, 45);
         h.ticks(2);
         h.clock.advance_ms(20_000);
-        h.xid(NV2_XID, 79);
-        h.xid("0000:97:00", 79);
+        h.xid(NV2_XID, 45);
+        h.xid("0000:97:00", 45);
         let path = h.dir().join("suppressed.jsonl");
         assert!(!path.exists());
         h.tick();
-        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("\"class\":\"application\""), "{text}");
+    }
+
+    #[test]
+    fn a_hardware_trigger_opens_an_incident_after_the_application_budget_is_spent() {
+        let cfg = Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        h.xid(NV_XID, 45);
+        h.ticks(2);
+        h.clock.advance_ms(20_000);
+        h.xid(NV2_XID, 79);
+        h.ticks(2);
+        assert_eq!(h.ids().len(), 2);
+        assert!(!h.dir().join("suppressed.jsonl").exists());
+        assert_eq!(h.engine.counters().suppressed.len(), 0);
+    }
+
+    #[test]
+    fn a_repeated_hardware_storm_never_hits_the_cap() {
+        let cfg = Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        for i in 0..4 {
+            h.xid(NV_XID, 79);
+            h.ticks(2);
+            h.clock.advance_ms(40_000);
+            h.xid(NV2_XID, 79);
+            h.ticks(2);
+            h.clock.advance_ms(40_000 + i);
+        }
+        assert!(!h.dir().join("suppressed.jsonl").exists());
+        assert!(!h.ids().is_empty());
+    }
+
+    #[test]
+    fn a_kernel_clock_that_runs_far_ahead_of_the_monotonic_clock_does_not_split_a_storm() {
+        let mut h = H::new();
+        let skew_us = 3_600_000_000u64;
+        for _ in 0..30 {
+            h.seq += 1;
+            let raw = format!(
+                "4,{},{},-;NVRM: Xid (PCI:{NV_XID}): 45, drifted",
+                h.seq,
+                h.clock.now().mono_us + skew_us
+            );
+            let rec = parse_record(&raw).unwrap();
+            h.send(Event::Kmsg(rec));
+            h.clock.advance_ms(1000);
+        }
+        h.ticks(2);
+        assert_eq!(h.ids().len(), 1);
+        assert!(!h.dir().join("suppressed.jsonl").exists());
+    }
+
+    #[test]
+    fn a_kernel_clock_that_runs_behind_the_monotonic_clock_does_not_reopen_incidents() {
+        let mut h = H::new();
+        h.clock.advance_ms(2_000_000);
+        for _ in 0..30 {
+            h.seq += 1;
+            let raw = format!(
+                "4,{},{},-;NVRM: Xid (PCI:{NV_XID}): 45, drifted",
+                h.seq,
+                h.clock.now().mono_us.saturating_sub(1_500_000_000)
+            );
+            let rec = parse_record(&raw).unwrap();
+            h.send(Event::Kmsg(rec));
+            h.clock.advance_ms(1000);
+        }
+        h.ticks(2);
+        assert_eq!(h.ids().len(), 1);
     }
 
     #[test]

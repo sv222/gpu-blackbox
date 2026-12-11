@@ -24,6 +24,21 @@
       "path": "/usr/local/bin/gpu-blackbox",
       "args": [
         "npd-check",
+        "--class",
+        "hardware",
+        "--state-dir",
+        "/var/lib/gpu-blackbox"
+      ],
+      "timeout": "10s"
+    },
+    {
+      "type": "temporary",
+      "reason": "GPUApplicationFault",
+      "path": "/usr/local/bin/gpu-blackbox",
+      "args": [
+        "npd-check",
+        "--class",
+        "application",
         "--state-dir",
         "/var/lib/gpu-blackbox"
       ],

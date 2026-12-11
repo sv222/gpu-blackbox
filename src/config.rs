@@ -66,6 +66,8 @@ pub struct Config {
     pub redact_home: bool,
     pub redact_extra: Vec<String>,
     pub nvml_lib: Option<PathBuf>,
+    pub telemetry: bool,
+    pub telemetry_period_ms: u64,
     pub kmsg_path: PathBuf,
     pub pmsg_path: PathBuf,
     pub stall_factor: u64,
@@ -107,6 +109,8 @@ impl Default for Config {
             redact_home: true,
             redact_extra: Vec::new(),
             nvml_lib: None,
+            telemetry: true,
+            telemetry_period_ms: 5000,
             kmsg_path: PathBuf::from("/dev/kmsg"),
             pmsg_path: PathBuf::from("/dev/pmsg0"),
             stall_factor: 3,
@@ -166,6 +170,11 @@ impl Config {
                     "{name} must be at most {MAX_WINDOW_SECONDS}, got {value}"
                 )));
             }
+        }
+        if self.telemetry_period_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "telemetry_period_ms must be above 0".into(),
+            ));
         }
         if self.period_ms == 0 {
             return Err(ConfigError::Invalid("period_ms must be above 0".into()));
@@ -279,17 +288,18 @@ mod tests {
         let mut expected = PolicyConfig::default().xid_quarantine;
         expected.insert(79, QuarantineScope::Incident);
         assert_eq!(c.policy.xid_quarantine, expected);
-        assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::Boot);
+        assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::None);
+        assert_eq!(c.policy.xid_quarantine[&119], QuarantineScope::Boot);
         assert_eq!(c.policy.xid_quarantine[&95], QuarantineScope::Incident);
         assert_eq!(c.policy.trigger_xids, PolicyConfig::default().trigger_xids);
     }
 
     #[test]
     fn toml_policy_override_can_add_a_code_and_set_none() {
-        let c = Config::from_toml_str("[policy.xid_quarantine]\n999 = \"boot\"\n154 = \"none\"\n")
+        let c = Config::from_toml_str("[policy.xid_quarantine]\n999 = \"boot\"\n95 = \"none\"\n")
             .unwrap();
         assert_eq!(c.policy.xid_quarantine[&999], QuarantineScope::Boot);
-        assert_eq!(c.policy.xid_quarantine[&154], QuarantineScope::None);
+        assert_eq!(c.policy.xid_quarantine[&95], QuarantineScope::None);
         assert_eq!(c.policy.xid_quarantine[&79], QuarantineScope::Boot);
     }
 
@@ -309,7 +319,7 @@ mod tests {
             .quarantine
         };
         assert_eq!(quarantine(79), QuarantineScope::Incident);
-        assert_eq!(quarantine(154), QuarantineScope::Boot);
+        assert_eq!(quarantine(119), QuarantineScope::Boot);
         assert_eq!(quarantine(95), QuarantineScope::Incident);
     }
 
@@ -343,6 +353,27 @@ mod tests {
     }
 
     #[test]
+    fn toml_policy_extra_trigger_codes_extend_the_default_set() {
+        let c = Config::from_toml_str("[policy]\ntrigger_xids_extra = [109, 110]\n").unwrap();
+        assert!(c.policy.is_trigger_xid(109));
+        assert!(c.policy.is_trigger_xid(79));
+        assert_eq!(c.policy.trigger_xids, PolicyConfig::default().trigger_xids);
+    }
+
+    #[test]
+    fn toml_policy_application_codes_replace_the_default_application_set() {
+        let c = Config::from_toml_str("[policy]\napplication_xids = [13, 68]\n").unwrap();
+        assert_eq!(
+            c.policy.xid_class(68),
+            crate::classify::FaultClass::Application
+        );
+        assert_eq!(
+            c.policy.xid_class(31),
+            crate::classify::FaultClass::Hardware
+        );
+    }
+
+    #[test]
     fn toml_policy_bad_scope_is_error() {
         assert!(Config::from_toml_str("[policy.xid_quarantine]\n79 = \"never\"\n").is_err());
     }
@@ -355,7 +386,7 @@ mod tests {
 
     #[test]
     fn config_hash_is_stable() {
-        assert_eq!(Config::default().hash(), "53055163f1321d86");
+        assert_eq!(Config::default().hash(), "7ccd7a163d0e2254");
     }
 
     #[test]

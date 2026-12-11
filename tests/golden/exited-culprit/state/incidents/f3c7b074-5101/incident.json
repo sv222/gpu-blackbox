@@ -50,7 +50,8 @@
       "backfilled": false,
       "raw": [
         "4,5101,21998120,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."
-      ]
+      ],
+      "class": "hardware"
     }
   ],
   "windows": {

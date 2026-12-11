@@ -731,17 +731,25 @@ fn metrics_textfile_is_written_every_tick_and_counts_the_incident() {
     node.wait_ready(None);
     let text = metrics_text(&prom);
     assert!(text.contains("gpu_blackbox_incident_open 0\n"), "{text}");
-    assert!(!text.contains("gpu_blackbox_incidents_total"), "{text}");
+    assert!(
+        text.contains(
+            "gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\",class=\"hardware\"} 0\n"
+        ),
+        "{text}"
+    );
     node.send(4, XID79);
     wait_until("the incident counter", Duration::from_secs(20), || {
-        metrics_text(&prom)
-            .contains("gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\"} 1\n")
+        metrics_text(&prom).contains(
+            "gpu_blackbox_incidents_total{kind=\"nvidia_xid\",code=\"79\",class=\"hardware\"} 1\n",
+        )
     });
     let text = metrics_text(&prom);
     assert!(text.contains("gpu_blackbox_quarantined_gpus 1\n"), "{text}");
     let stamped: u64 = text
         .lines()
-        .find_map(|l| l.strip_prefix("gpu_blackbox_last_incident_timestamp_seconds "))
+        .find_map(|l| {
+            l.strip_prefix("gpu_blackbox_last_incident_timestamp_seconds{class=\"hardware\"} ")
+        })
         .unwrap_or_else(|| panic!("{text}"))
         .parse()
         .unwrap();

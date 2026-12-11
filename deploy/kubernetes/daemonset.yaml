@@ -78,6 +78,7 @@ spec:
             - /var/lib/gpu-blackbox
           securityContext:
             privileged: true
+            readOnlyRootFilesystem: true
           env:
             - name: NVIDIA_VISIBLE_DEVICES
               value: "all"
