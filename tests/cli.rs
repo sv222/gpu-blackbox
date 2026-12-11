@@ -577,6 +577,51 @@ fn path_errors_of_the_read_commands_have_a_next_step() {
 }
 
 #[test]
+fn write_and_delete_refusals_have_a_next_step() {
+    let scenario =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenarios/xid79-single");
+    let out = TempDir::new().unwrap();
+    let replayed = run(&["replay", path_arg(&scenario), "--out", path_arg(out.path())]);
+    assert_eq!(replayed.status.code(), Some(0), "{replayed:?}");
+    let bundle = fs::read_dir(out.path().join("state/incidents"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+
+    let report = run(&[
+        "report",
+        path_arg(&bundle),
+        "--out",
+        "/proc/gbb-missing/y.md",
+    ]);
+    assert_eq!(report.status.code(), Some(2), "{report:?}");
+    let message = stderr_of(&report);
+    assert!(message.contains("/proc/gbb-missing/y.md"), "{message}");
+    assert!(
+        message.contains("check that the directory exists and is writable"),
+        "{message}"
+    );
+
+    let foreign = TempDir::new().unwrap();
+    fs::create_dir(foreign.path().join("state")).unwrap();
+    let refused = run(&[
+        "replay",
+        path_arg(&scenario),
+        "--out",
+        path_arg(foreign.path()),
+    ]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let message = stderr_of(&refused);
+    assert!(message.contains("refusing to delete"), "{message}");
+    assert!(
+        message.contains("pass an empty directory or one made by replay"),
+        "{message}"
+    );
+}
+
+#[test]
 fn a_bad_redact_extra_names_the_key() {
     let cfg_dir = TempDir::new().unwrap();
     let config = config_file(cfg_dir.path(), "redact_extra = [\"(\"]\n");

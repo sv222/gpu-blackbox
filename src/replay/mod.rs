@@ -358,7 +358,7 @@ fn prepare_out(out: &Path, state_dir: &Path, access_path: &Path) -> Result<(), R
     let existing = state_dir.exists() || access_path.exists();
     if existing && !marker.is_file() {
         return Err(ReplayError::Invalid(format!(
-            "{} has earlier output that this runner did not create (no {MARKER_FILE}), refusing to delete it",
+            "{} has earlier output that this runner did not create (no {MARKER_FILE}), refusing to delete it; pass an empty directory or one made by replay",
             out.display()
         )));
     }
