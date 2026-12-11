@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
 ARG TARGETARCH
 ARG BUILDARCH
 ARG CARGO_BUILD_JOBS
@@ -24,17 +24,22 @@ COPY crates ./crates
 COPY src ./src
 RUN set -eu; \
     triple="$(cat /triple)"; \
+    RUSTFLAGS="--remap-path-prefix=/src=. --remap-path-prefix=$CARGO_HOME=/cargo" \
     cargo build --release --locked --bin gpu-blackbox --target "$triple" \
       --config "target.$triple.linker='$(cat /linker)'"; \
     install -D "target/$triple/release/gpu-blackbox" /out/gpu-blackbox
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG VERSION=dev
+ARG REVISION=unknown
+ARG CREATED=unknown
 LABEL org.opencontainers.image.title="gpu-blackbox" \
       org.opencontainers.image.description="GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults." \
       org.opencontainers.image.source="https://github.com/sv222/gpu-blackbox" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
 COPY --from=build /out/gpu-blackbox /usr/local/bin/gpu-blackbox
 COPY tests/fixtures/scenarios /usr/share/gpu-blackbox/examples/scenarios
 ENTRYPOINT ["gpu-blackbox"]
