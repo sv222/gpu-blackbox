@@ -240,7 +240,15 @@ pub struct Exports {
 impl Exports {
     pub fn new(cfg: &Config, quarantine: Quarantine, hostname: &str) -> io::Result<Exports> {
         let textfile = match &cfg.metrics_textfile {
-            Some(path) => Some(TextfileWriter::spawn(path.clone())?),
+            Some(path) => {
+                if path.extension().is_none_or(|ext| ext != "prom") {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "metrics_textfile does not end in .prom, so the node_exporter textfile collector ignores it: rename it to end in .prom"
+                    );
+                }
+                Some(TextfileWriter::spawn(path.clone())?)
+            }
             None => None,
         };
         let hooks = HookRunner::new(
@@ -406,6 +414,23 @@ mod tests {
         let exports = Exports::new(&Config::default(), Quarantine::new(), "h").unwrap();
         assert!(exports.hooks.is_none());
         assert!(exports.textfile.is_none());
+    }
+
+    #[test]
+    fn a_textfile_without_the_prom_suffix_is_warned_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |name: &str| {
+            let cfg = Config {
+                metrics_textfile: Some(dir.path().join(name)),
+                ..Config::default()
+            };
+            crate::testlog::capture(|| Exports::new(&cfg, Quarantine::new(), "h").unwrap()).1
+        };
+        let log = build("metrics.txt");
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("metrics_textfile"), "{log}");
+        assert!(log.contains(".prom"), "{log}");
+        assert!(!build("gpu.prom").contains("WARN"));
     }
 
     #[test]

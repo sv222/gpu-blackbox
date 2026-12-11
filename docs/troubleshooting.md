@@ -8,7 +8,7 @@ Check the `kmsg` row of `doctor`. If it fails:
 
 | Message | Cause | Fix |
 |---|---|---|
-| `Operation not permitted` or `Permission denied` | The process has no `CAP_SYSLOG`, or `kernel.dmesg_restrict=1` blocks it | Run as root, or grant `CAP_SYSLOG`. In Kubernetes the default chart profile is `privileged` with the host `/dev/kmsg` mounted. A non-privileged container cannot open a hostPath `/dev/kmsg` (device cgroup), so use the device plugin setup of the restricted profile in [kubernetes.md](kubernetes.md) |
+| `Operation not permitted` or `Permission denied` | The process has no `CAP_SYSLOG`, or `kernel.dmesg_restrict=1` blocks it | Run as root, or grant `CAP_SYSLOG`. In Kubernetes the default chart profile is `privileged` with the host `/dev/kmsg` mounted. A non-privileged container cannot open a hostPath `/dev/kmsg` (device cgroup), so use the device plugin setup of the unprivileged profile in [kubernetes.md](kubernetes.md) |
 | `No such file or directory` | `kmsg_path` is wrong, or the device does not exist (some containers) | Set `kmsg_path` in the config, or mount `/dev/kmsg` from the host |
 
 Without the kernel log, only NVML events and RAS counters can trigger an incident. The metric `gpu_blackbox_source_up{source="kmsg"}` is 0 in that case.

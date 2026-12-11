@@ -22,7 +22,7 @@ kubectl -n gpu-blackbox get pods -o wide
 kubectl -n gpu-blackbox logs ds/gpu-blackbox
 ```
 
-The default profile is privileged, so the namespace must allow privileged pods. If your cluster enforces Pod Security Standards, label the namespace with `pod-security.kubernetes.io/enforce=privileged`. To avoid this, use the restricted profile in the section "Restricted profile" below.
+Both profiles need a namespace that allows privileged pods. If your cluster enforces Pod Security Standards, label the namespace with `pod-security.kubernetes.io/enforce=privileged`. The `unprivileged` profile (section "Unprivileged profile" below) does not remove this need: the pod still uses `hostPID` and hostPath volumes, which `baseline` refuses.
 
 To check what works on your nodes, run `doctor` once instead of the daemon:
 
@@ -80,7 +80,7 @@ The daemon is a node agent. It reads kernel and host state that a normal contain
 | `privileged: true` (default profile) | Reading `/proc/<pid>/fd` of other users' processes needs `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`. Reading the kernel log needs `CAP_SYSLOG`. These three are all the capabilities the daemon uses. The reason the default is still privileged: the device cgroup of a normal container does not allow the host `/dev/kmsg`, so `open` fails with `Operation not permitted` even with a hostPath mount and `CAP_SYSLOG`. Privileged mode lifts the device cgroup. A privileged container also sees the pstore device `/dev/pmsg0`, and no seccomp or AppArmor profile blocks ptrace. |
 | `readOnlyRootFilesystem: true` | The daemon writes only to the state dir (and the textfile dir if enabled). Both are mounted from the host. |
 | hostPath `/var/lib/gpu-blackbox` (read and write) | Bundles must survive a pod restart and a node reboot. This is the only path the daemon writes to. The kubelet creates the top directory with mode `0755`. The daemon creates everything inside it with mode `0700` (directories) and `0600` (files), so only root can read a bundle. |
-| hostPath `/dev/kmsg` (read only, `CharDevice`) | The kernel log is the main trigger source. Xid, AER, ring timeout and GPU hang lines come from there. A container has its own `/dev`, so the host device is mounted. Not used in the restricted profile, where a device plugin gives the device. |
+| hostPath `/dev/kmsg` (read only, `CharDevice`) | The kernel log is the main trigger source. Xid, AER, ring timeout and GPU hang lines come from there. A container has its own `/dev`, so the host device is mounted. Not used in the unprivileged profile, where a device plugin gives the device. |
 | hostPath `/sys` (read only) | The daemon reads `/sys/class/drm`, AMD RAS counters, `/sys/class/devcoredump` and the PCI tree. The container's own `/sys` view hides parts of them. |
 | ConfigMap at `/etc/gpu-blackbox` (read only) | Holds `config.toml`. It is not a host path. |
 | `runtimeClassName: nvidia`, `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=utility` | The NVIDIA runtime then mounts `libnvidia-ml.so` into the pod, so the daemon can load NVML. `utility` is the capability for NVML and `nvidia-smi`. |
@@ -89,9 +89,9 @@ The daemon is a node agent. It reads kernel and host state that a normal contain
 
 By default the daemon makes no network call and opens no listener. The pod has no `Service`, no probes and no ports. Read the pod logs to see its state.
 
-## Restricted profile
+## Unprivileged profile
 
-`--set securityContext.profile=restricted` removes privileged mode:
+`--set securityContext.profile=unprivileged` removes privileged mode only:
 
 - `privileged: false`, `allowPrivilegeEscalation: false`
 - capabilities: drop `ALL`, add `SYSLOG`, `SYS_PTRACE`, `DAC_READ_SEARCH`
@@ -99,17 +99,25 @@ By default the daemon makes no network call and opens no listener. The pod has n
 - `seccompProfile: RuntimeDefault`
 - `hostPID: true` stays, as in the table above
 
-A restricted pod cannot open a hostPath `/dev/kmsg` (see the table). The pod needs the device from a node device plugin that exposes `/dev/kmsg` as an extended resource, for example smarter-device-manager. Set the resource name:
+The profile does not make the pod admissible under Pod Security Standards `baseline`. In a `baseline` namespace the API server refuses the pod with `violates PodSecurity "baseline:latest": non-default capabilities (... "DAC_READ_SEARCH", "SYSLOG", "SYS_PTRACE" ...), host namespaces (hostPID=true), hostPath volumes (volumes "state", "sys")`. The daemon needs all three: the capabilities for `/proc/<pid>/fd` and the kernel log, `hostPID` to see the processes of other pods, and hostPath for the state dir and `/sys`. The only label that admits the pod, with either profile, is:
+
+```
+kubectl label namespace gpu-blackbox pod-security.kubernetes.io/enforce=privileged
+```
+
+The profile still helps: the container has no privileged mode, no extra device access, a seccomp profile and fewer capabilities than a privileged container.
+
+An unprivileged pod cannot open a hostPath `/dev/kmsg` (see the table). The pod needs the device from a node device plugin that exposes `/dev/kmsg` as an extended resource, for example smarter-device-manager. Set the resource name:
 
 ```
 helm upgrade --install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox \
-  --set securityContext.profile=restricted \
+  --set securityContext.profile=unprivileged \
   --set kmsgDevice.resourceName=smarter-devices/kmsg
 ```
 
 The chart adds the resource to `resources.limits` and does not mount the hostPath. The chart fails to render when `kmsgDevice.resourceName` is empty.
 
-If the AppArmor profile of your runtime blocks `ptrace` reads of other pods, set `--set securityContext.appArmorProfileType=Unconfined` (Kubernetes 1.30 or later). On Ubuntu with the Docker and containerd default profile the restricted profile read `/proc/<pid>/fd` of other containers without this setting.
+If the AppArmor profile of your runtime blocks `ptrace` reads of other pods, set `--set securityContext.appArmorProfileType=Unconfined` (Kubernetes 1.30 or later). On Ubuntu with the Docker and containerd default profile the unprivileged profile read `/proc/<pid>/fd` of other containers without this setting.
 
 The pod can write the state dir only when the host directory belongs to root, because the profile has no `CAP_DAC_OVERRIDE`. The kubelet creates the directory as root with mode 0755.
 

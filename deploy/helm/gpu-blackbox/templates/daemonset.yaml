@@ -1,3 +1,6 @@
+{{- if not (has .Values.securityContext.profile (list "privileged" "unprivileged")) }}
+{{- fail (printf "securityContext.profile must be privileged or unprivileged, got %q" .Values.securityContext.profile) }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -56,7 +59,7 @@ spec:
           args:
             {{- toYaml .Values.args | nindent 12 }}
           securityContext:
-            {{- if eq .Values.securityContext.profile "restricted" }}
+            {{- if eq .Values.securityContext.profile "unprivileged" }}
             privileged: false
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -86,8 +89,8 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- $resources := deepCopy (default (dict) .Values.resources) }}
-          {{- if eq .Values.securityContext.profile "restricted" }}
-          {{- $device := required "securityContext.profile=restricted needs kmsgDevice.resourceName, the extended resource that a node device plugin uses to give the pod /dev/kmsg" .Values.kmsgDevice.resourceName }}
+          {{- if eq .Values.securityContext.profile "unprivileged" }}
+          {{- $device := required "securityContext.profile=unprivileged needs kmsgDevice.resourceName, the extended resource that a node device plugin uses to give the pod /dev/kmsg" .Values.kmsgDevice.resourceName }}
           {{- $limits := default (dict) (get $resources "limits") }}
           {{- $_ := set $limits $device 1 }}
           {{- $_ := set $resources "limits" $limits }}
@@ -99,7 +102,7 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /var/lib/gpu-blackbox
-            {{- if ne .Values.securityContext.profile "restricted" }}
+            {{- if ne .Values.securityContext.profile "unprivileged" }}
             - name: kmsg
               mountPath: /dev/kmsg
               readOnly: true
@@ -119,7 +122,7 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
-        {{- if ne .Values.securityContext.profile "restricted" }}
+        {{- if ne .Values.securityContext.profile "unprivileged" }}
         - name: kmsg
           hostPath:
             path: /dev/kmsg

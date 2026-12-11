@@ -1,4 +1,5 @@
 use crate::bundle::create_private_file;
+use crate::safe_read::{FileRead, read_regular_capped};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -6,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CURSOR_FILE: &str = "kmsg-cursor.json";
+const CURSOR_CAP: u64 = 64 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -48,12 +50,25 @@ pub struct KmsgCursor {
 impl KmsgCursor {
     pub fn load_at_startup(state_dir: &Path) -> Option<KmsgCursor> {
         remove_stale_tmp_files(state_dir);
-        Self::load(state_dir)
+        let path = state_dir.join(CURSOR_FILE);
+        match read_regular_capped(&path, CURSOR_CAP) {
+            FileRead::Text(text) => serde_json::from_str(&text).ok(),
+            FileRead::Missing => None,
+            FileRead::Skipped => {
+                tracing::error!(
+                    path = %path.display(),
+                    "kmsg cursor is not a readable regular file, so the kernel log is read from the start: remove it or fix its type and mode"
+                );
+                None
+            }
+        }
     }
 
     pub fn load(state_dir: &Path) -> Option<KmsgCursor> {
-        let bytes = fs::read(state_dir.join(CURSOR_FILE)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        match read_regular_capped(&state_dir.join(CURSOR_FILE), CURSOR_CAP) {
+            FileRead::Text(text) => serde_json::from_str(&text).ok(),
+            FileRead::Missing | FileRead::Skipped => None,
+        }
     }
 
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
@@ -186,6 +201,58 @@ mod tests {
         assert_eq!(KmsgCursor::load(dir.path()), None);
         fs::write(dir.path().join(CURSOR_FILE), "not json").unwrap();
         assert_eq!(KmsgCursor::load(dir.path()), None);
+    }
+
+    fn fifo_at(dir: &Path) {
+        nix::unistd::mkfifo(
+            &dir.join(CURSOR_FILE),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+    }
+
+    fn within_seconds<R: Send + 'static>(
+        secs: u64,
+        run: impl FnOnce() -> R + Send + 'static,
+    ) -> Option<R> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_cursor_does_not_block_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        fifo_at(dir.path());
+        let path = dir.path().to_path_buf();
+        assert_eq!(
+            within_seconds(5, move || KmsgCursor::load(&path)),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_fifo_at_startup_is_logged_as_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fifo_at(dir.path());
+        let path = dir.path().to_path_buf();
+        let (loaded, log) = within_seconds(5, move || {
+            crate::testlog::capture(|| KmsgCursor::load_at_startup(&path))
+        })
+        .expect("load_at_startup blocked on the FIFO");
+        assert_eq!(loaded, None);
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains(CURSOR_FILE), "{log}");
+    }
+
+    #[test]
+    fn a_missing_cursor_at_startup_logs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (loaded, log) = crate::testlog::capture(|| KmsgCursor::load_at_startup(dir.path()));
+        assert_eq!(loaded, None);
+        assert!(log.is_empty(), "{log}");
     }
 
     #[test]

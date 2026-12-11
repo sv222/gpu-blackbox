@@ -286,9 +286,18 @@ fn run_report(
                 .truncate(true)
                 .mode(0o600)
                 .open(path)
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-            file.write_all(text.as_bytes())
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                .map_err(|e| {
+                    format!(
+                        "cannot write {}: {e}; check that the directory exists and is writable",
+                        path.display()
+                    )
+                })?;
+            file.write_all(text.as_bytes()).map_err(|e| {
+                format!(
+                    "cannot write {}: {e}; check that the disk has free space",
+                    path.display()
+                )
+            })?;
         }
         None => print!("{text}"),
     }
