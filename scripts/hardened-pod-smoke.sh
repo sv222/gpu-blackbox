@@ -15,7 +15,7 @@ trap cleanup EXIT
 docker run --rm -v "$STATE":/s alpine:3.20 sh -c 'chown 0:0 /s && chmod 0755 /s'
 docker run -d --rm --name gbb-smoke-sleeper alpine:3.20 sleep 120 >/dev/null
 
-restricted=(
+unprivileged=(
   --pid=host
   --read-only
   --cap-drop ALL
@@ -34,13 +34,13 @@ for apparmor in default unconfined; do
   if [ "$apparmor" = unconfined ]; then
     extra=(--security-opt apparmor=unconfined)
   fi
-  echo "== doctor, restricted profile, apparmor=$apparmor"
-  docker run --rm "${restricted[@]}" "${extra[@]}" "$IMAGE" \
+  echo "== doctor, unprivileged profile, apparmor=$apparmor"
+  docker run --rm "${unprivileged[@]}" "${extra[@]}" "$IMAGE" \
     gpu-blackbox doctor --state-dir /var/lib/gpu-blackbox
 done
 
-echo "== daemon, restricted profile"
-docker run -d --name gbb-smoke "${restricted[@]}" --security-opt apparmor=unconfined "$IMAGE" \
+echo "== daemon, unprivileged profile"
+docker run -d --name gbb-smoke "${unprivileged[@]}" --security-opt apparmor=unconfined "$IMAGE" \
   gpu-blackbox run --state-dir /var/lib/gpu-blackbox >/dev/null
 sleep 8
 docker logs gbb-smoke 2>&1 | tail -5

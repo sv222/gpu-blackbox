@@ -147,7 +147,7 @@ The binary is `target/release/gpu-blackbox`.
 
 ### Install on Kubernetes
 
-gpu-blackbox runs as a DaemonSet, one pod per GPU node. The pod needs `hostPID`. By default it is `privileged`, because a container cannot open the host `/dev/kmsg` otherwise. The chart also has a `restricted` profile (no privileged mode, three capabilities, read-only root file system, seccomp RuntimeDefault) for nodes with a device plugin for `/dev/kmsg`. [docs/kubernetes.md](docs/kubernetes.md) explains why each one is needed.
+gpu-blackbox runs as a DaemonSet, one pod per GPU node. The pod needs `hostPID`. By default it is `privileged`, because a container cannot open the host `/dev/kmsg` otherwise. The chart also has an `unprivileged` profile (no privileged mode, three capabilities, read-only root file system, seccomp RuntimeDefault) for nodes with a device plugin for `/dev/kmsg`. Both profiles need a namespace labelled `pod-security.kubernetes.io/enforce=privileged`, because of `hostPID` and the hostPath volumes. [docs/kubernetes.md](docs/kubernetes.md) explains why each one is needed.
 
 ```
 helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace

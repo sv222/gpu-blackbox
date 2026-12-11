@@ -92,8 +92,9 @@ jobs:
         run: |
           helm template gpu-blackbox deploy/helm/gpu-blackbox > /dev/null
           helm template gpu-blackbox deploy/helm/gpu-blackbox --set runtimeClassName= --set nodeSelector=null --set metrics.textfile.enabled=true > /dev/null
-          helm template gpu-blackbox deploy/helm/gpu-blackbox --set securityContext.profile=restricted --set kmsgDevice.resourceName=smarter-devices/kmsg | grep -q 'privileged: false'
-          ! helm template gpu-blackbox deploy/helm/gpu-blackbox --set securityContext.profile=restricted > /dev/null 2>&1
+          helm template gpu-blackbox deploy/helm/gpu-blackbox --set securityContext.profile=unprivileged --set kmsgDevice.resourceName=smarter-devices/kmsg | grep -q 'privileged: false'
+          if helm template gpu-blackbox deploy/helm/gpu-blackbox --set securityContext.profile=unprivileged > /dev/null 2>&1; then exit 1; fi
+          if helm template gpu-blackbox deploy/helm/gpu-blackbox --set securityContext.profile=restricted > /dev/null 2>&1; then exit 1; fi
       - name: Plain manifest matches the chart
         run: helm template gpu-blackbox deploy/helm/gpu-blackbox | diff - deploy/kubernetes/daemonset.yaml
       - name: Check NPD config is valid JSON

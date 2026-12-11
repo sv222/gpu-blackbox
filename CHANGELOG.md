@@ -22,7 +22,9 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - On hybrid cgroup hosts the container path is taken from the line that names the workload, not from the unified root line. A path such as `/system.slice/podman.service` no longer counts as a pod path.
 - The systemd unit allows writes to the node-exporter textfile directory. `scripts/systemd-smoke.sh` tests the unit on a systemd host.
 - CI renders the Helm chart with Helm v4.3.3 (pinned) and compares it with `deploy/kubernetes/daemonset.yaml`.
-- Helm: the container has `readOnlyRootFilesystem: true`. New value `securityContext.profile: restricted` removes privileged mode (see `docs/kubernetes.md`). `scripts/hardened-pod-smoke.sh` tests the profile with Docker.
+- Helm: the container has `readOnlyRootFilesystem: true`. New value `securityContext.profile: unprivileged` removes privileged mode only; the namespace still needs `pod-security.kubernetes.io/enforce=privileged` (see `docs/kubernetes.md`). The chart fails to render for any other profile name. `scripts/hardened-pod-smoke.sh` tests the profile with Docker.
+- `report --out` and `replay --out` errors now say what to do. The daemon logs a warning at start when `metrics_textfile` does not end in `.prom`. A kmsg cursor that is a FIFO, a link or any non-regular file no longer blocks the kmsg actor: the daemon logs an error and reads the kernel log from the start.
+- `docs/performance.md` has a section on memory under a fault storm.
 
 ### Added
 
