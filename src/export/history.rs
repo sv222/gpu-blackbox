@@ -57,7 +57,10 @@ impl HistoryLedger {
     }
 
     fn retry_unwritten(&self) {
-        let mut queue = self.unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self
+            .unwritten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         while let Some(line) = queue.front() {
             if self.append(line).is_err() {
                 return;
@@ -68,7 +71,10 @@ impl HistoryLedger {
     }
 
     fn keep_unwritten(&self, line: Line) {
-        let mut queue = self.unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self
+            .unwritten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if queue.len() >= MAX_UNWRITTEN_LINES {
             queue.pop_front();
         }

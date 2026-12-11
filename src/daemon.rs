@@ -69,10 +69,7 @@ pub enum DaemonError {
     Spawn(io::Error),
 }
 
-fn io_err<'a>(
-    path: &'a Path,
-    hint: &'static str,
-) -> impl FnOnce(io::Error) -> DaemonError + 'a {
+fn io_err<'a>(path: &'a Path, hint: &'static str) -> impl FnOnce(io::Error) -> DaemonError + 'a {
     move |source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
@@ -292,8 +289,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
     let clock: Arc<dyn Clock> = Arc::new(RealClock);
 
     let node = read_node(&*fs);
-    let writer =
-        BundleWriter::new(opts.state_dir.clone(), &cfg)
+    let writer = BundleWriter::new(opts.state_dir.clone(), &cfg)
         .map_err(io_err(&opts.state_dir, STATE_DIR_HINT))?;
     log_startup_sweep(writer.mark_interrupted_on_startup());
 

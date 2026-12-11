@@ -23,7 +23,9 @@ const SUPPORTED_SCHEMA: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReportError {
-    #[error("cannot read {path}: {source}. Pass a bundle directory that holds incident.json, for example <state-dir>/incidents/<id>")]
+    #[error(
+        "cannot read {path}: {source}. Pass a bundle directory that holds incident.json, for example <state-dir>/incidents/<id>"
+    )]
     Read {
         path: String,
         source: std::io::Error,

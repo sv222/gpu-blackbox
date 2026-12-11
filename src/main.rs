@@ -46,7 +46,11 @@ struct Cli {
 
 #[derive(Args)]
 struct Source {
-    #[arg(long, default_value = "/", help = "Read this directory as the root of the node")]
+    #[arg(
+        long,
+        default_value = "/",
+        help = "Read this directory as the root of the node"
+    )]
     root: PathBuf,
     #[arg(long, hide = true)]
     fixture_fs: bool,
@@ -68,7 +72,9 @@ enum HistoryFormat {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Run the daemon: keep a ring of node snapshots and write a bundle when a GPU faults")]
+    #[command(
+        about = "Run the daemon: keep a ring of node snapshots and write a bundle when a GPU faults"
+    )]
     Run {
         #[command(flatten)]
         source: Source,
@@ -93,7 +99,9 @@ enum Command {
     },
     #[command(about = "Print the JSON Schema of incident.json")]
     Schema,
-    #[command(about = "Replay a recorded scenario with no GPU and no root, and write the bundle it would write")]
+    #[command(
+        about = "Replay a recorded scenario with no GPU and no root, and write the bundle it would write"
+    )]
     Replay {
         #[arg(value_name = "SCENARIO_DIR", help = "Directory with scenario.toml")]
         scenario_dir: PathBuf,
@@ -102,14 +110,19 @@ enum Command {
     },
     #[command(about = "Turn one incident bundle into a postmortem")]
     Report {
-        #[arg(value_name = "BUNDLE_DIR", help = "Bundle directory with incident.json")]
+        #[arg(
+            value_name = "BUNDLE_DIR",
+            help = "Bundle directory with incident.json"
+        )]
         bundle_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = ReportFormat::Md, help = "Output format")]
         format: ReportFormat,
         #[arg(long, help = "Write to this file instead of stdout")]
         out: Option<PathBuf>,
     },
-    #[command(about = "Show which GPU keeps failing across boots, with a verdict replace, watch or ok")]
+    #[command(
+        about = "Show which GPU keeps failing across boots, with a verdict replace, watch or ok"
+    )]
     History {
         #[arg(long, default_value = DEFAULT_STATE_DIR, help = "State dir of the daemon")]
         state_dir: PathBuf,
@@ -220,7 +233,8 @@ fn run_doctor(source: &Source, state_dir: &Path, timeout: u64) -> Result<ExitCod
 
 fn run_snapshot(source: &Source, timeout: u64) -> Result<ExitCode, String> {
     let (fs, cfg) = source.open()?;
-    let redactor = Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra in the config: {e}"))?;
+    let redactor =
+        Redactor::new(&cfg).map_err(|e| format!("invalid redact_extra in the config: {e}"))?;
     let work = move || -> Result<String, String> {
         let entry = snapshot_entry(fs.as_ref(), &cfg, &RealClock);
         let entry = redactor.redact_entry(&entry, &mut BTreeMap::new());
