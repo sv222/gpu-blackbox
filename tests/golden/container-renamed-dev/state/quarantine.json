@@ -3,7 +3,7 @@
   "entries": [
     {
       "target": "gpu:0000:5e:00.0",
-      "until": "boot",
+      "until": "until_recovery",
       "reason": "nvidia_xid:119"
     }
   ]

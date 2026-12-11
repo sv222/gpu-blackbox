@@ -6,13 +6,15 @@ use serde_json::Value;
 use super::faults;
 use crate::classify::FaultClass;
 use crate::export::incident_class;
-use crate::quarantine::{STATE_FILE, StateFile, Target};
+use crate::quarantine::{HEARTBEAT_FILE, STATE_FILE, StateFile, Target};
 use crate::safe_read::{BUNDLE_FILE_CAP, DirState, FileRead, dir_state, read_regular_capped};
 use crate::schema::v1::{Incident, IncidentStatus};
 
 pub const MAX_LINE_BYTES: usize = 80;
 pub const DEFAULT_SINCE_SECONDS: u64 = 900;
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+pub const HEARTBEAT_STALE_MS: i64 = 300_000;
+pub const MIN_FREE_BYTES: u64 = 1 << 20;
 
 const INCIDENTS_DIR: &str = "incidents";
 const INCIDENT_FILE: &str = "incident.json";
@@ -123,11 +125,24 @@ fn load_all(state_dir: &Path) -> Result<Vec<Stored>, String> {
     Ok(found)
 }
 
-fn load_state(state_dir: &Path) -> StateFile {
+fn load_state(state_dir: &Path) -> Result<StateFile, String> {
     match read_regular_capped(&state_dir.join(STATE_FILE), BUNDLE_FILE_CAP) {
-        FileRead::Text(text) => serde_json::from_str(&text).unwrap_or_default(),
-        _ => StateFile::default(),
+        FileRead::Text(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("{STATE_FILE} is corrupt: {e}"))
+        }
+        FileRead::Missing => Ok(StateFile::default()),
+        FileRead::Skipped => Err(format!("{STATE_FILE} is not a readable regular file")),
     }
+}
+
+fn is_own_target(incident: &Incident, target: &str) -> bool {
+    let Ok(Target::Gpu(gpu)) = target.parse::<Target>() else {
+        return false;
+    };
+    incident
+        .triggers
+        .iter()
+        .any(|t| t.gpu_bdf.as_ref().is_none_or(|b| *b == gpu))
 }
 
 fn holds_quarantine(incident: &Incident, current_boot: &str, state: &StateFile) -> Option<String> {
@@ -137,6 +152,7 @@ fn holds_quarantine(incident: &Incident, current_boot: &str, state: &StateFile) 
     incident
         .quarantine
         .iter()
+        .filter(|q| is_own_target(incident, &q.target))
         .find(|q| match q.until.as_str() {
             "boot" => true,
             "incident" => incident.status == IncidentStatus::Open,
@@ -207,7 +223,11 @@ pub fn check(state_dir: &Path, since_seconds: u64, now_ms: i64, boot_id: Option<
     )
 }
 
-fn suppressed_hardware(state_dir: &Path, oldest_ms: i64) -> Option<String> {
+fn suppressed_hardware(
+    state_dir: &Path,
+    oldest_ms: i64,
+    current_boot: Option<&str>,
+) -> Option<String> {
     let FileRead::Text(text) =
         read_regular_capped(&state_dir.join(SUPPRESSED_FILE), BUNDLE_FILE_CAP)
     else {
@@ -219,6 +239,12 @@ fn suppressed_hardware(state_dir: &Path, oldest_ms: i64) -> Option<String> {
             continue;
         };
         if value.get("class").and_then(Value::as_str) != Some("hardware") {
+            continue;
+        }
+        if let (Some(line_boot), Some(boot)) =
+            (value.get("boot_id").and_then(Value::as_str), current_boot)
+            && line_boot != boot
+        {
             continue;
         }
         let at = value
@@ -267,7 +293,10 @@ pub fn check_class(
             .max_by_key(|s| s.incident.opened_at.wall_ms)
             .map(|s| s.incident.node.boot_id.clone())
     });
-    let state = load_state(state_dir);
+    let (state, state_error) = match load_state(state_dir) {
+        Ok(state) => (state, None),
+        Err(why) => (StateFile::default(), Some(why)),
+    };
     let window_ms = i64::try_from(since_seconds)
         .unwrap_or(i64::MAX)
         .saturating_mul(1000);
@@ -276,6 +305,12 @@ pub fn check_class(
     let mut worst: Option<(&Stored, Option<String>)> = None;
     for s in &stored {
         if !class.matches(incident_class(&s.incident)) {
+            continue;
+        }
+        if current_boot
+            .as_deref()
+            .is_some_and(|boot| s.incident.node.boot_id != boot)
+        {
             continue;
         }
         let fresh = s.incident.opened_at.wall_ms >= oldest;
@@ -292,14 +327,64 @@ pub fn check_class(
             worst = Some((s, quarantined));
         }
     }
-    match worst {
-        Some((s, quarantined)) => Verdict::Problem(describe(s, quarantined.as_deref(), class)),
-        None if class == NpdClass::Hardware => match suppressed_hardware(state_dir, oldest) {
-            Some(line) => Verdict::Problem(line),
-            None => Verdict::Ok,
-        },
+    if let Some((s, quarantined)) = worst {
+        return Verdict::Problem(describe(s, quarantined.as_deref(), class));
+    }
+    if class == NpdClass::Hardware {
+        let boot = current_boot
+            .as_deref()
+            .or(Some(state.boot_id.as_str()).filter(|b| !b.is_empty()));
+        if let Some(line) = state_quarantine_line(&state, boot) {
+            return Verdict::Problem(line);
+        }
+        if let Some(line) = suppressed_hardware(state_dir, oldest, boot) {
+            return Verdict::Problem(line);
+        }
+    }
+    if let Some(why) = state_error {
+        return Verdict::Unknown(why);
+    }
+    match state_dir_health(state_dir, now_ms) {
+        Some(why) => Verdict::Unknown(why),
         None => Verdict::Ok,
     }
+}
+
+fn state_quarantine_line(state: &StateFile, boot: Option<&str>) -> Option<String> {
+    if boot != Some(state.boot_id.as_str()) {
+        return None;
+    }
+    state.entries.iter().find_map(|e| {
+        if !matches!(e.until.as_str(), "boot" | "until_recovery") {
+            return None;
+        }
+        let Ok(Target::Gpu(bdf)) = e.target.parse::<Target>() else {
+            return None;
+        };
+        Some(cut(&format!(
+            "GPU fault: quarantined {} {}",
+            bdf.as_str(),
+            token(&e.reason)
+        )))
+    })
+}
+
+fn state_dir_health(state_dir: &Path, now_ms: i64) -> Option<String> {
+    if let Ok(meta) = fs::symlink_metadata(state_dir.join(HEARTBEAT_FILE))
+        && let Ok(modified) = meta.modified()
+        && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        let modified_ms = i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX);
+        if now_ms.saturating_sub(modified_ms) > HEARTBEAT_STALE_MS {
+            return Some("daemon heartbeat stale, state dir unwritable or daemon down".to_string());
+        }
+    }
+    let stat = nix::sys::statvfs::statvfs(state_dir).ok()?;
+    free_space_problem(stat.blocks_available().saturating_mul(stat.fragment_size()))
+}
+
+fn free_space_problem(free_bytes: u64) -> Option<String> {
+    (free_bytes < MIN_FREE_BYTES).then(|| "state dir is full".to_string())
 }
 
 pub fn current_boot_id() -> Option<String> {
@@ -334,7 +419,7 @@ mod tests {
     }
 
     fn check_now(state: &Path) -> Verdict {
-        check(state, 900, OPENED_MS + 1000, Some("boot-b"))
+        check(state, 900, OPENED_MS + 1000, Some("boot-a"))
     }
 
     #[test]
@@ -424,6 +509,163 @@ mod tests {
         let state = TempDir::new().unwrap();
         write_recovery_bundle(state.path(), "inc-1");
         assert_eq!(check_late(state.path()), Verdict::Ok);
+    }
+
+    fn write_app_bundle(state: &Path, id: &str, gpu: &str, quarantine: serde_json::Value) {
+        let dir = state.join("incidents").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let triggers = [(
+            json!({"kind": "nvidia_xid", "code": 31, "pid": null, "name": null}),
+            Some(gpu),
+        )];
+        let mut value = incident_json(id, "boot-a", OPENED_MS, &triggers);
+        value["quarantine"] = quarantine;
+        fs::write(dir.join("incident.json"), value.to_string()).unwrap();
+    }
+
+    fn check_app_late(state: &Path) -> Verdict {
+        check_class(
+            state,
+            900,
+            OPENED_MS + 16 * 60 * 1000,
+            Some("boot-a"),
+            NpdClass::Application,
+        )
+    }
+
+    #[test]
+    fn an_application_incident_is_not_held_by_the_hardware_quarantine_of_another_gpu() {
+        let state = TempDir::new().unwrap();
+        write_app_bundle(
+            state.path(),
+            "inc-app",
+            "0000:af:00.0",
+            json!([{"target": "gpu:0000:3b:00.0", "reason": "nvidia_xid:79", "until": "boot"}]),
+        );
+        write_state_file(
+            state.path(),
+            "boot-a",
+            json!([{"target": "gpu:0000:3b:00.0", "until": "boot", "reason": "nvidia_xid:79"}]),
+        );
+        assert_eq!(check_app_late(state.path()), Verdict::Ok);
+    }
+
+    #[test]
+    fn an_incident_is_held_by_the_quarantine_of_its_own_gpu() {
+        let state = TempDir::new().unwrap();
+        write_app_bundle(
+            state.path(),
+            "inc-app",
+            "0000:af:00.0",
+            json!([{"target": "gpu:0000:af:00.0", "reason": "nvidia_xid:31", "until": "boot"}]),
+        );
+        assert!(matches!(check_app_late(state.path()), Verdict::Problem(_)));
+    }
+
+    #[test]
+    fn an_incident_of_another_boot_holds_nothing_inside_the_window() {
+        let state = TempDir::new().unwrap();
+        write_bundle(state.path(), "inc-1");
+        let verdict = check(state.path(), 900, OPENED_MS + 1000, Some("boot-b"));
+        assert_eq!(verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn a_suppressed_trigger_of_another_boot_holds_nothing() {
+        let state = TempDir::new().unwrap();
+        fs::create_dir_all(state.path().join("incidents")).unwrap();
+        let line = json!({
+            "at": {"mono_us": 1, "wall_ms": OPENED_MS},
+            "last_at": {"mono_us": 1, "wall_ms": OPENED_MS},
+            "count": 2,
+            "class": "hardware",
+            "incident": null,
+            "boot_id": "boot-a",
+            "trigger": {
+                "kind": {"kind": "nvidia_xid", "code": 79, "pid": null, "name": null},
+                "code": 79,
+                "gpu_bdf": "0000:3b:00.0",
+                "source": ["kmsg"],
+                "kmsg_seq": null,
+                "kmsg_ts_usec": null,
+                "received_at": {"mono_us": 1, "wall_ms": OPENED_MS},
+                "event_time_us": 0,
+                "backfilled": false,
+                "raw": []
+            }
+        });
+        fs::write(state.path().join("suppressed.jsonl"), format!("{line}\n")).unwrap();
+        let now = OPENED_MS + 1000;
+        assert!(matches!(
+            check(state.path(), 900, now, Some("boot-a")),
+            Verdict::Problem(_)
+        ));
+        assert_eq!(check(state.path(), 900, now, Some("boot-b")), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_stalled_read_quarantine_without_an_incident_is_a_problem() {
+        let state = TempDir::new().unwrap();
+        fs::create_dir_all(state.path().join("incidents")).unwrap();
+        write_state_file(
+            state.path(),
+            "boot-a",
+            json!([{"target": "gpu:0000:3b:00.0", "until": "boot", "reason": "stalled_read"}]),
+        );
+        let verdict = check_late(state.path());
+        assert_eq!(
+            verdict,
+            Verdict::Problem("GPU fault: quarantined 0000:3b:00.0 stalled_read".to_string())
+        );
+        let other_boot = check(state.path(), 900, OPENED_MS, Some("boot-z"));
+        assert_eq!(other_boot, Verdict::Ok);
+        let application = check_class(
+            state.path(),
+            900,
+            OPENED_MS,
+            Some("boot-a"),
+            NpdClass::Application,
+        );
+        assert_eq!(application, Verdict::Ok);
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_unknown() {
+        let state = TempDir::new().unwrap();
+        fs::create_dir_all(state.path().join("incidents")).unwrap();
+        fs::write(state.path().join("quarantine.json"), "{not json").unwrap();
+        let verdict = check_late(state.path());
+        assert!(matches!(verdict, Verdict::Unknown(ref why) if why.contains("quarantine.json")));
+        assert_eq!(verdict.exit_code(), 2);
+    }
+
+    fn set_heartbeat(state: &Path, wall_ms: i64) {
+        let file = fs::File::create(state.join(HEARTBEAT_FILE)).unwrap();
+        let at = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(u64::try_from(wall_ms).unwrap());
+        file.set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn a_stale_daemon_heartbeat_is_unknown() {
+        let state = TempDir::new().unwrap();
+        fs::create_dir_all(state.path().join("incidents")).unwrap();
+        set_heartbeat(state.path(), OPENED_MS);
+        let fresh = check(state.path(), 900, OPENED_MS + 60_000, Some("boot-a"));
+        assert_eq!(fresh, Verdict::Ok);
+        let stale = check(
+            state.path(),
+            900,
+            OPENED_MS + HEARTBEAT_STALE_MS + 1000,
+            Some("boot-a"),
+        );
+        assert!(matches!(stale, Verdict::Unknown(ref why) if why.contains("heartbeat")));
+    }
+
+    #[test]
+    fn a_state_dir_without_free_space_is_a_problem() {
+        assert_eq!(free_space_problem(0), Some("state dir is full".to_string()));
+        assert_eq!(free_space_problem(MIN_FREE_BYTES), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 The default trigger set, the fault class of each code and the NVIDIA catalog entry behind it are in [xid-classes.md](xid-classes.md). A code that is not a trigger is classified as info and only reaches the kmsg tail. Add codes with `trigger_xids_extra` in the config.
 
-Quarantine scopes for the defaults: `none` for 13, 31, 43, 45, 61 and 154 (154 follows the new recovery action, see xid-classes.md). `boot` for 79, 119, 120. `incident` for 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157, 158.
+Quarantine scopes for the defaults: `none` for 13, 31, 43, 45, 61 and 154 (154 follows the new recovery action, see xid-classes.md). `boot` for 79. `until_recovery` for 119, 120. `incident` for 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157, 158.
 
 # Other kinds
 

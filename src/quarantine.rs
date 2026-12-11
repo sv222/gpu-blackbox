@@ -70,6 +70,7 @@ pub struct QEntry {
 }
 
 pub const STATE_FILE: &str = "quarantine.json";
+pub const HEARTBEAT_FILE: &str = ".heartbeat";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateEntry {

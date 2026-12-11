@@ -76,7 +76,8 @@ pub struct PolicyConfig {
     pub xid_quarantine: BTreeMap<u32, QuarantineScope>,
 }
 
-pub const BOOT_XIDS: &[u32] = &[79, 119, 120];
+pub const BOOT_XIDS: &[u32] = &[79];
+pub const RESET_XIDS: &[u32] = &[119, 120];
 pub const INCIDENT_XIDS: &[u32] = &[
     48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144, 145, 146, 147, 148, 149, 150, 155, 157, 158,
 ];
@@ -89,6 +90,9 @@ fn default_xid_quarantine() -> BTreeMap<u32, QuarantineScope> {
     let mut table = BTreeMap::new();
     for code in BOOT_XIDS {
         table.insert(*code, QuarantineScope::Boot);
+    }
+    for code in RESET_XIDS {
+        table.insert(*code, QuarantineScope::UntilRecovery);
     }
     for code in INCIDENT_XIDS {
         table.insert(*code, QuarantineScope::Incident);

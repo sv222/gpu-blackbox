@@ -385,7 +385,7 @@ Notes:
 
 ### node-problem-detector
 
-`gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active `boot` or `incident` quarantine) or 2 (state dir unreadable). `--class hardware` (the default) reports only hardware incidents and hardware triggers that were suppressed, so a user program that crashes with Xid 31 never sets a node condition. `--class application` reports application incidents. `deploy/npd/gpu-blackbox-monitor.json` runs the hardware check as the permanent condition `GPUFault`, and the application check as a temporary event `GPUApplicationFault`.
+`gpu-blackbox npd-check` prints one line (80 bytes at most) and exits 0 (ok), 1 (a fault in the last 15 minutes, or an active `boot`, `until_recovery` or `incident` quarantine) or 2 (state unknown: state dir unreadable, `quarantine.json` corrupt, daemon heartbeat older than 5 minutes, or less than 1 MiB free in the state dir). `--class hardware` (the default) reports only hardware incidents and hardware triggers that were suppressed, so a user program that crashes with Xid 31 never sets a node condition. `--class application` reports application incidents. `deploy/npd/gpu-blackbox-monitor.json` runs the hardware check as the permanent condition `GPUFault`, and the application check as a temporary event `GPUApplicationFault`.
 
 ## GPU telemetry
 
@@ -410,6 +410,7 @@ Each incident gets a directory under the state dir:
   devcd-handled.json
   suppressed.jsonl
   quarantine.json
+  .heartbeat
   incidents/
     <incident_id>/
       incident.json
@@ -427,6 +428,7 @@ Each incident gets a directory under the state dir:
 - `environment.json`: kernel version, boot id, driver versions, GPU list (with the GPU UUID when the driver gives one), daemon version and config hash. When the PCI tree is readable, it also has `gpu_pci_paths`: the chain of upstream PCI ports for each GPU, read once at start.
 - `followups.jsonl`: later triggers for the same chronic fault (only if there are any).
 - `attachments/`: devcoredump data (only if there is any).
+- `.heartbeat` (in the state dir, not in a bundle): an empty file. The daemon sets its modification time every 30 seconds. `npd-check` exits 2 when it is older than 5 minutes.
 
 `incident_id` is the first 8 hex digits of the boot id, a dash, and the kernel log sequence number of the first trigger. For example `6f1c2a9e-2001`.
 
@@ -581,7 +583,8 @@ A trigger opens an incident. The main source is the kernel log. Other sources ad
 
 Quarantine scope per Xid (set in `[policy.xid_quarantine]`):
 
-- `boot` (GPU is not probed until reboot): 79, 119, 120.
+- `boot` (GPU is not probed until reboot): 79.
+- `until_recovery` (GPU is not probed until the driver reports the recovery action `None`): 119, 120, and Xid 154 with a reset request.
 - `incident` (not probed until the incident closes): 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157, 158.
 - `none` (application-level faults, GPU is usually fine): 13, 31, 43, 45, 61.
 - Xid 154 takes its scope from the new recovery action in the line. See [Xid classes](docs/xid-classes.md).
@@ -640,8 +643,8 @@ Read this before you trust a bundle.
 - `snapshot` and `doctor` stop after `--timeout` seconds (default 30) when a driver read is stuck, and exit with code 3. The stuck thread is left behind. See [Stuck driver reads](#stuck-driver-reads). The `snapshot` output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The daemon does not query a GPU while that GPU is quarantined. With the default policy:
-  - Xid 79, 119 and 120 (scope `boot`): no queries until reboot. NVML does not look up, register or sample a GPU with this quarantine: it opens GPUs by PCI address from `/proc/driver/nvidia/gpus`, and a hang on any other GPU is attributed to that GPU by the in-flight guard.
-  - Xid 154 with a recovery action of GPU reset (scope `until_recovery`): no queries until the driver reports `None` again.
+  - Xid 79 (scope `boot`): no queries until reboot. NVML does not look up, register or sample a GPU with this quarantine: it opens GPUs by PCI address from `/proc/driver/nvidia/gpus`, and a hang on any other GPU is attributed to that GPU by the in-flight guard.
+  - Xid 119, 120 and Xid 154 with a recovery action of GPU reset (scope `until_recovery`): no queries until the driver reports `None` again (Xid 154 to `None`). A reset that prints no Xid 154 does not lift it: stop the daemon, delete `quarantine.json` in the state dir and start it again, or reboot.
   - Xid 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157 and 158 (scope `incident`): no queries until the incident closes.
   - Xid 13, 31, 43, 45 and 61 (scope `none`): there is no quarantine, so the GPU is queried as usual. These are application-level faults and the GPU is usually fine.
   - AMD and Intel faults, and fatal PCIe AER, have their own scopes. See [Triggers](#triggers).
