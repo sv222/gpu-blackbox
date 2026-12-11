@@ -60,7 +60,7 @@ On Kubernetes, install the DaemonSet with Helm from a clone of this repository (
 helm install gpu-blackbox ./deploy/helm/gpu-blackbox -n gpu-blackbox --create-namespace
 ```
 
-Version 0.0.1. Linux only.
+Version 0.1.0. Linux only.
 
 ## Use it with
 

@@ -4,6 +4,19 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
+First public release. Version 0.1.0 starts the 0.x line. The interface listed under "Public interface in 0.x" can change in a minor version until 1.0, and every change is listed here.
+
+### Public interface in 0.x
+
+- Commands: `run`, `doctor`, `snapshot`, `schema`, `replay`, `report`, `history`, `npd-check`.
+- Flags: `run` takes `--root`, `--config` and `--state-dir`. `doctor` takes the same and `--timeout`. `snapshot` takes `--root`, `--config` and `--timeout`. `replay` takes `<SCENARIO_DIR>` and `--out`. `report` takes `<BUNDLE_DIR>`, `--format md|json` and `--out`. `history` takes `--state-dir`, `--days` and `--format text|json`. `npd-check` takes `--state-dir` and `--since`.
+- Exit codes: 0 success, 2 usage, config or input error, 3 a stuck GPU driver read (`doctor`, `snapshot`). `doctor` exits 1 when the kernel log cannot be read. `history` exits 1 when a GPU is `replace`. `npd-check` exits 0 ok, 1 fault, 2 unknown.
+- Config file: TOML, default path `/etc/gpu-blackbox/config.toml`, unknown keys are an error. The keys are listed in the README.
+- Bundle: `incident.json` schema v1 (`docs/schema/incident-v1.json`), `ring.jsonl`, `kmsg-tail.txt`, `environment.json`. New fields in schema v1 are optional.
+- Not part of the interface: log text, the `--fixture-fs` flag, the `GBB_*` internals other than the documented hook variables, and the file layout under the state dir other than `incidents/<id>/` and `gpu-history.jsonl`.
+
 ### Added
 
 - `gpu-blackbox report <BUNDLE_DIR> [--format md|json] [--out FILE]`: a postmortem with who held the GPU, what the fault means and the next action (NVIDIA Xid table), a timeline, data quality and a checklist for the vendor ticket.
@@ -24,24 +37,6 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - `examples/` in the release tarball: 14 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
 - The release fails when the tag does not match the crate version.
 
-### Changed
-
-- Schema v1 stays compatible: the new candidate fields are optional and left out when empty.
-- Release assets have no version in their name (`gpu-blackbox-<arch>-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` works as a stable install URL.
-- The state dir and every dir under it are created with mode 0700, and every file the daemon writes with mode 0600, whatever the umask. An existing state dir keeps its mode.
-
-### Fixed
-
-- A failed bundle write (full or read-only disk) no longer loses the incident. The daemon logs one error with the bundle path, keeps the incident in memory and retries on every tick. Up to 8 closed incidents wait; the oldest is dropped with an error log line.
-- `snapshot` and `doctor` stop after `--timeout SECONDS` (default 30) when a GPU driver read is stuck. `snapshot` prints an error and exits with code 3. `doctor` shows the stuck check as failed, marks the checks that have no time left as not run, and exits with code 3.
-- CI fuzzing builds for the gnu target.
-
-## [0.0.1] - 2026-12-08
-
-First release.
-
-### Added
-
 - Daemon (`gpu-blackbox run`) with an in-memory ring of node snapshots: processes holding GPUs, NVIDIA and AMD state, RAS counters.
 - Triggers: kernel log (NVIDIA Xid, amdgpu ring timeout and reset, amdgpu RAS, i915 hang, xe hang, PCIe AER fatal), NVML events (optional), amdgpu RAS counters, devcoredump.
 - Evidence bundle per incident: `incident.json`, `ring.jsonl`, `kmsg-tail.txt`, `environment.json`, followups and devcoredump attachments.
@@ -52,9 +47,31 @@ First release.
 - Per-GPU quarantine after a fault. Quarantine for `boot` and `until_recovery` is restored at startup from bundles of the same boot. A supervisor replaces stalled actors.
 - Fatal PCIe AER is mapped to GPUs by the error source device and the upstream PCI ports of each GPU. Devcoredump triggers only for GPU devices.
 - Redaction: `environ` is never read, `cmdline` defaults to `argv0`, home paths are masked.
-- Commands: `run`, `doctor`, `snapshot`, `schema`.
 - `incident.json` schema v1 with a JSON Schema file (`docs/schema/incident-v1.json`).
 - Release tarballs for x86_64 and aarch64 Linux (glibc 2.28 baseline), with checksums.
+- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, issue forms and a pull request template.
+- `docs/troubleshooting.md` and `docs/performance.md` (CPU and memory use, and how it grows with the process count).
+- `scripts/check-version.sh`: CI and the release check that every version file agrees.
+- `deny.toml` and a `cargo deny` CI job. Dependabot for Cargo, GitHub Actions and Docker.
+- The daemon logs one `INFO` line when an incident opens and one when it closes. It logs one `WARN` line when the kernel log or NVML cannot be used.
+
+### Changed
+
+- Schema v1 stays compatible: the new candidate fields are optional and left out when empty.
+- Release assets have no version in their name (`gpu-blackbox-<arch>-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` works as a stable install URL.
+- The state dir and every dir under it are created with mode 0700, and every file the daemon writes with mode 0600, whatever the umask. An existing state dir keeps its mode.
+- Errors for a missing or unreadable path name the flag or key to change. `snapshot`, `doctor` and `run` exit 2 when `--root` is not a directory.
+- CI pins every action by commit SHA, runs on Ubuntu 22.04 and 24.04, and checks the minimum Rust version. The release workflow runs CI, checks every version file against the tag, and marks tags with a `-` (for example `v0.1.0-rc1`) as pre-releases without `:latest`.
+- The Helm memory limit is 512Mi, to fit the measured memory on a node with 5,000 processes.
+
+### Fixed
+
+- A failed bundle write (full or read-only disk) no longer loses the incident. The daemon logs one error with the bundle path, keeps the incident in memory and retries on every tick. Up to 8 closed incidents wait; the oldest is dropped with an error log line.
+- `snapshot` and `doctor` stop after `--timeout SECONDS` (default 30) when a GPU driver read is stuck. `snapshot` prints an error and exits with code 3. `doctor` shows the stuck check as failed, marks the checks that have no time left as not run, and exits with code 3.
+- CI fuzzing builds for the gnu target.
+- `cargo test --workspace` works on a fresh checkout: the tests build the mock NVML library when it is missing.
+- Updated `serde` to a release that is not yanked.
+
 
 ### Known limitations
 
@@ -80,4 +97,3 @@ First release.
 - An actor updates its heartbeat before and after each tick, not during it. A `/proc` scan that takes longer than the stall limit is reported as `snapshot_worker_stalled`, even if it is still moving. The limit is `stall_factor` times `period_ms`, at least `stall_min_ms`. It is 15 s by default.
 - Only the first SIGTERM or SIGINT is acted on. A second one during a slow shutdown has no effect.
 - `doctor` loads NVML on its main thread, so it can hang on a wedged driver.
-- `release.yml` does not pin the `cargo-zigbuild` version. It does not check that the tag matches the crate version, and it does not wait for CI.

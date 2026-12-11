@@ -8,7 +8,7 @@ metadata:
     helm.sh/chart: gpu-blackbox-0.1.0
     app.kubernetes.io/name: gpu-blackbox
     app.kubernetes.io/instance: gpu-blackbox
-    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
 automountServiceAccountToken: false
 
@@ -22,7 +22,7 @@ metadata:
     helm.sh/chart: gpu-blackbox-0.1.0
     app.kubernetes.io/name: gpu-blackbox
     app.kubernetes.io/instance: gpu-blackbox
-    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
 data:
   config.toml: ""
@@ -37,7 +37,7 @@ metadata:
     helm.sh/chart: gpu-blackbox-0.1.0
     app.kubernetes.io/name: gpu-blackbox
     app.kubernetes.io/instance: gpu-blackbox
-    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   selector:
@@ -70,7 +70,7 @@ spec:
           operator: Exists
       containers:
         - name: gpu-blackbox
-          image: "ghcr.io/sv222/gpu-blackbox:0.0.1"
+          image: "ghcr.io/sv222/gpu-blackbox:0.1.0"
           imagePullPolicy: IfNotPresent
           args:
             - run
