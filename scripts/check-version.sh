@@ -22,7 +22,7 @@ check "Cargo.lock gpu-blackbox" "$(awk '/^name = "gpu-blackbox"$/ {getline; gsub
 check "Chart.yaml appVersion" "$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' deploy/helm/gpu-blackbox/Chart.yaml)"
 check "daemonset.yaml image tag" "$(sed -n 's#^ *image: "ghcr.io/[^:]*:\(.*\)"$#\1#p' deploy/kubernetes/daemonset.yaml | head -n 1)"
 check "docs/integrations.md image tag" "$(sed -n 's#^FROM ghcr.io/[^:]*:\(.*\)$#\1#p' docs/integrations.md | head -n 1)"
-check "README.md version line" "$(sed -n 's/^Version \([^ ]*\)\. Linux only\.$/\1/p' README.md)"
+check "README.md version line" "$(sed -n 's/^Version \([^ ]*\)\. Linux only\..*$/\1/p' README.md)"
 
 if ! grep -q "^## \[${expected}\]" CHANGELOG.md; then
   echo "CHANGELOG.md has no '## [${expected}]' entry" >&2
