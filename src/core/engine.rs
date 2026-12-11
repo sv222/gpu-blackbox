@@ -37,6 +37,7 @@ const MAX_TRIGGERS_PER_INCIDENT: usize = 1000;
 const MAX_UNWRITTEN_CLOSED: usize = 8;
 const DEVCD_WAIT_TICKS: u64 = 2;
 const PARSE_ERROR_DETAIL_MAX: usize = 256;
+const KMSG_TAIL_LINE_MAX: usize = 4096;
 const MAX_RECENT_TRIGGERS: usize = 256;
 const ENRICH_WINDOW_RECORDS: u64 = 3;
 const US: u64 = 1_000_000;
@@ -1694,7 +1695,8 @@ impl Engine {
         if self.cfg.kmsg_tail_records == 0 {
             return;
         }
-        let (line, redactions) = self.redactor.redact_line(raw);
+        let (mut line, redactions) = self.redactor.redact_line(raw);
+        line.truncate(cut_at_char_boundary(&line, KMSG_TAIL_LINE_MAX).len());
         if let Some(state) = self.open.as_mut() {
             if state.tail_post.len() < self.cfg.kmsg_tail_records {
                 state.tail_post.push(line.clone());
@@ -2962,6 +2964,26 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("noise 3"));
         assert!(lines[2].contains("Xid"));
+    }
+
+    #[test]
+    fn kmsg_tail_lines_are_cut_so_garbage_cannot_fill_memory() {
+        let cfg = Config {
+            kmsg_tail_records: 3,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        let long = "x".repeat(200_000);
+        for _ in 0..20 {
+            h.kmsg(&long, &[]);
+        }
+        h.xid(NV_XID, 79);
+        let held: usize = h.engine.kmsg_tail.iter().map(|l| l.text.len()).sum();
+        assert!(held <= 3 * KMSG_TAIL_LINE_MAX, "{held}");
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        assert!(tail.lines().all(|l| l.len() <= KMSG_TAIL_LINE_MAX));
+        assert_eq!(tail.lines().count(), 3);
     }
 
     fn state_entries(h: &H) -> Vec<serde_json::Value> {
