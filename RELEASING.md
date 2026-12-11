@@ -10,7 +10,7 @@ This page is for maintainers.
    - `crates/mock-nvml/Cargo.toml` and the `mock-nvml` entry in `Cargo.lock`
    - `fuzz/Cargo.lock`
    - `deploy/helm/gpu-blackbox/Chart.yaml` (`appVersion`; bump `version` when the chart changes)
-   - `deploy/kubernetes/daemonset.yaml` (the image tag and the version labels; keep it equal to `helm template gpu-blackbox deploy/helm/gpu-blackbox`)
+   - `deploy/kubernetes/daemonset.yaml` (the image tag and the version labels; keep it equal to `helm template gpu-blackbox deploy/helm/gpu-blackbox` from Helm v4.3.3, the version CI pins; Helm 3 prints no blank line before `---`)
    - `docs/integrations.md` (the `FROM` line)
    - `README.md` (the `Version X.Y.Z. Linux only.` line)
 3. Move the `[Unreleased]` entries in `CHANGELOG.md` under a new `## [X.Y.Z] - YYYY-MM-DD` heading. The release notes are taken from this section. A `-rc` tag uses the section of its own version, or of the base version when there is none.

@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::faults;
 use crate::classify::FaultClass;
 use crate::export::incident_class;
-use crate::quarantine::Target;
+use crate::quarantine::{STATE_FILE, StateFile, Target};
 use crate::safe_read::{BUNDLE_FILE_CAP, DirState, FileRead, dir_state, read_regular_capped};
 use crate::schema::v1::{Incident, IncidentStatus};
 
@@ -123,7 +123,14 @@ fn load_all(state_dir: &Path) -> Result<Vec<Stored>, String> {
     Ok(found)
 }
 
-fn holds_quarantine(incident: &Incident, current_boot: &str) -> Option<String> {
+fn load_state(state_dir: &Path) -> StateFile {
+    match read_regular_capped(&state_dir.join(STATE_FILE), BUNDLE_FILE_CAP) {
+        FileRead::Text(text) => serde_json::from_str(&text).unwrap_or_default(),
+        _ => StateFile::default(),
+    }
+}
+
+fn holds_quarantine(incident: &Incident, current_boot: &str, state: &StateFile) -> Option<String> {
     if incident.node.boot_id != current_boot {
         return None;
     }
@@ -133,6 +140,7 @@ fn holds_quarantine(incident: &Incident, current_boot: &str) -> Option<String> {
         .find(|q| match q.until.as_str() {
             "boot" => true,
             "incident" => incident.status == IncidentStatus::Open,
+            "until_recovery" => state.lists(current_boot, &q.target, "until_recovery"),
             _ => false,
         })
         .map(|q| q.target.clone())
@@ -259,6 +267,7 @@ pub fn check_class(
             .max_by_key(|s| s.incident.opened_at.wall_ms)
             .map(|s| s.incident.node.boot_id.clone())
     });
+    let state = load_state(state_dir);
     let window_ms = i64::try_from(since_seconds)
         .unwrap_or(i64::MAX)
         .saturating_mul(1000);
@@ -272,7 +281,7 @@ pub fn check_class(
         let fresh = s.incident.opened_at.wall_ms >= oldest;
         let quarantined = current_boot
             .as_deref()
-            .and_then(|boot| holds_quarantine(&s.incident, boot));
+            .and_then(|boot| holds_quarantine(&s.incident, boot, &state));
         if !fresh && quarantined.is_none() {
             continue;
         }
@@ -351,6 +360,70 @@ mod tests {
         let big = fs::File::create(incidents.join("big/incident.json")).unwrap();
         big.set_len(BUNDLE_FILE_CAP + 1).unwrap();
         assert_eq!(check_now(state.path()), Verdict::Ok);
+    }
+
+    fn write_recovery_bundle(state: &Path, id: &str) {
+        let dir = state.join("incidents").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let triggers = [(
+            json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+            Some("0000:3b:00.0"),
+        )];
+        let mut value = incident_json(id, "boot-a", OPENED_MS, &triggers);
+        value["quarantine"] = json!([{
+            "target": "gpu:0000:3b:00.0",
+            "reason": "nvidia_xid",
+            "until": "until_recovery"
+        }]);
+        fs::write(dir.join("incident.json"), value.to_string()).unwrap();
+    }
+
+    fn write_state_file(state: &Path, boot: &str, entries: serde_json::Value) {
+        let value = json!({"boot_id": boot, "entries": entries});
+        fs::write(state.join("quarantine.json"), value.to_string()).unwrap();
+    }
+
+    fn recovery_entry() -> serde_json::Value {
+        json!([{
+            "target": "gpu:0000:3b:00.0",
+            "until": "until_recovery",
+            "reason": "nvidia_xid"
+        }])
+    }
+
+    fn check_late(state: &Path) -> Verdict {
+        check(state, 900, OPENED_MS + 16 * 60 * 1000, Some("boot-a"))
+    }
+
+    #[test]
+    fn an_until_recovery_quarantine_holds_the_check_past_the_window() {
+        let state = TempDir::new().unwrap();
+        write_recovery_bundle(state.path(), "inc-1");
+        write_state_file(state.path(), "boot-a", recovery_entry());
+        assert!(matches!(check_late(state.path()), Verdict::Problem(_)));
+    }
+
+    #[test]
+    fn the_check_is_released_when_the_recovery_is_lifted() {
+        let state = TempDir::new().unwrap();
+        write_recovery_bundle(state.path(), "inc-1");
+        write_state_file(state.path(), "boot-a", json!([]));
+        assert_eq!(check_late(state.path()), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_state_file_of_another_boot_holds_nothing() {
+        let state = TempDir::new().unwrap();
+        write_recovery_bundle(state.path(), "inc-1");
+        write_state_file(state.path(), "boot-z", recovery_entry());
+        assert_eq!(check_late(state.path()), Verdict::Ok);
+    }
+
+    #[test]
+    fn without_a_state_file_an_until_recovery_bundle_holds_nothing_past_the_window() {
+        let state = TempDir::new().unwrap();
+        write_recovery_bundle(state.path(), "inc-1");
+        assert_eq!(check_late(state.path()), Verdict::Ok);
     }
 
     #[test]

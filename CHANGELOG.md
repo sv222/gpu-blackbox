@@ -9,17 +9,19 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - Triggers have a fault class: `hardware`, `application` or `informational`. `max_new_incidents_per_hour` now limits only application and informational triggers, with one budget per class. Hardware triggers (Xid 79, 95 and the others in `docs/xid-classes.md`, AMD, Intel, AER, NVML DBE) always open an incident.
 - The default trigger set follows the NVIDIA Xid catalog read on 2026-12-11: new codes 140, 143, 144 to 150, 155, 157, 158. See `docs/xid-classes.md`.
 - Xid 63 is informational and no longer counts toward a `replace` verdict in `history`.
-- Xid 154 sets scope, class and quarantine from the new recovery action in the line. It no longer quarantines the GPU until reboot in every case. Backfilled triggers older than 15 minutes never start a quarantine.
-- `npd-check` reports hardware incidents by default (`--class hardware`), and hardware triggers that were suppressed. `--class application` reports user program faults. The NPD monitor file has a permanent `GPUFault` rule and a temporary `GPUApplicationFault` rule. An `until_recovery` quarantine no longer holds `npd-check` after the window.
+- Xid 154 sets scope, class and quarantine from the new recovery action in the line. It no longer quarantines the GPU until reboot in every case. Backfilled triggers older than 15 minutes start no `until_recovery` or `incident` quarantine. A backfilled `boot` quarantine (Xid 79) always starts.
+- `npd-check` reports hardware incidents by default (`--class hardware`), and hardware triggers that were suppressed. `--class application` reports user program faults. The NPD monitor file has a permanent `GPUFault` rule and a temporary `GPUApplicationFault` rule. An `until_recovery` quarantine holds `npd-check` until the daemon sees the recovery. The daemon writes the active `boot` and `until_recovery` GPU quarantines to `quarantine.json` in the state dir.
 - The coalescer uses the arrival time of kernel records on the monotonic clock. The kernel timestamp stays in `triggers[].kmsg_ts_usec`.
 - `kmsg-tail.txt` keeps the records from before the first trigger, frozen at open, then adds later records up to the cap. Paths in the tail and in `triggers[].raw` are redacted.
 - `suppressed.jsonl` has one line per GPU, kind and incident with a count, and rotates at 1 MiB to `suppressed.jsonl.1`.
 - Metrics: `gpu_blackbox_incidents_total` has a `class` label, series for the default triggers start at 0, and `gpu_blackbox_last_incident_timestamp_seconds{class}` is read from the stored bundles at start. New metrics `gpu_blackbox_gpu_incidents_total`, `gpu_blackbox_followups_total` and `gpu_blackbox_suppressed_triggers_total`. The example alert rules in `docs/integrations.md` use them.
-- NVML does not register a quarantined GPU at start. Actors that exit without a panic are restarted with a back-off, and `gpu_blackbox_source_up` shows the source as down meanwhile.
+- NVML opens GPUs by PCI address from `/proc/driver/nvidia/gpus`, not by index. It does not look up, register or sample a quarantined GPU, and every lookup of another GPU runs under the in-flight guard, so a hang on it quarantines that GPU. If `/proc/driver/nvidia/gpus` is unreadable while a GPU is quarantined, NVML stays off and is retried with a back-off. A restart restores an `until_recovery` quarantine only if `quarantine.json` still lists it. Actors that exit without a panic are restarted with a back-off, and `gpu_blackbox_source_up` shows the source as down meanwhile.
 - A bundle directory starts with an `incident.json` with `status: open`, so a power loss after the first write still leaves a readable bundle.
+- `collection.redacted` counts the redactions in `kmsg-tail.txt` and in `triggers[].raw` too. A line that is in both places counts twice.
 - Devcoredump attachments of one incident are capped by `max_bundle_bytes` in memory.
-- On hybrid cgroup hosts the container path is taken from the line that names the workload, not from the unified root line.
+- On hybrid cgroup hosts the container path is taken from the line that names the workload, not from the unified root line. A path such as `/system.slice/podman.service` no longer counts as a pod path.
 - The systemd unit allows writes to the node-exporter textfile directory. `scripts/systemd-smoke.sh` tests the unit on a systemd host.
+- CI renders the Helm chart with Helm v4.3.3 (pinned) and compares it with `deploy/kubernetes/daemonset.yaml`.
 - Helm: the container has `readOnlyRootFilesystem: true`. New value `securityContext.profile: restricted` removes privileged mode (see `docs/kubernetes.md`). `scripts/hardened-pod-smoke.sh` tests the profile with Docker.
 
 ### Added
@@ -29,6 +31,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - NVML critical Xid events without a code are a hardware trigger with the warning `nvml_xid_unknown`.
 - `npd-check --class hardware|application`.
 - `docs/xid-classes.md`.
+- `state/quarantine.json`: the active `boot` and `until_recovery` GPU quarantines of the current boot.
 
 ### Schema
 

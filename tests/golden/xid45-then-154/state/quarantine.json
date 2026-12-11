@@ -1,0 +1,10 @@
+{
+  "boot_id": "6f1c2a9e-0000-4000-8000-000000000001",
+  "entries": [
+    {
+      "target": "gpu:0000:4c:00.0",
+      "until": "until_recovery",
+      "reason": "nvidia_xid:154"
+    }
+  ]
+}

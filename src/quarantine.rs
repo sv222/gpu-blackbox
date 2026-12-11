@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -68,8 +69,36 @@ pub struct QEntry {
     pub incident: Option<String>,
 }
 
+pub const STATE_FILE: &str = "quarantine.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEntry {
+    pub target: String,
+    pub until: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFile {
+    pub boot_id: String,
+    pub entries: Vec<StateEntry>,
+}
+
+impl StateFile {
+    pub fn lists(&self, boot_id: &str, target: &str, until: &str) -> bool {
+        self.boot_id == boot_id
+            && self
+                .entries
+                .iter()
+                .any(|e| e.target == target && e.until == until)
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct Quarantine(Arc<RwLock<BTreeMap<Target, QEntry>>>);
+pub struct Quarantine {
+    map: Arc<RwLock<BTreeMap<Target, QEntry>>>,
+    generation: Arc<AtomicU64>,
+}
 
 impl Quarantine {
     pub fn new() -> Self {
@@ -77,11 +106,11 @@ impl Quarantine {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, BTreeMap<Target, QEntry>> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
+        self.map.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<Target, QEntry>> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+        self.map.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn add(&self, t: Target, e: QEntry) {
@@ -93,6 +122,7 @@ impl Quarantine {
             Some(existing) if existing.scope >= e.scope => {}
             _ => {
                 map.insert(t, e);
+                self.generation.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -113,13 +143,46 @@ impl Quarantine {
             .is_some_and(|e| e.scope == QuarantineScope::UntilRecovery)
         {
             map.remove(&target);
+            self.generation.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn lift_incident(&self, id: &str) {
-        self.write().retain(|_, e| {
+        let mut map = self.write();
+        let before = map.len();
+        map.retain(|_, e| {
             !(e.scope == QuarantineScope::Incident && e.incident.as_deref() == Some(id))
         });
+        if map.len() != before {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn durable(&self, boot_id: &str) -> StateFile {
+        let entries = self
+            .read()
+            .iter()
+            .filter_map(|(target, entry)| {
+                let until = match entry.scope {
+                    QuarantineScope::Boot => "boot",
+                    QuarantineScope::UntilRecovery => "until_recovery",
+                    QuarantineScope::None | QuarantineScope::Incident => return None,
+                };
+                matches!(target, Target::Gpu(_)).then(|| StateEntry {
+                    target: target.to_string(),
+                    until: until.to_string(),
+                    reason: entry.reason.clone(),
+                })
+            })
+            .collect();
+        StateFile {
+            boot_id: boot_id.to_string(),
+            entries,
+        }
     }
 
     pub fn snapshot(&self) -> Vec<(Target, QEntry)> {

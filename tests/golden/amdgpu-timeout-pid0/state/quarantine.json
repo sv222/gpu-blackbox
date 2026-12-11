@@ -1,0 +1,10 @@
+{
+  "boot_id": "a3d40b17-0000-4000-8000-000000000004",
+  "entries": [
+    {
+      "target": "gpu:0000:c1:00.0",
+      "until": "until_recovery",
+      "reason": "amd_ring_timeout"
+    }
+  ]
+}

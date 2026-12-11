@@ -303,6 +303,12 @@ impl Redactor {
         out
     }
 
+    pub fn redact_line(&self, s: &str) -> (String, Vec<RedactionCount>) {
+        let mut counts = Counts::default();
+        let out = self.scrub(s, &mut counts);
+        (out, counts.into_records())
+    }
+
     pub fn redact_path(&self, s: &str) -> (String, usize) {
         let mut counts = Counts::default();
         let out = self.scrub(s, &mut counts);

@@ -76,6 +76,18 @@ struct Submission {
     vendor: Vendor,
     handling: Handling,
     attachment: Option<DevcdDump>,
+    redactions: Vec<RedactionCount>,
+}
+
+struct TailLine {
+    text: String,
+    redactions: Vec<RedactionCount>,
+}
+
+fn add_counts(totals: &mut BTreeMap<String, u64>, counts: &[RedactionCount]) {
+    for r in counts {
+        *totals.entry(r.rule.clone()).or_insert(0) += r.count;
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -191,7 +203,7 @@ pub struct Engine {
     ring: Ring,
     post_cap: usize,
     tick_seq: u64,
-    kmsg_tail: VecDeque<String>,
+    kmsg_tail: VecDeque<TailLine>,
     kmsg_counter: u64,
     last_kmsg_seq: Option<u64>,
     procs: Option<(Stamp, ProcSnapshot)>,
@@ -223,6 +235,8 @@ pub struct Engine {
     last_stamp: Stamp,
     outbox: Vec<IncidentEvent>,
     bundle_write_failures: u64,
+    quarantine_synced: Option<u64>,
+    quarantine_failed: Option<u64>,
     #[cfg(test)]
     bundle_writes: u64,
     #[cfg(test)]
@@ -250,7 +264,7 @@ impl Engine {
         for gpu in upstream.keys() {
             known.entry(gpu.clone()).or_insert(Vendor::Unknown);
         }
-        Engine {
+        let mut engine = Engine {
             cfg,
             node,
             boot8,
@@ -297,11 +311,18 @@ impl Engine {
             },
             outbox: Vec::new(),
             bundle_write_failures: 0,
+            quarantine_synced: None,
+            quarantine_failed: None,
             #[cfg(test)]
             bundle_writes: 0,
             #[cfg(test)]
             fail_next_persist: false,
-        }
+        };
+        engine.sync_quarantine_state(Stamp {
+            mono_us: 0,
+            wall_ms: 0,
+        });
+        engine
     }
 
     pub fn handle(&mut self, env: Envelope) {
@@ -313,6 +334,28 @@ impl Engine {
                 "event handler panicked, event dropped".to_string(),
                 at,
             );
+        }
+        self.sync_quarantine_state(at);
+    }
+
+    fn sync_quarantine_state(&mut self, at: Stamp) {
+        let generation = self.quarantine.generation();
+        if self.quarantine_synced == Some(generation) {
+            return;
+        }
+        let state = self.quarantine.durable(&self.node.boot_id);
+        if state.entries.is_empty() && !self.writer.has_quarantine_state() {
+            self.quarantine_synced = Some(generation);
+            return;
+        }
+        match self.writer.write_quarantine_state(&state) {
+            Ok(()) => self.quarantine_synced = Some(generation),
+            Err(e) => {
+                if self.quarantine_failed != Some(generation) {
+                    self.quarantine_failed = Some(generation);
+                    self.warn("quarantine_state_write_failed", e.to_string(), at);
+                }
+            }
         }
     }
 
@@ -547,7 +590,9 @@ impl Engine {
         } else {
             at.mono_us
         };
-        if rec.backfilled && at.mono_us.saturating_sub(rec.ts_usec) > BACKFILL_QUARANTINE_MAX_AGE_US
+        if rec.backfilled
+            && scope != QuarantineScope::Boot
+            && at.mono_us.saturating_sub(rec.ts_usec) > BACKFILL_QUARANTINE_MAX_AGE_US
         {
             scope = QuarantineScope::None;
         }
@@ -598,6 +643,7 @@ impl Engine {
             _ => None,
         };
         for gpu in gpus {
+            let (raw_line, redactions) = self.redactor.redact_line(rec.raw.trim_end());
             let trigger = TriggerRec {
                 kind: classified.kind.clone(),
                 code,
@@ -608,10 +654,10 @@ impl Engine {
                 received_at: at,
                 event_time_us: rec.ts_usec,
                 backfilled: rec.backfilled,
-                raw: vec![self.redactor.redact_path(rec.raw.trim_end()).0],
+                raw: vec![raw_line],
                 class: Some(handling.class),
             };
-            self.dispatch_trigger(at, trigger, classified.vendor, handling, None);
+            self.dispatch_trigger(at, trigger, classified.vendor, handling, None, redactions);
         }
     }
 
@@ -633,7 +679,7 @@ impl Engine {
         let Some(pending) = self.pending_timeout.take() else {
             return;
         };
-        let line = self.redactor.redact_path(rec.raw.trim_end()).0;
+        let (line, counts) = self.redactor.redact_line(rec.raw.trim_end());
         let Some(state) = self
             .open
             .as_mut()
@@ -642,6 +688,7 @@ impl Engine {
             return;
         };
         state.dirty = true;
+        add_counts(&mut state.ring_redactions, &counts);
         if pid.is_none() {
             if let Some(timeout) = state.incident.triggers.get_mut(pending.index) {
                 timeout.raw.push(line);
@@ -707,7 +754,7 @@ impl Engine {
             class: policy.class,
             time_us: at.mono_us,
         };
-        self.dispatch_trigger(at, trigger, Vendor::Nvidia, handling, None);
+        self.dispatch_trigger(at, trigger, Vendor::Nvidia, handling, None, Vec::new());
     }
 
     fn on_ras(&mut self, at: Stamp, reading: RasReading) {
@@ -756,7 +803,7 @@ impl Engine {
                 class: policy.class,
                 time_us: at.mono_us,
             };
-            self.dispatch_trigger(at, trigger, Vendor::Amd, handling, None);
+            self.dispatch_trigger(at, trigger, Vendor::Amd, handling, None, Vec::new());
         }
     }
 
@@ -833,7 +880,14 @@ impl Engine {
             class: policy.class,
             time_us: at.mono_us,
         };
-        self.dispatch_trigger(at, trigger, Vendor::Unknown, handling, Some(dump));
+        self.dispatch_trigger(
+            at,
+            trigger,
+            Vendor::Unknown,
+            handling,
+            Some(dump),
+            Vec::new(),
+        );
     }
 
     fn on_stall(&mut self, at: Stamp, stall: StallRecord) {
@@ -913,8 +967,9 @@ impl Engine {
         vendor: Vendor,
         handling: Handling,
         attachment: Option<DevcdDump>,
+        redactions: Vec<RedactionCount>,
     ) {
-        if attachment.is_none() && self.try_merge(at, &rec) {
+        if attachment.is_none() && self.try_merge(at, &rec, &redactions) {
             return;
         }
         let placement = self.submit(
@@ -924,6 +979,7 @@ impl Engine {
                 vendor,
                 handling,
                 attachment,
+                redactions,
             },
         );
         self.remember(at, &rec, &placement);
@@ -940,7 +996,7 @@ impl Engine {
         }
     }
 
-    fn try_merge(&mut self, at: Stamp, rec: &TriggerRec) -> bool {
+    fn try_merge(&mut self, at: Stamp, rec: &TriggerRec, redactions: &[RedactionCount]) -> bool {
         let Some((gpu, code, source)) = mergeable(rec) else {
             return false;
         };
@@ -968,6 +1024,7 @@ impl Engine {
                 if let Some(existing) = state.incident.triggers.get_mut(index) {
                     existing.source = sources;
                     existing.raw.extend(rec.raw.iter().cloned());
+                    add_counts(&mut state.ring_redactions, redactions);
                     if source == SOURCE_KMSG {
                         existing.kind = rec.kind.clone();
                         existing.kmsg_seq = rec.kmsg_seq;
@@ -1143,6 +1200,10 @@ impl Engine {
             .iter()
             .map(|entry| self.redactor.redact_entry(entry, &mut ring_redactions))
             .collect();
+        for line in &self.kmsg_tail {
+            add_counts(&mut ring_redactions, &line.redactions);
+        }
+        add_counts(&mut ring_redactions, &sub.redactions);
         let incident = Incident {
             schema_version: SCHEMA_VERSION,
             incident_id: id.clone(),
@@ -1181,7 +1242,7 @@ impl Engine {
             backfilled,
             dirty: false,
             write_failed: false,
-            tail_pre: self.kmsg_tail.iter().cloned().collect(),
+            tail_pre: self.kmsg_tail.iter().map(|l| l.text.clone()).collect(),
             tail_post: Vec::new(),
         };
         if let Some(dump) = sub.attachment {
@@ -1216,6 +1277,7 @@ impl Engine {
         }
         state.incident.triggers.push(sub.rec);
         let index = state.incident.triggers.len() - 1;
+        add_counts(&mut state.ring_redactions, &sub.redactions);
         if let Some(dump) = sub.attachment {
             state.absorb(dump, attachment_cap);
         }
@@ -1587,10 +1649,11 @@ impl Engine {
         if self.cfg.kmsg_tail_records == 0 {
             return;
         }
-        let (line, _) = self.redactor.redact_path(raw);
+        let (line, redactions) = self.redactor.redact_line(raw);
         if let Some(state) = self.open.as_mut() {
             if state.tail_post.len() < self.cfg.kmsg_tail_records {
                 state.tail_post.push(line.clone());
+                add_counts(&mut state.ring_redactions, &redactions);
             } else if !state
                 .incident
                 .collection
@@ -1606,7 +1669,10 @@ impl Engine {
                 state.dirty = true;
             }
         }
-        self.kmsg_tail.push_back(line);
+        self.kmsg_tail.push_back(TailLine {
+            text: line,
+            redactions,
+        });
         while self.kmsg_tail.len() > self.cfg.kmsg_tail_records {
             self.kmsg_tail.pop_front();
         }
@@ -2851,6 +2917,174 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("noise 3"));
         assert!(lines[2].contains("Xid"));
+    }
+
+    fn state_entries(h: &H) -> Vec<serde_json::Value> {
+        let text = fs::read_to_string(h.dir().join("quarantine.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["boot_id"], BOOT);
+        value["entries"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn an_until_recovery_quarantine_is_written_to_the_state_dir_until_the_reset() {
+        let mut h = H::new();
+        h.kmsg(TIMEOUT, &AMD_DEV);
+        let entries = state_entries(&h);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["target"], format!("gpu:{AMD}"));
+        assert_eq!(entries[0]["until"], "until_recovery");
+        h.kmsg(RESET_DONE, &AMD_DEV);
+        assert!(state_entries(&h).is_empty());
+    }
+
+    #[test]
+    fn a_boot_quarantine_is_written_to_the_state_dir() {
+        let mut h = H::new();
+        h.xid(NV_XID, 79);
+        let entries = state_entries(&h);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["target"], format!("gpu:{NV}"));
+        assert_eq!(entries[0]["until"], "boot");
+    }
+
+    #[test]
+    fn an_incident_quarantine_is_not_written_to_the_state_dir() {
+        let mut h = H::new();
+        h.xid(NV_XID, 48);
+        assert!(h.quarantine.contains(&Target::Gpu(bdf(NV))));
+        let path = h.dir().join("quarantine.json");
+        assert!(!path.exists() || state_entries(&h).is_empty());
+    }
+
+    fn backfilled_after(h: &mut H, message: &str, age_seconds: u64) {
+        let mut rec = h.record(message, &[]);
+        rec.backfilled = true;
+        h.clock.advance_ms(age_seconds * 1000);
+        h.send(Event::Kmsg(rec));
+    }
+
+    #[test]
+    fn an_old_backfilled_boot_xid_still_quarantines_until_reboot() {
+        let mut h = H::new();
+        backfilled_after(
+            &mut h,
+            &format!("NVRM: Xid (PCI:{NV_XID}): 79, GPU has fallen off the bus."),
+            1000,
+        );
+        assert_eq!(
+            h.quarantine.scope_of(&Target::Gpu(bdf(NV))),
+            Some(QuarantineScope::Boot)
+        );
+    }
+
+    const RESET_REQUIRED: &str =
+        "GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)";
+
+    #[test]
+    fn an_old_backfilled_reset_request_starts_no_quarantine() {
+        let mut h = H::new();
+        backfilled_after(
+            &mut h,
+            &format!("NVRM: Xid (PCI:{NV_XID}): 154, {RESET_REQUIRED}"),
+            1000,
+        );
+        assert!(h.quarantine.snapshot().is_empty());
+        assert_eq!(h.only().triggers.len(), 1);
+    }
+
+    #[test]
+    fn a_recent_backfilled_reset_request_quarantines_until_recovery() {
+        let mut h = H::new();
+        backfilled_after(
+            &mut h,
+            &format!("NVRM: Xid (PCI:{NV_XID}): 154, {RESET_REQUIRED}"),
+            100,
+        );
+        assert_eq!(
+            h.quarantine.scope_of(&Target::Gpu(bdf(NV))),
+            Some(QuarantineScope::UntilRecovery)
+        );
+    }
+
+    #[test]
+    fn the_pre_trigger_tail_stays_frozen_under_a_post_open_storm() {
+        let cfg = Config {
+            kmsg_tail_records: 3,
+            ..Config::default()
+        };
+        let mut h = H::with(cfg);
+        for i in 0..3 {
+            h.kmsg(&format!("before {i}"), &[]);
+        }
+        h.xid(NV_XID, 79);
+        for i in 0..40 {
+            h.kmsg(&format!("storm {i}"), &[]);
+        }
+        h.engine.shutdown(h.now());
+        let inc = h.only();
+        let tail = h.file(&inc.incident_id, "kmsg-tail.txt");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 6, "{tail}");
+        assert!(lines[0].contains("before 1"));
+        assert!(lines[1].contains("before 2"));
+        assert!(lines[2].contains("Xid"));
+        assert!(lines[3].contains("storm 0"));
+        assert!(lines[5].contains("storm 2"));
+    }
+
+    #[test]
+    fn a_post_open_storm_sets_the_tail_truncation_flag_only_when_it_overflows() {
+        let cfg = Config {
+            kmsg_tail_records: 3,
+            ..Config::default()
+        };
+        let mut quiet = H::with(cfg.clone());
+        quiet.xid(NV_XID, 79);
+        quiet.kmsg("after 0", &[]);
+        quiet.engine.shutdown(quiet.now());
+        assert!(
+            !quiet
+                .only()
+                .collection
+                .truncated
+                .iter()
+                .any(|t| t == "kmsg-tail-after-open")
+        );
+
+        let mut storm = H::with(cfg);
+        storm.xid(NV_XID, 79);
+        for i in 0..10 {
+            storm.kmsg(&format!("storm {i}"), &[]);
+        }
+        storm.engine.shutdown(storm.now());
+        assert!(
+            storm
+                .only()
+                .collection
+                .truncated
+                .iter()
+                .any(|t| t == "kmsg-tail-after-open")
+        );
+    }
+
+    #[test]
+    fn tail_and_trigger_redactions_are_counted_in_the_bundle() {
+        let mut h = H::new();
+        h.kmsg(
+            &format!("NVRM: Xid (PCI:{NV_XID}): 79, GPU fell off, audit path=/home/alice/x"),
+            &[],
+        );
+        h.kmsg("audit path=/home/bob/y", &[]);
+        h.engine.shutdown(h.now());
+        let inc = h.only();
+        let count = inc
+            .collection
+            .redacted
+            .iter()
+            .find(|r| r.rule == "home_path")
+            .map_or(0, |r| r.count);
+        assert_eq!(count, 3, "{:?}", inc.collection.redacted);
     }
 
     #[test]

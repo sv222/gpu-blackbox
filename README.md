@@ -409,6 +409,7 @@ Each incident gets a directory under the state dir:
   kmsg-cursor.json
   devcd-handled.json
   suppressed.jsonl
+  quarantine.json
   incidents/
     <incident_id>/
       incident.json
@@ -620,7 +621,7 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 - One incident keeps at most 1000 triggers. More are counted in `collection.triggers_dropped` and written to `followups.jsonl` of the same incident.
 - A long fault on one GPU (same GPU, same kind, within `chronic_seconds`) does not make new bundles. It adds lines to `followups.jsonl` of the earlier incident. If the earlier bundle is gone (rotated out or removed), the trigger opens a new incident.
 - At most `max_new_incidents_per_hour` bundles per node for application and informational triggers. Hardware triggers have no cap. `suppressed.jsonl` keeps one line per GPU and kind with a count, and rotates at 1 MiB.
-- At startup, `boot` and `until_recovery` quarantines of bundles from the current boot are restored. A restart does not probe a GPU that faulted earlier in the same boot.
+- At startup, `boot` quarantines of bundles from the current boot are restored. An `until_recovery` quarantine is restored only if `quarantine.json` in the state dir still lists it (the daemon removes the entry when the recovery is seen). A restart does not probe a GPU that faulted earlier in the same boot.
 - At startup the daemon reads old kernel lines (backfill). A fault during boot or during a restart is often the most important one. These triggers are marked `backfilled: true`. The ring is empty then, so such a bundle has no pre-fault data.
 
 ## Limits
@@ -639,7 +640,7 @@ Read this before you trust a bundle.
 - `snapshot` and `doctor` stop after `--timeout` seconds (default 30) when a driver read is stuck, and exit with code 3. The stuck thread is left behind. See [Stuck driver reads](#stuck-driver-reads). The `snapshot` output is redacted with the same rules as bundles.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - The daemon does not query a GPU while that GPU is quarantined. With the default policy:
-  - Xid 79, 119 and 120 (scope `boot`): no queries until reboot. NVML does not register a GPU with this quarantine when the daemon starts.
+  - Xid 79, 119 and 120 (scope `boot`): no queries until reboot. NVML does not look up, register or sample a GPU with this quarantine: it opens GPUs by PCI address from `/proc/driver/nvidia/gpus`, and a hang on any other GPU is attributed to that GPU by the in-flight guard.
   - Xid 154 with a recovery action of GPU reset (scope `until_recovery`): no queries until the driver reports `None` again.
   - Xid 48, 62, 63, 64, 74, 92, 94, 95, 140, 143, 144 to 150, 155, 157 and 158 (scope `incident`): no queries until the incident closes.
   - Xid 13, 31, 43, 45 and 61 (scope `none`): there is no quarantine, so the GPU is queried as usual. These are application-level faults and the GPU is usually fine.
@@ -683,7 +684,7 @@ The command with `incidents/<incident_id>` removes one bundle. The other command
 - Removing a bundle does not stop the daemon from seeing new faults. A later fault of the same kind on the same GPU opens a new incident, because the earlier bundle is gone.
 - `kmsg-cursor.json` records the last kernel log record that the daemon handled in this boot. If you remove it, the next start has no cursor. The daemon then reads the old records still in the kernel log as backfill, up to `max_backfill_incidents`. A fault that is still in `dmesg` can make a new bundle with `backfilled: true` and no pre-fault data. If you remove only a bundle and keep the cursor, that fault does not come back. After a reboot, the cursor of the old boot is ignored.
 - `devcd-handled.json` lists the devcoredump entries that the daemon has handled in this boot. If you remove it, entries that are still in `/sys/class/devcoredump` are handled again at the next start.
-- At start, the daemon restores `boot` and `until_recovery` quarantines from the bundles of the current boot. If you remove such a bundle, the quarantine is gone after a restart. The daemon may then query a GPU that faulted earlier in the same boot.
+- At start, the daemon restores `boot` quarantines from the bundles of the current boot, and `until_recovery` quarantines that `quarantine.json` still lists. If you remove such a bundle, the quarantine is gone after a restart. The daemon may then query a GPU that faulted earlier in the same boot.
 - Removing `suppressed.jsonl` only removes the record of suppressed triggers.
 - Removing `gpu-history.jsonl` and `gpu-history.jsonl.1` erases the GPU history. `history` then knows only the bundles that are left.
 
