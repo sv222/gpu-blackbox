@@ -103,7 +103,7 @@ fn pick_path(text: &str) -> String {
     let names_a_workload = |e: &&Entry<'_>| {
         e.path.contains("kubepods")
             || e.path.split(['/', '-', '.']).any(is_hex64)
-            || e.path.contains("/pod")
+            || names_a_pod(e.path)
     };
     let not_root = |e: &&Entry<'_>| e.path != "/" && !e.path.is_empty();
     all.iter()
@@ -117,6 +117,16 @@ fn pick_path(text: &str) -> String {
         .or_else(cpu)
         .map(|e| e.path.to_string())
         .unwrap_or_default()
+}
+
+fn names_a_pod(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let seg = seg
+            .strip_suffix(".slice")
+            .or_else(|| seg.strip_suffix(".scope"))
+            .unwrap_or(seg);
+        seg.strip_prefix("pod").is_some_and(is_uid)
+    })
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -200,6 +210,28 @@ mod tests {
         assert_eq!(
             parse_cgroup(&text).container_id.as_deref(),
             Some(id.as_str())
+        );
+    }
+
+    #[test]
+    fn a_podman_service_path_is_not_taken_for_a_pod() {
+        let id = "c".repeat(64);
+        let text = format!("0::/system.slice/podman.service\n5:memory:/docker/{id}\n");
+        let got = parse_cgroup(&text);
+        assert_eq!(got.container_id.as_deref(), Some(id.as_str()));
+        assert_eq!(got.cgroup_path, format!("/docker/{id}"));
+    }
+
+    #[test]
+    fn a_cgroupfs_pod_segment_still_names_a_workload() {
+        let id = "d".repeat(64);
+        let text = format!(
+            "0::/pod1a2b3c4d-0000-1111-2222-333344445555/{id}\n1:name=systemd:/system.slice/podman.service\n"
+        );
+        let got = parse_cgroup(&text);
+        assert_eq!(
+            got.pod_uid.as_deref(),
+            Some("1a2b3c4d-0000-1111-2222-333344445555")
         );
     }
 
