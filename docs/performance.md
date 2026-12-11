@@ -45,6 +45,10 @@ The chart sets a memory request of 64Mi and a limit of 512Mi. The limit fits abo
 
 One incident bundle is limited by `max_bundle_bytes` (default 64 MiB). The state dir is limited by `max_total_bytes` (default 1 GiB) and `max_incidents` (default 50). A storm of 6,000 Xid lines in 12 s gave one incident of about 19 MB and 132 MB RSS with 2,000 extra processes.
 
+## Sizing under a fault storm
+
+The formula above is for an idle node. A node that logs many Xid lines uses more memory. In a lab soak with 303 GPU-holding processes and about 2,000 Xid lines per minute, RSS was 105 MB after 330 s, not the 18 MB the formula gives. It kept growing at about 240 MB per hour and reached the 512Mi chart limit after 1 h 55 min, so the kernel killed the pod and Kubernetes restarted it. CPU, file descriptors, threads and the state dir stayed flat. This storm is much larger than a normal fault. Bundles and `history` survive a restart. If your nodes can log a storm of this size for hours, raise `resources.limits.memory` and watch the pod restarts.
+
 ## Measure it yourself
 
 ```
