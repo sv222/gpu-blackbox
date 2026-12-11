@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::mock_lib;
 use gpu_blackbox::config::Config;
 use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
@@ -46,15 +49,6 @@ fn put(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
-}
-
-fn mock_lib() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.ancestors()
-        .skip(1)
-        .map(|d| d.join("libmock_nvml.so"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("run cargo build --workspace first"))
 }
 
 fn mono_us() -> u64 {
