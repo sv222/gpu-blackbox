@@ -100,7 +100,19 @@ fn pick_path(text: &str) -> String {
                 .any(|c| c == "cpu" || c == "cpuacct")
         })
     };
-    unified
+    let names_a_workload = |e: &&Entry<'_>| {
+        e.path.contains("kubepods")
+            || e.path.split(['/', '-', '.']).any(is_hex64)
+            || e.path.contains("/pod")
+    };
+    let not_root = |e: &&Entry<'_>| e.path != "/" && !e.path.is_empty();
+    all.iter()
+        .find(|e| names_a_workload(e) && e.controllers.is_empty())
+        .or_else(|| all.iter().find(names_a_workload))
+        .or_else(|| unified.filter(not_root))
+        .or_else(|| memory().filter(not_root))
+        .or_else(|| cpu().filter(not_root))
+        .or(unified)
         .or_else(memory)
         .or_else(cpu)
         .map(|e| e.path.to_string())
@@ -165,6 +177,31 @@ mod tests {
     use super::*;
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_hybrid_host_reads_the_pod_from_the_v1_lines_when_the_unified_line_is_the_root() {
+        let id = "a".repeat(64);
+        let text = format!(
+            "12:memory:/kubepods/burstable/pod1a2b3c4d-0000-1111-2222-333344445555/{id}\n1:name=systemd:/kubepods/burstable/pod1a2b3c4d-0000-1111-2222-333344445555/{id}\n0::/\n"
+        );
+        let got = parse_cgroup(&text);
+        assert_eq!(got.container_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            got.pod_uid.as_deref(),
+            Some("1a2b3c4d-0000-1111-2222-333344445555")
+        );
+        assert_eq!(got.qos.as_deref(), Some("burstable"));
+    }
+
+    #[test]
+    fn a_hybrid_host_with_a_systemd_unified_line_keeps_the_workload_line() {
+        let id = "b".repeat(64);
+        let text = format!("5:memory:/docker/{id}\n0::/system.slice/containerd.service\n");
+        assert_eq!(
+            parse_cgroup(&text).container_id.as_deref(),
+            Some(id.as_str())
+        );
+    }
 
     #[test]
     fn cgroup_v2_containerd() {
