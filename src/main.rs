@@ -46,11 +46,11 @@ struct Cli {
 
 #[derive(Args)]
 struct Source {
-    #[arg(long, default_value = "/")]
+    #[arg(long, default_value = "/", help = "Read this directory as the root of the node")]
     root: PathBuf,
     #[arg(long, hide = true)]
     fixture_fs: bool,
-    #[arg(long)]
+    #[arg(long, help = "Config file (default /etc/gpu-blackbox/config.toml)")]
     config: Option<PathBuf>,
 }
 
@@ -68,51 +68,61 @@ enum HistoryFormat {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Run the daemon: keep a ring of node snapshots and write a bundle when a GPU faults")]
     Run {
         #[command(flatten)]
         source: Source,
-        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        #[arg(long, default_value = DEFAULT_STATE_DIR, help = "Where bundles are written")]
         state_dir: PathBuf,
     },
+    #[command(about = "Check each data source on this node and print what to fix")]
     Doctor {
         #[command(flatten)]
         source: Source,
-        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        #[arg(long, default_value = DEFAULT_STATE_DIR, help = "State dir to check")]
         state_dir: PathBuf,
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_name = "SECONDS", help = "Total time for all checks", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
+    #[command(about = "Print one redacted node snapshot as JSON")]
     Snapshot {
         #[command(flatten)]
         source: Source,
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_name = "SECONDS", help = "Stop after this time if a driver read is stuck", default_value_t = DEFAULT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
+    #[command(about = "Print the JSON Schema of incident.json")]
     Schema,
+    #[command(about = "Replay a recorded scenario with no GPU and no root, and write the bundle it would write")]
     Replay {
+        #[arg(value_name = "SCENARIO_DIR", help = "Directory with scenario.toml")]
         scenario_dir: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Directory for the output (state/ and access.log)")]
         out: PathBuf,
     },
+    #[command(about = "Turn one incident bundle into a postmortem")]
     Report {
+        #[arg(value_name = "BUNDLE_DIR", help = "Bundle directory with incident.json")]
         bundle_dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = ReportFormat::Md)]
+        #[arg(long, value_enum, default_value_t = ReportFormat::Md, help = "Output format")]
         format: ReportFormat,
-        #[arg(long)]
+        #[arg(long, help = "Write to this file instead of stdout")]
         out: Option<PathBuf>,
     },
+    #[command(about = "Show which GPU keeps failing across boots, with a verdict replace, watch or ok")]
     History {
-        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        #[arg(long, default_value = DEFAULT_STATE_DIR, help = "State dir of the daemon")]
         state_dir: PathBuf,
-        #[arg(long, default_value_t = DEFAULT_DAYS)]
+        #[arg(long, default_value_t = DEFAULT_DAYS, help = "Look back this many days")]
         days: u64,
-        #[arg(long, value_enum, default_value_t = HistoryFormat::Text)]
+        #[arg(long, value_enum, default_value_t = HistoryFormat::Text, help = "Output format")]
         format: HistoryFormat,
     },
+    #[command(about = "Print one line for node-problem-detector: exit 0 ok, 1 fault, 2 unknown")]
     NpdCheck {
-        #[arg(long, default_value = DEFAULT_STATE_DIR)]
+        #[arg(long, default_value = DEFAULT_STATE_DIR, help = "State dir of the daemon")]
         state_dir: PathBuf,
-        #[arg(long, default_value_t = DEFAULT_SINCE_SECONDS)]
+        #[arg(long, default_value_t = DEFAULT_SINCE_SECONDS, help = "Look back this many seconds")]
         since: u64,
     },
 }
