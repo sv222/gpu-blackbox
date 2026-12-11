@@ -521,3 +521,73 @@ fn history_on_a_missing_state_dir_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
 }
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_missing_root_exits_2_with_a_next_step() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "");
+    let out = run(&[
+        "snapshot",
+        "--root",
+        "/nonexistent-gbb-root",
+        "--config",
+        path_arg(&config),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let text = stderr_of(&out);
+    assert!(text.contains("--root /nonexistent-gbb-root"), "{text}");
+    assert!(text.contains("not a directory"), "{text}");
+}
+
+#[test]
+fn a_missing_config_file_says_how_to_fix_it() {
+    let out = run(&[
+        "doctor",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        "/nonexistent-gbb-config.toml",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_of(&out).contains("--config"), "{out:?}");
+}
+
+#[test]
+fn path_errors_of_the_read_commands_have_a_next_step() {
+    let report = run(&["report", "/nonexistent-gbb-bundle"]);
+    assert_eq!(report.status.code(), Some(2));
+    assert!(stderr_of(&report).contains("incident.json"));
+
+    let history = run(&["history", "--state-dir", "/nonexistent-gbb-state"]);
+    assert_eq!(history.status.code(), Some(2));
+    assert!(stderr_of(&history).contains("--state-dir"));
+
+    let npd = run(&["npd-check", "--state-dir", "/nonexistent-gbb-state"]);
+    assert_eq!(npd.status.code(), Some(2));
+    assert!(stderr_of(&npd).contains("--state-dir"));
+
+    let replay = run(&["replay", "/nonexistent-gbb-scenario", "--out", "/tmp/gbb-x"]);
+    assert_eq!(replay.status.code(), Some(2));
+    assert!(stderr_of(&replay).contains("scenario.toml"));
+}
+
+#[test]
+fn a_bad_redact_extra_names_the_key() {
+    let cfg_dir = TempDir::new().unwrap();
+    let config = config_file(cfg_dir.path(), "redact_extra = [\"(\"]\n");
+    let out = run(&[
+        "snapshot",
+        "--root",
+        path_arg(&basic_root()),
+        "--fixture-fs",
+        "--config",
+        path_arg(&config),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_of(&out).contains("redact_extra"), "{out:?}");
+}
