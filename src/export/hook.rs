@@ -90,7 +90,7 @@ impl Report {
                 tracing::warn!(%program, %incident, %event, elapsed_ms, "on_incident hook was killed because the daemon is stopping");
             }
             Outcome::SpawnFailed(e) => {
-                tracing::warn!(%program, %incident, %event, error = %e, "cannot start the on_incident hook");
+                tracing::warn!(%program, %incident, %event, error = %e, "cannot start the on_incident hook: use an absolute path to an executable file as the first on_incident entry");
             }
             Outcome::WaitFailed(e) => {
                 tracing::warn!(%program, %incident, %event, error = %e, "cannot wait for the on_incident hook");

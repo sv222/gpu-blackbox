@@ -247,9 +247,17 @@ fn read_bundles(state_dir: &Path, loaded: &mut Loaded) {
 }
 
 pub fn load(state_dir: &Path) -> Result<Loaded, String> {
-    let meta = fs::metadata(state_dir).map_err(|e| format!("{}: {e}", state_dir.display()))?;
+    let meta = fs::metadata(state_dir).map_err(|e| {
+        format!(
+            "{}: {e}. Pass the daemon state dir with --state-dir",
+            state_dir.display()
+        )
+    })?;
     if !meta.is_dir() {
-        return Err(format!("{} is not a directory", state_dir.display()));
+        return Err(format!(
+            "{} is not a directory. Pass the daemon state dir with --state-dir",
+            state_dir.display()
+        ));
     }
     let mut loaded = Loaded::default();
     read_ledger_file(&state_dir.join(ROTATED_FILE), &mut loaded);

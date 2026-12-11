@@ -56,24 +56,33 @@ pub struct RunOpts {
 pub enum DaemonError {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("redaction rules: {0}")]
+    #[error("invalid redact_extra in the config: {0}")]
     Redact(regex::Error),
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}. {hint}", path.display())]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
+        hint: &'static str,
     },
     #[error("cannot start a daemon thread: {0}")]
     Spawn(io::Error),
 }
 
-fn io_err(path: &Path) -> impl FnOnce(io::Error) -> DaemonError + '_ {
+fn io_err<'a>(
+    path: &'a Path,
+    hint: &'static str,
+) -> impl FnOnce(io::Error) -> DaemonError + 'a {
     move |source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
+        hint,
     }
 }
+
+const STATE_DIR_HINT: &str =
+    "Create the directory and make it writable for this user, or pass another one with --state-dir";
+const ACCESS_LOG_HINT: &str = "Set GBB_ACCESS_LOG to a path in an existing directory";
 
 fn open_fs(opts: &RunOpts, access_log: Option<&Path>) -> Result<Arc<dyn RootFs>, DaemonError> {
     if !opts.fixture {
@@ -81,7 +90,8 @@ fn open_fs(opts: &RunOpts, access_log: Option<&Path>) -> Result<Arc<dyn RootFs>,
     }
     match access_log {
         Some(path) => {
-            let fs = FixtureFs::with_access_log(opts.root.clone(), path).map_err(io_err(path))?;
+            let fs = FixtureFs::with_access_log(opts.root.clone(), path)
+                .map_err(io_err(path, ACCESS_LOG_HINT))?;
             Ok(Arc::new(fs))
         }
         None => Ok(Arc::new(FixtureFs::new(opts.root.clone()))),
@@ -283,7 +293,8 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
 
     let node = read_node(&*fs);
     let writer =
-        BundleWriter::new(opts.state_dir.clone(), &cfg).map_err(io_err(&opts.state_dir))?;
+        BundleWriter::new(opts.state_dir.clone(), &cfg)
+        .map_err(io_err(&opts.state_dir, STATE_DIR_HINT))?;
     log_startup_sweep(writer.mark_interrupted_on_startup());
 
     let quarantine = Quarantine::new();
