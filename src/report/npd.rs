@@ -414,11 +414,16 @@ pub fn check_class_at(
         }
         flagged.push((s, held));
     }
-    flagged.sort_by(|(a, _), (b, _)| {
-        b.incident
-            .opened_at
-            .wall_ms
-            .cmp(&a.incident.opened_at.wall_ms)
+    flagged.sort_by(|(a, a_held), (b, b_held)| {
+        a_held
+            .is_empty()
+            .cmp(&b_held.is_empty())
+            .then_with(|| {
+                b.incident
+                    .opened_at
+                    .wall_ms
+                    .cmp(&a.incident.opened_at.wall_ms)
+            })
             .then_with(|| a.incident.incident_id.cmp(&b.incident.incident_id))
     });
     if let Some(((lead, held), rest)) = flagged.split_first() {
@@ -911,6 +916,10 @@ mod tests {
     }
 
     fn write_boot_held_bundle(state: &Path, id: &str, gpus: &[&str], opened_ms: i64) {
+        write_held_bundle_of(state, id, "boot-a", gpus, opened_ms);
+    }
+
+    fn write_held_bundle_of(state: &Path, id: &str, boot: &str, gpus: &[&str], opened_ms: i64) {
         let dir = state.join("incidents").join(id);
         fs::create_dir_all(&dir).unwrap();
         let triggers: Vec<(serde_json::Value, Option<&str>)> = gpus
@@ -922,7 +931,7 @@ mod tests {
                 )
             })
             .collect();
-        let mut value = incident_json(id, "boot-a", opened_ms, &triggers);
+        let mut value = incident_json(id, boot, opened_ms, &triggers);
         value["quarantine"] = json!(
             gpus.iter()
                 .map(|g| json!({"target": format!("gpu:{g}"), "reason": "nvidia_xid", "until": "boot"}))
@@ -997,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_unheld_incident_still_names_the_gpus_held_by_an_older_one() {
+    fn the_newest_held_incident_leads_when_a_newer_one_holds_nothing() {
         let state = TempDir::new().unwrap();
         write_boot_held_bundle(
             state.path(),
@@ -1008,14 +1017,16 @@ mod tests {
         let dir = state.path().join("incidents").join("inc-b");
         fs::create_dir_all(&dir).unwrap();
         let triggers = [(
-            json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+            json!({"kind": "nvidia_xid", "code": 48, "pid": null, "name": null}),
             Some("0000:07:00.0"),
         )];
         let value = incident_json("inc-b", "boot-a", OPENED_MS, &triggers);
         fs::write(dir.join("incident.json"), value.to_string()).unwrap();
         let line = check_now(state.path()).line();
-        assert!(line.contains("0000:07:00.0"), "{line}");
-        assert!(line.contains("0000:03:00.0"), "{line}");
+        assert_eq!(
+            line, "GPU fault: nvidia_xid 79 on 0000:03:00.0 bundle inc-a",
+            "{line}"
+        );
     }
 
     #[test]
