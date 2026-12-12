@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -6,10 +7,24 @@ use std::sync::{Mutex, PoisonError};
 
 use super::RootFs;
 
-#[derive(Default)]
+const MAX_KEPT_ACCESSES: usize = 65_536;
+
 struct AccessLog {
-    entries: Vec<String>,
+    total: usize,
+    kept: VecDeque<String>,
+    recording: bool,
     sink: Option<File>,
+}
+
+impl AccessLog {
+    fn new(recording: bool, sink: Option<File>) -> Self {
+        AccessLog {
+            total: 0,
+            kept: VecDeque::new(),
+            recording,
+            sink,
+        }
+    }
 }
 
 pub struct FixtureFs {
@@ -56,7 +71,14 @@ impl FixtureFs {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            log: Mutex::new(AccessLog::default()),
+            log: Mutex::new(AccessLog::new(true, None)),
+        }
+    }
+
+    pub fn unlogged(root: PathBuf) -> Self {
+        Self {
+            root,
+            log: Mutex::new(AccessLog::new(false, None)),
         }
     }
 
@@ -68,10 +90,7 @@ impl FixtureFs {
             .open(path)?;
         Ok(Self {
             root,
-            log: Mutex::new(AccessLog {
-                entries: Vec::new(),
-                sink: Some(sink),
-            }),
+            log: Mutex::new(AccessLog::new(true, Some(sink))),
         })
     }
 
@@ -80,24 +99,33 @@ impl FixtureFs {
     }
 
     pub fn access_mark(&self) -> usize {
-        self.log().entries.len()
+        self.log().total
     }
 
     pub fn accesses_since(&self, mark: usize) -> Vec<String> {
         let log = self.log();
-        log.entries
-            .get(mark..)
-            .map(<[String]>::to_vec)
-            .unwrap_or_default()
+        let first = log.total - log.kept.len();
+        log.kept
+            .iter()
+            .skip(mark.saturating_sub(first))
+            .cloned()
+            .collect()
     }
 
     fn record(&self, entry: String) {
         let mut log = self.log();
-        let index = log.entries.len();
+        if !log.recording {
+            return;
+        }
+        let index = log.total;
         if let Some(sink) = log.sink.as_mut() {
             let _ = sink.write_all(format!("{index} {entry}\n").as_bytes());
         }
-        log.entries.push(entry);
+        log.total += 1;
+        if log.kept.len() == MAX_KEPT_ACCESSES {
+            log.kept.pop_front();
+        }
+        log.kept.push_back(entry);
     }
 
     fn encoded(&self, path: &str) -> PathBuf {
@@ -336,6 +364,52 @@ mod tests {
             fx.read_dir("/sys/dev/char/226:128").unwrap(),
             vec!["device"]
         );
+    }
+
+    #[test]
+    fn access_log_keeps_a_bounded_tail_and_counts_every_access() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        let total = super::MAX_KEPT_ACCESSES * 3 + 7;
+        for _ in 0..total {
+            fx.read_to_string("/a", 10).unwrap();
+        }
+        assert_eq!(fx.access_mark(), total);
+        assert_eq!(fx.log().kept.len(), super::MAX_KEPT_ACCESSES);
+        assert_eq!(fx.accesses_since(0).len(), super::MAX_KEPT_ACCESSES);
+        assert_eq!(fx.accesses_since(total - 2), vec!["/a", "/a"]);
+        assert!(fx.accesses_since(total).is_empty());
+    }
+
+    #[test]
+    fn access_marks_taken_before_the_tail_window_still_work() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        put(dir.path(), "b", "2");
+        let fx = FixtureFs::new(dir.path().to_path_buf());
+        fx.read_to_string("/a", 10).unwrap();
+        let mark = fx.access_mark();
+        for _ in 0..super::MAX_KEPT_ACCESSES {
+            fx.read_to_string("/a", 10).unwrap();
+        }
+        fx.read_to_string("/b", 10).unwrap();
+        let since = fx.accesses_since(mark);
+        assert_eq!(since.len(), super::MAX_KEPT_ACCESSES);
+        assert_eq!(since.last().map(String::as_str), Some("/b"));
+    }
+
+    #[test]
+    fn unlogged_fixture_keeps_nothing() {
+        let dir = TempDir::new().unwrap();
+        put(dir.path(), "a", "1");
+        let fx = FixtureFs::unlogged(dir.path().to_path_buf());
+        for _ in 0..1000 {
+            fx.read_to_string("/a", 10).unwrap();
+        }
+        assert_eq!(fx.access_mark(), 0);
+        assert!(fx.log().kept.is_empty());
+        assert!(fx.accesses_since(0).is_empty());
     }
 
     #[test]
