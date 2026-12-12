@@ -43,7 +43,7 @@ This is the report for the `xid79-single` golden bundle, shortened.
 
 ## Who held the GPU
 
-The daemon's own process is never listed, although the NVML library keeps the GPU device files open.
+The daemon's own process is never listed, although the NVML library keeps the GPU device files open. A separate `gpu-blackbox` command (for example `snapshot` while the daemon runs) does not list the running daemon either: a process is skipped when its name is `gpu-blackbox` and its executable is the same file as the scanning process (a binary replaced on disk still matches). A renamed binary is listed.
 
 | GPU | PID | Command | Pod UID | Container | VRAM | Confidence | Notes |
 |---|---|---|---|---|---|---|---|
