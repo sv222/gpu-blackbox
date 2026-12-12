@@ -1,5 +1,6 @@
 0 /proc/driver/nvidia/gpus
 0 /proc/devices
+0 /proc/self
 0 /proc
 0 /proc/7400/stat
 0 /proc/7400/fd
@@ -19,6 +20,7 @@
 0 /sys/class/devcoredump
 1 /proc/driver/nvidia/gpus
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/7400/stat
 1 /proc/7400/fd
@@ -37,6 +39,7 @@
 1 /sys/class/devcoredump
 2 /proc/driver/nvidia/gpus
 2 /proc/devices
+2 /proc/self
 2 /proc
 2 /proc/7400/stat
 2 /proc/7400/fd
@@ -55,6 +58,7 @@
 2 /sys/class/devcoredump
 3 /proc/driver/nvidia/gpus
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/7400/stat
 3 /proc/7400/fd
@@ -73,6 +77,7 @@
 3 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -87,6 +92,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -101,24 +107,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
-4 /proc
-4 /proc/7400/stat
-4 /proc/7400/fd
-4 /proc/7400/fd/3
-4 stat:/proc/7400/fd/3
-4 /sys/dev/char/226:128/device
-4 /proc/7400/fdinfo/3
-4 /proc/7400/comm
-4 /proc/7400/status
-4 /proc/7400/cgroup
-4 /sys/class/drm
-4 /sys/class/drm/card0/device
-4 /sys/class/drm/card0/device/ras
-4 /sys/class/drm/card0/device/ras/gfx_err_count
-4 /sys/class/drm/card0/device/ras/umc_err_count
-4 /sys/class/devcoredump
-4 /proc/driver/nvidia/gpus
-4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -137,6 +126,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -155,6 +145,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -173,6 +164,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -191,6 +183,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -209,6 +202,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -227,6 +221,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -245,6 +240,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -263,6 +259,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -281,6 +278,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -299,6 +297,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -317,6 +316,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -335,6 +335,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -353,6 +354,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -371,6 +373,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -389,6 +392,7 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd
@@ -407,6 +411,26 @@
 4 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
+4 /proc
+4 /proc/7400/stat
+4 /proc/7400/fd
+4 /proc/7400/fd/3
+4 stat:/proc/7400/fd/3
+4 /sys/dev/char/226:128/device
+4 /proc/7400/fdinfo/3
+4 /proc/7400/comm
+4 /proc/7400/status
+4 /proc/7400/cgroup
+4 /sys/class/drm
+4 /sys/class/drm/card0/device
+4 /sys/class/drm/card0/device/ras
+4 /sys/class/drm/card0/device/ras/gfx_err_count
+4 /sys/class/drm/card0/device/ras/umc_err_count
+4 /sys/class/devcoredump
+4 /proc/driver/nvidia/gpus
+4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7400/stat
 4 /proc/7400/fd

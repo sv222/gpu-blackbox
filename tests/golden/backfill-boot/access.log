@@ -8,6 +8,7 @@
 2 /proc/driver/nvidia/gpus/0000:db:00.0/information
 2 /proc/driver/nvidia/version
 2 /proc/devices
+2 /proc/self
 2 /proc
 2 /proc/4100/stat
 2 /proc/4100/fd
@@ -61,6 +62,7 @@
 3 /proc/driver/nvidia/gpus/0000:db:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -112,6 +114,7 @@
 4 /proc/driver/nvidia/gpus/0000:db:00.0/information
 4 /proc/driver/nvidia/version
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/4100/stat
 4 /proc/4100/fd
@@ -163,6 +166,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -214,6 +218,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -265,6 +270,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -316,6 +322,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -367,6 +374,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -418,6 +426,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -469,6 +478,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -520,6 +530,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -571,6 +582,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -622,6 +634,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -673,6 +686,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -724,6 +738,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -775,6 +790,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -826,6 +842,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -877,6 +894,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -928,6 +946,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -979,6 +998,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1030,6 +1050,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1081,6 +1102,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1132,6 +1154,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1183,6 +1206,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1234,6 +1258,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1285,6 +1310,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1336,6 +1362,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1387,6 +1414,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1438,6 +1466,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1489,6 +1518,7 @@
 5 /proc/driver/nvidia/gpus/0000:db:00.0/information
 5 /proc/driver/nvidia/version
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/4100/stat
 5 /proc/4100/fd
@@ -1540,6 +1570,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1591,6 +1622,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1642,6 +1674,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1693,6 +1726,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1744,6 +1778,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1795,6 +1830,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1846,6 +1882,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1897,6 +1934,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1948,6 +1986,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -1999,6 +2038,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2050,6 +2090,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2101,6 +2142,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2152,6 +2194,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2203,6 +2246,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2254,6 +2298,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2305,6 +2350,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2356,6 +2402,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
@@ -2407,6 +2454,7 @@
 7 /proc/driver/nvidia/gpus/0000:db:00.0/information
 7 /proc/driver/nvidia/version
 7 /proc/devices
+7 /proc/self
 7 /proc
 7 /proc/4100/stat
 7 /proc/4100/fd
