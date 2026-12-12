@@ -120,7 +120,7 @@ fn log_corrupt_quarantine_state(result: io::Result<Option<PathBuf>>) {
         ),
         Err(e) => tracing::error!(
             error = %e,
-            "quarantine.json is corrupt and cannot be moved aside, the daemon starts without its saved holds and rewrites the file"
+            "quarantine.json could not be read or moved aside, the daemon starts without its saved holds and may overwrite the file"
         ),
     }
 }
