@@ -146,36 +146,22 @@ impl Coalescer {
                 });
                 return actions;
             }
+            if t.backfilled {
+                self.overflow_backfilled(t, &mut actions);
+                return actions;
+            }
             let last = open.last_us;
             self.close_open(last, &mut actions);
         }
 
         if t.backfilled && self.backfill_opens >= self.cfg.max_backfill_incidents {
-            match self.last_backfill_id.clone() {
-                Some(id) => {
-                    if let Some(c) = self.closed.iter_mut().find(|c| c.id == id) {
-                        c.keys.insert(t.key.clone());
-                        c.last_event_us = c.last_event_us.max(t.event_time_us);
-                    }
-                    actions.push(Action::Append { id });
-                }
-                None => {
-                    self.suppressed += 1;
-                    actions.push(Action::Suppress);
-                }
-            }
+            self.overflow_backfilled(t, &mut actions);
             return actions;
         }
 
         if t.class.is_budgeted() {
             let recent = self.recent_opens.entry(t.class).or_default();
-            while let Some(&front) = recent.front() {
-                if t.event_time_us.saturating_sub(front) >= HOUR_US {
-                    recent.pop_front();
-                } else {
-                    break;
-                }
-            }
+            recent.retain(|&opened| t.event_time_us.saturating_sub(opened) < HOUR_US);
             if recent.len() as u64 >= u64::from(self.cfg.max_new_incidents_per_hour) {
                 self.suppressed += 1;
                 actions.push(Action::Suppress);
@@ -219,6 +205,22 @@ impl Coalescer {
             suppressed_before: std::mem::take(&mut self.suppressed),
         });
         actions
+    }
+
+    fn overflow_backfilled(&mut self, t: &Incoming, actions: &mut Vec<Action>) {
+        match self.last_backfill_id.clone() {
+            Some(id) => {
+                if let Some(c) = self.closed.iter_mut().find(|c| c.id == id) {
+                    c.keys.insert(t.key.clone());
+                    c.last_event_us = c.last_event_us.max(t.event_time_us);
+                }
+                actions.push(Action::Append { id });
+            }
+            None => {
+                self.suppressed += 1;
+                actions.push(Action::Suppress);
+            }
+        }
     }
 
     pub fn on_time(&mut self, now_us: u64, backfill: bool) -> Vec<Action> {
@@ -858,6 +860,53 @@ mod tests {
         );
         assert!(matches!(&a[1], Action::Open { .. }));
         assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn a_backfilled_trigger_never_closes_a_live_open_incident() {
+        let mut c = co();
+        c.on_trigger(&inc(s(100), &key(G0, "a"), false, "x100000"));
+        let a = c.on_trigger(&inc(s(90), &key(G1, "b"), true, "5"));
+        assert_eq!(closes(&a), 0, "{a:?}");
+        assert_eq!(a, vec![Action::Suppress]);
+        assert_eq!(c.open_id(), Some("abcd1234-x100000"));
+    }
+
+    #[test]
+    fn a_backfilled_trigger_during_a_live_incident_joins_the_closed_backfilled_one() {
+        let mut c = co();
+        c.on_trigger(&inc(0, &key(G0, "a"), true, "5"));
+        c.on_trigger(&inc(s(100), &key(G0, "live"), false, "x100000"));
+        let a = c.on_trigger(&inc(s(50), &key(G1, "b"), true, "6"));
+        assert_eq!(
+            a,
+            vec![Action::Append {
+                id: "abcd1234-5".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), Some("abcd1234-x100000"));
+        assert_eq!(
+            c.on_trigger(&inc(s(60), &key(G1, "b"), true, "7")),
+            vec![Action::Followup {
+                id: "abcd1234-5".to_string()
+            }]
+        );
+        assert_eq!(c.open_id(), Some("abcd1234-x100000"));
+    }
+
+    #[test]
+    fn the_hourly_budget_expires_entries_whatever_the_insertion_order() {
+        let cfg = CoalesceCfg {
+            max_new_incidents_per_hour: 2,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
+        c.on_trigger(&inc(s(10_000), &key(G0, "live"), false, "x1"));
+        c.on_time(s(10_010), false);
+        c.on_trigger(&inc(s(100), &key(G1, "old"), true, "2"));
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc(s(10_500), &key(G0, "fresh"), false, "x3"));
+        assert_eq!(opens(&a), 1, "{a:?}");
     }
 
     #[test]

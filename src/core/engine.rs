@@ -4067,6 +4067,32 @@ mod tests {
     }
 
     #[test]
+    fn a_live_fault_during_the_drain_keeps_its_post_ring() {
+        let mut h = H::new();
+        h.ticks(2);
+        let mut old = h.record(
+            &format!("NVRM: Xid (PCI:{NV2_XID}): 79, GPU has fallen off the bus."),
+            &[],
+        );
+        old.backfilled = true;
+        h.tick();
+        h.nvml_xid(NV, 79);
+        h.send(Event::Kmsg(old));
+        assert!(h.engine.open_incident().is_some());
+        h.ticks(2);
+        h.send(Event::KmsgDrainComplete);
+        let live: Vec<Incident> = h
+            .ids()
+            .iter()
+            .map(|id| h.incident(id))
+            .filter(|i| !i.triggers[0].backfilled)
+            .collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].status, IncidentStatus::Closed);
+        assert!(live[0].windows.post_count >= 1, "{:?}", live[0].windows);
+    }
+
+    #[test]
     fn post_entries_are_bounded() {
         let cfg = Config {
             ring_seconds: 10,

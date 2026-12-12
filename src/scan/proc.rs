@@ -207,6 +207,7 @@ const DELETED_SUFFIX: &str = " (deleted)";
 
 struct OwnIdentity {
     pid_ns: Option<String>,
+    mnt_ns: Option<String>,
     exe_id: Option<(u64, u64)>,
     exe_path: Option<String>,
 }
@@ -215,6 +216,7 @@ impl OwnIdentity {
     fn read(fs: &dyn RootFs) -> Self {
         OwnIdentity {
             pid_ns: fs.read_link("/proc/self/ns/pid").ok(),
+            mnt_ns: fs.read_link("/proc/self/ns/mnt").ok(),
             exe_id: fs.stat_file_id("/proc/self/exe").ok(),
             exe_path: fs
                 .read_link("/proc/self/exe")
@@ -246,6 +248,13 @@ fn is_this_daemon(
         && own_id == id
     {
         return true;
+    }
+    let Some(own_mnt) = own.mnt_ns.as_deref() else {
+        return false;
+    };
+    match fs.read_link(&format!("/proc/{pid}/ns/mnt")) {
+        Ok(ns) if ns == own_mnt => {}
+        _ => return false,
     }
     let Ok(link) = fs.read_link(&exe) else {
         return false;
@@ -1041,6 +1050,8 @@ mod tests {
     const DAEMON_EXE: &str = "/usr/local/bin/gpu-blackbox";
     const HOST_NS: &str = "pid:[4026531836]";
     const TENANT_NS: &str = "pid:[4026532411]";
+    const HOST_MNT: &str = "mnt:[4026531841]";
+    const TENANT_MNT: &str = "mnt:[4026532500]";
     const DAEMON_ID: (u64, u64) = (66305, 918_274);
     const OTHER_ID: (u64, u64) = (66305, 918_999);
     const DAEMON_ARGV: &[u8] = b"/usr/local/bin/gpu-blackbox\0run\0--root\0/\0";
@@ -1067,6 +1078,8 @@ mod tests {
         probe.cmdline_of = vec![("/proc/200/cmdline".to_string(), DAEMON_ARGV.to_vec())];
         probe.set_link("/proc/self/ns/pid", Some(HOST_NS));
         probe.set_link("/proc/200/ns/pid", Some(HOST_NS));
+        probe.set_link("/proc/self/ns/mnt", Some(HOST_MNT));
+        probe.set_link("/proc/200/ns/mnt", Some(HOST_MNT));
         probe.set_link("/proc/self/exe", Some(DAEMON_EXE));
         probe.set_link("/proc/200/exe", Some(DAEMON_EXE));
         probe.set_id("/proc/self/exe", Some(DAEMON_ID));
@@ -1155,6 +1168,30 @@ mod tests {
         let mut probe = replaced_daemon_at_200();
         probe.set_link("/proc/200/ns/pid", Some(TENANT_NS));
         assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn a_replaced_binary_in_another_mount_namespace_is_kept() {
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/200/ns/mnt", Some(TENANT_MNT));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn an_unreadable_mount_namespace_link_keeps_a_replaced_binary() {
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/200/ns/mnt", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/self/ns/mnt", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn the_same_file_in_another_mount_namespace_is_still_skipped() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/ns/mnt", Some(TENANT_MNT));
+        assert_eq!(scanned_pids(&probe), WITHOUT_DAEMON);
     }
 
     #[test]
