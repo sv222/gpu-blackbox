@@ -1028,6 +1028,63 @@ fn incident_open_and_close_and_a_missing_nvml_are_logged() {
 }
 
 #[test]
+fn a_corrupt_quarantine_file_at_start_is_kept_aside_and_logged_once() {
+    let node = Node::new("");
+    fs::create_dir_all(node.state()).unwrap();
+    let corrupt = "{\"boot_id\": \"6f1c2a9e-0000-4000-8000-000000000001\", \"entries\": [";
+    fs::write(node.state().join("quarantine.json"), corrupt).unwrap();
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    let kept: Vec<PathBuf> = fs::read_dir(node.state())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("quarantine.json.corrupt-"))
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(fs::read_to_string(&kept[0]).unwrap(), corrupt);
+    let log = daemon.log();
+    let errors: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("quarantine.json"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{log}");
+    assert!(errors[0].contains("quarantine.json.corrupt-"), "{log}");
+    let live = node.state().join("quarantine.json");
+    assert!(
+        fs::read_to_string(&live).is_ok_and(|t| t != corrupt) || !live.exists(),
+        "the corrupt file must not stay in place"
+    );
+}
+
+#[test]
+fn a_valid_quarantine_file_at_start_is_not_moved() {
+    let node = Node::new("");
+    fs::create_dir_all(node.state()).unwrap();
+    fs::write(
+        node.state().join("quarantine.json"),
+        format!("{{\"boot_id\": \"{BOOT_ID}\", \"entries\": []}}"),
+    )
+    .unwrap();
+    let daemon = node.spawn(&[]);
+    node.wait_ready(None);
+    let moved = fs::read_dir(node.state())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+    assert!(!moved);
+    assert!(
+        !daemon.log().contains("quarantine.json"),
+        "{}",
+        daemon.log()
+    );
+}
+
+#[test]
 fn an_unreadable_kernel_log_is_logged() {
     let node = Node::new("kmsg_path = \"/dev/absent\"\n");
     let daemon = node.spawn(&[]);

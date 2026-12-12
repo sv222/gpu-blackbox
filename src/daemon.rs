@@ -110,6 +110,21 @@ fn log_startup_sweep(sweep: io::Result<Sweep>) {
     }
 }
 
+fn log_corrupt_quarantine_state(result: io::Result<Option<PathBuf>>) {
+    match result {
+        Ok(None) => {}
+        Ok(Some(kept)) => tracing::error!(
+            kept = %kept.display(),
+            "quarantine.json was corrupt and is kept as {}, the daemon starts without its saved holds (an until_recovery hold is not restored)",
+            kept.display()
+        ),
+        Err(e) => tracing::error!(
+            error = %e,
+            "quarantine.json is corrupt and cannot be moved aside, the daemon starts without its saved holds and rewrites the file"
+        ),
+    }
+}
+
 fn read_majors(fs: &dyn RootFs, cfg: &Config) -> Majors {
     let cap = usize::try_from(cfg.read_cap_bytes).unwrap_or(usize::MAX);
     fs.read_to_string("/proc/devices", cap)
@@ -296,6 +311,7 @@ pub fn run(opts: RunOpts, stop: Arc<AtomicBool>) -> Result<(), DaemonError> {
     log_startup_sweep(writer.mark_interrupted_on_startup());
 
     let quarantine = Quarantine::new();
+    log_corrupt_quarantine_state(writer.set_aside_corrupt_quarantine_state(clock.now().wall_ms));
     writer.restore_quarantine(&node.boot_id, &quarantine);
     let (tx, rx) = mpsc::channel::<Envelope>();
     let table = read_startup_nvidia(

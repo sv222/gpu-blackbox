@@ -55,6 +55,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - After a reboot, `npd-check` prints `GPU ok, daemon starting` and exits 0 for up to 10 minutes while `.heartbeat` is older than the boot, instead of exit 2. The stderr line of exit 2 now gives the real reason.
 - NVML retries a registration or open failure right after a lift with a back-off (1 s doubling to 30 s, 8 tries), and keeps the other GPUs registered meanwhile. Before, the GPU was not registered again until the actor restarted.
 - The telemetry probe waits longer after each failed sample (the telemetry period doubling to 5 minutes) before it opens NVML again.
+- A corrupt `quarantine.json` at daemon start is no longer overwritten without a trace. The daemon moves it to `quarantine.json.corrupt-<unix ms>` in the state dir and logs one error line with the new name. An `until_recovery` hold that the file listed is not restored.
 - The telemetry actor beats between GPUs, so a slow but healthy sample cycle no longer quarantines a GPU for the boot. When no GPU lookup works after a driver reload, the probe is reopened.
 
 ### Schema
