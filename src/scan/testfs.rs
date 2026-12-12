@@ -96,6 +96,10 @@ impl RootFs for ProbeFs {
         self.inner.stat_rdev(path)
     }
 
+    fn stat_file_id(&self, path: &str) -> io::Result<(u64, u64)> {
+        self.inner.stat_file_id(path)
+    }
+
     fn exists(&self, path: &str) -> bool {
         self.inner.exists(path)
     }

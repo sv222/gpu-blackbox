@@ -12,6 +12,7 @@ pub trait RootFs: Send + Sync {
     fn read_dir(&self, path: &str) -> io::Result<Vec<String>>;
     fn read_link(&self, path: &str) -> io::Result<String>;
     fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>>;
+    fn stat_file_id(&self, path: &str) -> io::Result<(u64, u64)>;
     fn exists(&self, path: &str) -> bool;
     fn is_char_device(&self, path: &str) -> bool;
     fn open_read(&self, path: &str) -> io::Result<std::fs::File>;
