@@ -594,6 +594,31 @@ fn a_fault_during_downtime_is_backfilled_once_and_not_again_at_the_next_restart(
 }
 
 #[test]
+fn a_live_fault_after_a_backfilled_one_gets_its_own_ring_and_links_to_it() {
+    let mut node = Node::new("");
+    node.send(4, XID79);
+    let _first = node.spawn(&[]);
+    let old = node.wait_for_incident();
+    let backfilled = node.wait_for_status(&old, "closed");
+    assert_eq!(backfilled["triggers"][0]["backfilled"], true);
+    node.wait_ready(None);
+
+    node.send(4, XID79);
+    wait_until("a second bundle", Duration::from_secs(20), || {
+        node.incident_ids().len() == 2
+    });
+    let ids = node.incident_ids();
+    let new = ids.iter().find(|id| **id != old).unwrap().clone();
+    let live = node.wait_for_status(&new, "closed");
+    assert_eq!(live["triggers"][0]["backfilled"], false);
+    assert!(live["windows"]["pre_count"].as_u64().unwrap() > 0, "{live}");
+    let ring = fs::read_to_string(node.incident_file(&new, "ring.jsonl")).unwrap();
+    assert!(ring.lines().any(|l| l.contains("\"phase\":\"pre\"")), "{ring}");
+    assert_eq!(live["related_to"], old.as_str());
+    assert!(!node.incident_file(&old, "followups.jsonl").exists());
+}
+
+#[test]
 fn restart_marks_open_incident_interrupted() {
     let mut node = Node::new("");
     let mut first = node.spawn(&[]);
