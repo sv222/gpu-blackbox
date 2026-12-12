@@ -43,6 +43,8 @@ This is the report for the `xid79-single` golden bundle, shortened.
 
 ## Who held the GPU
 
+The daemon's own process is never listed, although the NVML library keeps the GPU device files open.
+
 | GPU | PID | Command | Pod UID | Container | VRAM | Confidence | Notes |
 |---|---|---|---|---|---|---|---|
 | 0000:3b:00.0 | 4100 | python | 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d | 0123456789ab | - | correlation | - |
