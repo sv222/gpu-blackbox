@@ -577,6 +577,18 @@ fn path_errors_of_the_read_commands_have_a_next_step() {
 }
 
 #[test]
+fn npd_check_exit_2_stderr_gives_the_real_reason() {
+    let state = TempDir::new().unwrap();
+    fs::create_dir_all(state.path().join("incidents")).unwrap();
+    fs::write(state.path().join("quarantine.json"), "{not json").unwrap();
+    let out = run(&["npd-check", "--state-dir", path_arg(state.path())]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr_of(&out);
+    assert!(err.contains("quarantine.json is corrupt"), "{err}");
+    assert!(!err.contains("pass the daemon state dir"), "{err}");
+}
+
+#[test]
 fn write_and_delete_refusals_have_a_next_step() {
     let scenario =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenarios/xid79-single");

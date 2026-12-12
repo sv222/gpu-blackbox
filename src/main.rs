@@ -25,7 +25,7 @@ use gpu_blackbox::history::summary::{render_json, render_text, summarize};
 use gpu_blackbox::history::{self, DEFAULT_DAYS};
 use gpu_blackbox::quarantine::{InFlight, Quarantine};
 use gpu_blackbox::replay::run_scenario;
-use gpu_blackbox::report::npd::{self, DEFAULT_SINCE_SECONDS};
+use gpu_blackbox::report::npd::{self, DEFAULT_SINCE_SECONDS, Verdict};
 use gpu_blackbox::report::{self, render::render_markdown};
 use gpu_blackbox::scan::devices::{Majors, parse_proc_devices};
 use gpu_blackbox::scan::nvidia::read_nvidia;
@@ -311,10 +311,17 @@ fn run_npd_check(state_dir: &Path, since: u64, class: NpdClassArg) -> Result<Exi
         NpdClassArg::Hardware => npd::NpdClass::Hardware,
         NpdClassArg::Application => npd::NpdClass::Application,
     };
-    let verdict = npd::check_class(state_dir, since, now_ms, boot_id.as_deref(), class);
+    let verdict = npd::check_class_at(
+        state_dir,
+        since,
+        now_ms,
+        boot_id.as_deref(),
+        class,
+        npd::boot_started_ms(now_ms),
+    );
     println!("{}", verdict.line());
-    if verdict.exit_code() == 2 {
-        eprintln!("npd-check: pass the daemon state dir with --state-dir");
+    if let Verdict::Unknown(why) = &verdict {
+        eprintln!("npd-check: {}", npd::unknown_detail(state_dir, why));
     }
     Ok(ExitCode::from(verdict.exit_code()))
 }

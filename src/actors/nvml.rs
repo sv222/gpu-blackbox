@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::actors::ActorCtx;
 use crate::classify::Bdf;
 use crate::core::engine::SOURCE_OK;
@@ -8,6 +10,9 @@ use crate::scan::nvidia::gpu_candidates;
 use crate::schema::v1::SourceState;
 
 const WAIT_MS: u32 = 1000;
+const RETRY_FIRST_MS: u64 = 1000;
+const RETRY_MAX_MS: u64 = 30_000;
+const RETRY_ATTEMPTS: u32 = 8;
 pub const NVML_DEVICE_SKIPPED: &str = "nvml_device_skipped";
 
 pub fn run_nvml(ctx: &ActorCtx) {
@@ -32,10 +37,49 @@ fn unavailable(ctx: &ActorCtx, reason: String) {
     }));
 }
 
+struct Retry {
+    delay_ms: u64,
+    max_ms: u64,
+    left: u32,
+    due: Instant,
+}
+
+impl Retry {
+    fn new(first_ms: u64, max_ms: u64) -> Self {
+        Retry {
+            delay_ms: first_ms,
+            max_ms,
+            left: RETRY_ATTEMPTS,
+            due: Instant::now(),
+        }
+    }
+
+    fn is_due(&self) -> bool {
+        Instant::now() >= self.due
+    }
+
+    fn schedule(mut self) -> Option<Self> {
+        self.left = self.left.checked_sub(1)?;
+        self.due = Instant::now() + Duration::from_millis(self.delay_ms);
+        self.delay_ms = self.delay_ms.saturating_mul(2).min(self.max_ms);
+        Some(self)
+    }
+}
+
 fn run_with(
+    ctx: &ActorCtx,
+    open: impl FnMut() -> Result<Box<dyn NvmlEvents>, String>,
+    released: impl Fn(&Bdf) -> bool,
+) {
+    run_with_backoff(ctx, open, released, RETRY_FIRST_MS, RETRY_MAX_MS);
+}
+
+fn run_with_backoff(
     ctx: &ActorCtx,
     mut open: impl FnMut() -> Result<Box<dyn NvmlEvents>, String>,
     released: impl Fn(&Bdf) -> bool,
+    retry_first_ms: u64,
+    retry_max_ms: u64,
 ) {
     if ctx.should_exit() {
         return;
@@ -65,6 +109,7 @@ fn run_with(
             return;
         }
     }
+    let mut retry: Option<Retry> = None;
     while !ctx.should_exit() {
         let outcome = events.wait(WAIT_MS);
         if ctx.heartbeat.is_closed() {
@@ -83,18 +128,34 @@ fn run_with(
                 return;
             }
         }
-        if events.held_back().iter().any(&released) {
-            ctx.heartbeat.begin_grace();
-            let reopened = open();
-            ctx.beat();
-            ctx.heartbeat.end_grace();
-            match reopened {
-                Ok(next) => events = next,
-                Err(reason) => {
+        let reopen = match &retry {
+            Some(pending) => pending.is_due(),
+            None => events.held_back().iter().any(&released),
+        };
+        if !reopen {
+            continue;
+        }
+        ctx.heartbeat.begin_grace();
+        let reopened = open();
+        ctx.beat();
+        ctx.heartbeat.end_grace();
+        let pending = retry
+            .take()
+            .unwrap_or_else(|| Retry::new(retry_first_ms, retry_max_ms));
+        match reopened {
+            Ok(next) => {
+                events = next;
+                if events.registration_failed() {
+                    retry = pending.schedule();
+                }
+            }
+            Err(reason) => match pending.schedule() {
+                Some(again) => retry = Some(again),
+                None => {
                     unavailable(ctx, reason);
                     return;
                 }
-            }
+            },
         }
     }
 }
@@ -372,5 +433,120 @@ mod tests {
         ctx.heartbeat.close();
         run_with(&ctx, || panic!("must not open"), |_| false);
         assert!(rx.try_iter().all(|e| is_ok(&e.event)));
+    }
+
+    struct Failing(Script);
+
+    impl NvmlEvents for Failing {
+        fn wait(&mut self, timeout_ms: u32) -> Result<Option<NvmlEvent>, String> {
+            self.0.wait(timeout_ms)
+        }
+
+        fn registration_failed(&self) -> bool {
+            true
+        }
+    }
+
+    fn lifted_first(
+        released: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn NvmlEvents>, String> {
+        let flip = released.clone();
+        Ok(Box::new(Script {
+            steps: VecDeque::new(),
+            on_empty: Some(Box::new(move || flip.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
+            held: vec![Bdf::parse("0000:3b:00.0").unwrap()],
+        }))
+    }
+
+    fn finishing(ctx: &ActorCtx, code: u32) -> Result<Box<dyn NvmlEvents>, String> {
+        let stop = ctx.stop.clone();
+        Ok(Box::new(Script {
+            steps: VecDeque::from([Ok(Some(xid(code)))]),
+            on_empty: Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+            skipped: Vec::new(),
+            held: Vec::new(),
+        }))
+    }
+
+    fn drive(
+        ctx: &ActorCtx,
+        opens: Vec<Result<Box<dyn NvmlEvents>, String>>,
+        released: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> u32 {
+        let mut queue: VecDeque<_> = opens.into();
+        let count = std::sync::atomic::AtomicU32::new(0);
+        let flag = released.clone();
+        run_with_backoff(
+            ctx,
+            || {
+                count.fetch_add(1, Ordering::Relaxed);
+                queue
+                    .pop_front()
+                    .unwrap_or_else(|| Err("no more opens".to_string()))
+            },
+            move |_| flag.load(Ordering::Relaxed),
+            1,
+            4,
+        );
+        count.load(Ordering::Relaxed)
+    }
+
+    fn sent(rx: &std::sync::mpsc::Receiver<crate::event::Envelope>) -> Vec<Event> {
+        rx.try_iter()
+            .map(|e| e.event)
+            .filter(|e| !is_ok(e))
+            .collect()
+    }
+
+    #[test]
+    fn a_registration_failure_right_after_a_lift_is_retried() {
+        let (ctx, rx, _dir) = ctx();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let still_initializing = Ok(Box::new(Failing(Script {
+            steps: VecDeque::new(),
+            on_empty: None,
+            skipped: vec!["bdf=0000:3b:00.0 reason=register events failed: not ready".into()],
+            held: Vec::new(),
+        })) as Box<dyn NvmlEvents>);
+        let opens = vec![
+            lifted_first(&released),
+            still_initializing,
+            finishing(&ctx, 119),
+        ];
+        assert_eq!(drive(&ctx, opens, &released), 3);
+        assert!(sent(&rx).contains(&Event::Nvml(xid(119))));
+    }
+
+    #[test]
+    fn an_open_error_right_after_a_lift_is_retried_not_fatal() {
+        let (ctx, rx, _dir) = ctx();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opens = vec![
+            lifted_first(&released),
+            Err("NVML init failed: driver not ready".to_string()),
+            finishing(&ctx, 120),
+        ];
+        assert_eq!(drive(&ctx, opens, &released), 3);
+        let got = sent(&rx);
+        assert!(got.contains(&Event::Nvml(xid(120))), "{got:?}");
+        assert!(
+            got.iter().all(|e| !matches!(e, Event::SourceState(_))),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn the_retries_after_a_lift_stop_and_the_source_is_reported_unavailable() {
+        let (ctx, rx, _dir) = ctx();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opens = vec![lifted_first(&released)];
+        let count = drive(&ctx, opens, &released);
+        assert_eq!(count, 2 + RETRY_ATTEMPTS);
+        let got = sent(&rx);
+        assert!(
+            matches!(got.last(), Some(Event::SourceState(s)) if s.state == "unavailable"),
+            "{got:?}"
+        );
     }
 }

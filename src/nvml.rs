@@ -23,6 +23,10 @@ pub trait NvmlEvents: Send {
     fn held_back(&self) -> Vec<Bdf> {
         Vec::new()
     }
+
+    fn registration_failed(&self) -> bool {
+        false
+    }
 }
 
 struct LiveEvents {
@@ -31,6 +35,7 @@ struct LiveEvents {
     bdfs: BTreeMap<usize, Bdf>,
     skipped: Vec<String>,
     held_back: Vec<Bdf>,
+    registration_failed: bool,
 }
 
 unsafe impl Send for LiveEvents {}
@@ -75,6 +80,7 @@ struct Registered {
     bdfs: BTreeMap<usize, Bdf>,
     skipped: Vec<String>,
     held_back: Vec<Bdf>,
+    registration_failed: bool,
 }
 
 fn handle_key(device: &Device<'_>) -> usize {
@@ -187,6 +193,7 @@ fn register_all<G>(
     let mut bdfs = BTreeMap::new();
     let mut skipped = Vec::new();
     let mut held_back = Vec::new();
+    let mut registration_failed = false;
     let lookups: Vec<Lookup<'_>> = match gpus {
         Some(list) => list.iter().map(Lookup::Bdf).collect(),
         None => {
@@ -206,6 +213,7 @@ fn register_all<G>(
             }
             Opened::Failed(reason) => {
                 skipped.push(reason);
+                registration_failed = true;
                 continue;
             }
             Opened::Ready {
@@ -231,6 +239,7 @@ fn register_all<G>(
             }
             Err(e) => {
                 skipped.push(format!("{label} reason=register events failed: {e}"));
+                registration_failed = true;
                 fresh_set(nvml, &accepted)?
             }
         };
@@ -246,6 +255,7 @@ fn register_all<G>(
         bdfs,
         skipped,
         held_back,
+        registration_failed,
     })
 }
 
@@ -264,6 +274,7 @@ pub fn open_nvml<G>(
             bdfs: registered.bdfs,
             skipped: registered.skipped,
             held_back: registered.held_back,
+            registration_failed: registered.registration_failed,
         })),
         Err(reason) => {
             unsafe { drop(Box::from_raw(raw)) };
@@ -310,6 +321,10 @@ impl NvmlEvents for LiveEvents {
 
     fn held_back(&self) -> Vec<Bdf> {
         self.held_back.clone()
+    }
+
+    fn registration_failed(&self) -> bool {
+        self.registration_failed
     }
 }
 
