@@ -502,7 +502,7 @@ pub fn unknown_detail(state_dir: &Path, why: &str) -> String {
     if dir_state(&state_dir.join(INCIDENTS_DIR)) == DirState::Plain {
         why.to_string()
     } else {
-        format!("{why}; pass the daemon state dir with --state-dir")
+        "pass the daemon state dir with --state-dir".to_string()
     }
 }
 
@@ -1046,7 +1046,7 @@ mod tests {
         let detail = unknown_detail(state.path(), "daemon heartbeat stale");
         assert_eq!(detail, "daemon heartbeat stale");
         let missing = unknown_detail(&state.path().join("none"), "none: not a plain directory");
-        assert!(missing.contains("--state-dir"), "{missing}");
+        assert_eq!(missing, "pass the daemon state dir with --state-dir");
     }
 
     #[test]
