@@ -40,6 +40,11 @@ struct Limits {
     max_total_bytes: u64,
 }
 
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
 pub struct BundleWriter {
     state_dir: PathBuf,
     cfg_limits: Limits,
@@ -776,19 +781,34 @@ impl BundleWriter {
             FileRead::Text(text) if serde_json::from_str::<StateFile>(&text).is_ok() => {
                 return Ok(None);
             }
-            FileRead::Text(_) | FileRead::Skipped => {}
+            FileRead::Text(_) => {}
+            FileRead::Skipped => {
+                let plain = fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() <= BUNDLE_FILE_CAP);
+                if plain {
+                    return Err(OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)
+                        .err()
+                        .unwrap_or_else(|| io::Error::other("read failed")));
+                }
+            }
         }
-        let mut kept = self
-            .state_dir
-            .join(format!("{STATE_FILE}.corrupt-{wall_ms}"));
-        let mut n = 1u32;
-        while fs::symlink_metadata(&kept).is_ok() {
-            kept = self
-                .state_dir
-                .join(format!("{STATE_FILE}.corrupt-{wall_ms}-{n}"));
-            n += 1;
-        }
-        fs::rename(&path, &kept)?;
+        let mut n = 0u32;
+        let kept = loop {
+            let name = if n == 0 {
+                format!("{STATE_FILE}.corrupt-{wall_ms}")
+            } else {
+                format!("{STATE_FILE}.corrupt-{wall_ms}-{n}")
+            };
+            let kept = self.state_dir.join(name);
+            match move_without_replacing(&path, &kept) {
+                Ok(()) => break kept,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        };
         fsync_dir(&self.state_dir)?;
         Ok(Some(kept))
     }
@@ -1962,6 +1982,42 @@ mod tests {
         let kept = w.set_aside_corrupt_quarantine_state(5).unwrap().unwrap();
         assert!(fs::symlink_metadata(kept).unwrap().file_type().is_symlink());
         assert!(!state.path().join("quarantine.json").exists());
+    }
+
+    #[test]
+    fn an_unreadable_quarantine_state_is_not_called_corrupt_and_not_moved() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        let path = state.path().join("quarantine.json");
+        fs::write(&path, "{\"boot_id\": \"b\", \"entries\": []}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(w.set_aside_corrupt_quarantine_state(9).is_err());
+        assert!(path.exists());
+        let kept = fs::read_dir(state.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(!kept);
+    }
+
+    #[test]
+    fn moving_aside_never_replaces_an_existing_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("quarantine.json");
+        let to = dir.path().join("quarantine.json.corrupt-1");
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        let err = move_without_replacing(&from, &to).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+        let free = dir.path().join("quarantine.json.corrupt-2");
+        move_without_replacing(&from, &free).unwrap();
+        assert_eq!(fs::read_to_string(&free).unwrap(), "new");
+        assert!(!from.exists());
     }
 
     #[test]

@@ -37,6 +37,15 @@ fn unavailable(ctx: &ActorCtx, reason: String) {
     }));
 }
 
+fn report_skipped(ctx: &ActorCtx, events: &dyn NvmlEvents) -> bool {
+    events.skipped().into_iter().all(|detail| {
+        ctx.send(Event::KmsgIssue {
+            code: NVML_DEVICE_SKIPPED.to_string(),
+            detail,
+        })
+    })
+}
+
 struct Retry {
     delay_ms: u64,
     max_ms: u64,
@@ -101,13 +110,8 @@ fn run_with_backoff(
     })) {
         return;
     }
-    for detail in events.skipped() {
-        if !ctx.send(Event::KmsgIssue {
-            code: NVML_DEVICE_SKIPPED.to_string(),
-            detail,
-        }) {
-            return;
-        }
+    if !report_skipped(ctx, &*events) {
+        return;
     }
     let mut retry: Option<Retry> = None;
     while !ctx.should_exit() {
@@ -147,6 +151,9 @@ fn run_with_backoff(
                 events = next;
                 if events.registration_failed() {
                     retry = pending.schedule();
+                    if retry.is_none() && !report_skipped(ctx, &*events) {
+                        return;
+                    }
                 }
             }
             Err(reason) => match pending.schedule() {
@@ -442,6 +449,10 @@ mod tests {
             self.0.wait(timeout_ms)
         }
 
+        fn skipped(&self) -> Vec<String> {
+            self.0.skipped()
+        }
+
         fn registration_failed(&self) -> bool {
             true
         }
@@ -547,6 +558,38 @@ mod tests {
         assert!(
             matches!(got.last(), Some(Event::SourceState(s)) if s.state == "unavailable"),
             "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_registration_that_keeps_failing_after_a_lift_is_reported_as_skipped() {
+        let (ctx, rx, _dir) = ctx();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reason = "bdf=0000:3b:00.0 reason=register events failed: not ready";
+        let mut opens = vec![lifted_first(&released)];
+        for attempt in 0..=RETRY_ATTEMPTS {
+            let stop = ctx.stop.clone();
+            let last = attempt == RETRY_ATTEMPTS;
+            opens.push(Ok(Box::new(Failing(Script {
+                steps: VecDeque::new(),
+                on_empty: last.then(|| {
+                    Box::new(move || stop.store(true, Ordering::Relaxed)) as Box<dyn FnMut() + Send>
+                }),
+                skipped: vec![reason.into()],
+                held: Vec::new(),
+            })) as Box<dyn NvmlEvents>));
+        }
+        assert_eq!(drive(&ctx, opens, &released), 2 + RETRY_ATTEMPTS);
+        let issues: Vec<Event> = sent(&rx)
+            .into_iter()
+            .filter(|e| matches!(e, Event::KmsgIssue { .. }))
+            .collect();
+        assert_eq!(
+            issues,
+            vec![Event::KmsgIssue {
+                code: NVML_DEVICE_SKIPPED.into(),
+                detail: reason.into(),
+            }]
         );
     }
 }

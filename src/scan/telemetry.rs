@@ -320,6 +320,17 @@ mod tests {
     }
 
     #[test]
+    fn one_failed_lookup_does_not_fail_the_sample_of_the_other_gpus() {
+        let one = vec![GpuTelemetry {
+            bdf: "0000:3b:00.0".to_string(),
+            ..GpuTelemetry::default()
+        }];
+        assert_eq!(lookups_failed(3, one.clone()), Ok(one));
+        assert!(lookups_failed(3, Vec::new()).is_err());
+        assert_eq!(lookups_failed(0, Vec::new()), Ok(Vec::new()));
+    }
+
+    #[test]
     fn throttle_bits_are_named() {
         let t = throttle_of(ThrottleReasons::GPU_IDLE | ThrottleReasons::HW_SLOWDOWN);
         assert_eq!(t.bits, 0x1 | 0x8);
