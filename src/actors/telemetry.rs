@@ -202,4 +202,36 @@ mod tests {
         assert_eq!(opens.load(Ordering::Relaxed), 2);
         assert_eq!(rx.try_iter().count(), 1);
     }
+
+    #[test]
+    fn a_good_sample_resets_the_pause_after_failed_samples() {
+        let (ctx, _rx, _dir) = ctx(Config {
+            telemetry_period_ms: 100,
+            ..Config::default()
+        });
+        let stop = ctx.stop.clone();
+        let samples = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        run_with(
+            &ctx,
+            || Ok(()),
+            |_| match samples.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 | 3 => Err("lost".to_string()),
+                2 => Ok(Vec::new()),
+                _ => {
+                    stop.store(true, Ordering::Relaxed);
+                    Ok(Vec::new())
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(700),
+            "{elapsed:?}"
+        );
+    }
 }
