@@ -1,0 +1,36 @@
+boot_id = "7a2d5c93-0000-4000-8000-000000000015"
+start_wall_ms = 1765180800000
+period_ms = 5000
+backfill_until_drain = true
+
+[[step]]
+at_ms = 0
+kmsg = "kmsg/boot-buffer.txt"
+
+[[step]]
+at_ms = 0
+drain_complete = true
+
+[[step]]
+at_ms = 0
+snapshot = "roots/gpu8"
+
+[[step]]
+at_ms = 5000
+snapshot = "roots/gpu8"
+
+[[step]]
+at_ms = 10000
+snapshot = "roots/gpu8"
+
+[[step]]
+at_ms = 145000
+snapshot = "roots/gpu8"
+
+[[step]]
+at_ms = 150000
+kmsg = "kmsg/live.txt"
+
+[[step]]
+at_ms = 240000
+end = true

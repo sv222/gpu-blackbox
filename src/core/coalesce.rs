@@ -743,6 +743,107 @@ mod tests {
     }
 
     #[test]
+    fn live_application_trigger_after_a_backfilled_incident_uses_the_hourly_budget() {
+        let cfg = CoalesceCfg {
+            max_new_incidents_per_hour: 1,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        assert_eq!(
+            c.on_trigger(&inc(s(1200), &k, false, "x1200")),
+            vec![Action::Suppress]
+        );
+        assert_eq!(c.open_id(), None);
+    }
+
+    #[test]
+    fn live_hardware_trigger_after_a_backfilled_incident_has_no_budget() {
+        let cfg = CoalesceCfg {
+            max_new_incidents_per_hour: 0,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
+        let k = key(G0, "a");
+        c.on_trigger(&Incoming {
+            backfilled: true,
+            ..inc_hw(0, &k, "5")
+        });
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc_hw(s(1200), &k, "x1200"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: Some(id),
+                ..
+            } if id == "abcd1234-5"
+        ));
+    }
+
+    #[test]
+    fn live_trigger_links_to_a_backfilled_incident_that_took_its_key_over_the_backfill_cap() {
+        let cfg = CoalesceCfg {
+            max_backfill_incidents: 1,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
+        c.on_trigger(&inc(0, &key(G0, "a"), true, "5"));
+        c.on_drain_complete();
+        let k1 = key(G1, "b");
+        assert_eq!(
+            c.on_trigger(&inc(s(10), &k1, true, "6")),
+            vec![Action::Append {
+                id: "abcd1234-5".to_string()
+            }]
+        );
+        let a = c.on_trigger(&inc(s(1200), &k1, false, "x1200"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: Some(id),
+                ..
+            } if id == "abcd1234-5"
+        ));
+    }
+
+    #[test]
+    fn live_trigger_links_to_the_previous_incident_before_an_older_backfilled_one() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        let k1 = key(G1, "b");
+        c.on_trigger(&inc(s(1000), &k1, false, "x1000"));
+        c.on_time(s(1020), false);
+        let a = c.on_trigger(&inc(s(1030), &k, false, "x1030"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: Some(id),
+                ..
+            } if id == "abcd1234-x1000"
+        ));
+    }
+
+    #[test]
+    fn live_trigger_after_the_chronic_window_of_a_backfilled_incident_has_no_link() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc(s(3601), &k, false, "x3601"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn live_trigger_closes_open_backfill() {
         let mut c = co();
         let k = key(G0, "a");

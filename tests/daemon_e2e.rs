@@ -219,6 +219,37 @@ impl Node {
         thread::sleep(Duration::from_millis(3 * PERIOD_MS));
     }
 
+    fn scans(&self) -> usize {
+        self.access_lines()
+            .iter()
+            .filter(|l| l.ends_with(" /proc"))
+            .count()
+    }
+
+    fn wait_scans(&self, more: usize) {
+        let target = self.scans() + more;
+        wait_until(
+            &format!("{more} more scans in the access log"),
+            Duration::from_secs(20),
+            || self.scans() >= target,
+        );
+    }
+
+    fn cursor_seq(&self) -> Option<u64> {
+        let bytes = fs::read(self.state().join("kmsg-cursor.json")).ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()?["last_seq"].as_u64()
+    }
+
+    fn settle(&mut self) {
+        let marker = self.send(6, "unrelated kernel message");
+        wait_until(
+            "the kernel log cursor to pass the marker",
+            Duration::from_secs(20),
+            || self.cursor_seq().is_some_and(|seq| seq >= marker),
+        );
+        self.wait_scans(2);
+    }
+
     fn send_raw(&mut self, line: &str) {
         self.kmsg.write_all(line.as_bytes()).unwrap();
         self.kmsg.write_all(b"\n").unwrap();
@@ -516,8 +547,7 @@ fn restart_does_not_duplicate() {
 
     node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
     let second = node.spawn(&[]);
-    node.wait_ready(None);
-    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    node.settle();
     assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
     assert_eq!(node.incident(&id).unwrap()["status"], "closed");
 }
@@ -535,8 +565,7 @@ fn restart_without_cursor_does_not_duplicate() {
 
     node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
     let second = node.spawn(&[]);
-    node.wait_ready(None);
-    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    node.settle();
     assert_eq!(node.incident_ids(), vec![id.clone()], "{}", second.log());
     assert_eq!(node.incident(&id).unwrap()["status"], "closed");
 }
@@ -545,7 +574,7 @@ fn restart_without_cursor_does_not_duplicate() {
 fn a_new_xid_after_a_restart_gets_its_own_incident_and_the_old_bundle_gets_no_followup() {
     let mut node = Node::new("");
     let mut first = node.spawn(&[]);
-    node.wait_ready(None);
+    node.wait_scans(3);
     let seq = node.send(4, XID79);
     let old = node.wait_for_incident();
     node.wait_for_status(&old, "closed");
@@ -553,7 +582,7 @@ fn a_new_xid_after_a_restart_gets_its_own_incident_and_the_old_bundle_gets_no_fo
 
     node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
     let second = node.spawn(&[]);
-    node.wait_ready(None);
+    node.wait_scans(3);
     node.send(4, XID79);
     wait_until("a second bundle", Duration::from_secs(20), || {
         node.incident_ids().len() == 2
@@ -572,7 +601,7 @@ fn a_new_xid_after_a_restart_gets_its_own_incident_and_the_old_bundle_gets_no_fo
 fn a_fault_during_downtime_is_backfilled_once_and_not_again_at_the_next_restart() {
     let mut node = Node::new("");
     let mut first = node.spawn(&[]);
-    node.wait_ready(None);
+    node.wait_scans(3);
     node.send(6, "unrelated kernel message");
     wait_until("the cursor file", Duration::from_secs(10), || {
         node.state().join("kmsg-cursor.json").exists()
@@ -588,8 +617,7 @@ fn a_fault_during_downtime_is_backfilled_once_and_not_again_at_the_next_restart(
 
     node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
     let third = node.spawn(&[]);
-    node.wait_ready(None);
-    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    node.settle();
     assert_eq!(node.incident_ids(), vec![id], "{}", third.log());
 }
 
@@ -601,7 +629,7 @@ fn a_live_fault_after_a_backfilled_one_gets_its_own_ring_and_links_to_it() {
     let old = node.wait_for_incident();
     let backfilled = node.wait_for_status(&old, "closed");
     assert_eq!(backfilled["triggers"][0]["backfilled"], true);
-    node.wait_ready(None);
+    node.wait_scans(3);
 
     node.send(4, XID79);
     wait_until("a second bundle", Duration::from_secs(20), || {

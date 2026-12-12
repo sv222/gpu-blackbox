@@ -43,6 +43,8 @@ Metrics:
 | `gpu_blackbox_bundle_write_failures_total` | Failed bundle writes. |
 | `gpu_blackbox_build_info{version}` | Daemon version, value 1. |
 
+A fault that spans a daemon restart can make two incidents: a backfilled one from the startup replay and a live one for the repeat after it (see Incidents in the README). `on_incident` runs for both, `gpu_blackbox_incidents_total` counts both, and `npd-check` sees both. The live incident has `related_to` set to the backfilled one.
+
 Example alert rules:
 
 ```yaml

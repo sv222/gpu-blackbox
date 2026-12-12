@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "incident_id": "7a2d5c93-104",
+  "status": "closed",
+  "pinned": false,
+  "related_to": "7a2d5c93-102",
+  "followup_count": 0,
+  "last_followup_at": null,
+  "suppressed_before": 0,
+  "quarantine": [
+    {
+      "target": "gpu:0000:3b:00.0",
+      "reason": "nvidia_xid:79",
+      "until": "boot"
+    }
+  ],
+  "opened_at": {
+    "mono_us": 150000000,
+    "wall_ms": 1765180950000
+  },
+  "closed_at": {
+    "mono_us": 160000000,
+    "wall_ms": 1765180960000
+  },
+  "node": {
+    "hostname": "gpu-node-01",
+    "boot_id": "7a2d5c93-0000-4000-8000-000000000015",
+    "kernel": "6.8.0-45-generic"
+  },
+  "triggers": [
+    {
+      "kind": {
+        "kind": "nvidia_xid",
+        "code": 79,
+        "pid": null,
+        "name": null
+      },
+      "code": 79,
+      "gpu_bdf": "0000:3b:00.0",
+      "source": [
+        "kmsg"
+      ],
+      "kmsg_seq": 104,
+      "kmsg_ts_usec": 150000000,
+      "received_at": {
+        "mono_us": 150000000,
+        "wall_ms": 1765180950000
+      },
+      "event_time_us": 150000000,
+      "backfilled": false,
+      "raw": [
+        "4,104,150000000,-;NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."
+      ],
+      "class": "hardware"
+    }
+  ],
+  "windows": {
+    "pre_count": 24,
+    "post_count": 3,
+    "period_ms": 5000,
+    "first_at": {
+      "mono_us": 30000000,
+      "wall_ms": 1765180830000
+    },
+    "last_at": {
+      "mono_us": 160000000,
+      "wall_ms": 1765180960000
+    }
+  },
+  "attribution": {
+    "candidates": [],
+    "unattributed": [
+      {
+        "gpu": "0000:3b:00.0",
+        "reason": "no process held this GPU in the pre-fault window"
+      }
+    ]
+  },
+  "collection": {
+    "sources": [],
+    "warnings": [],
+    "errors": [],
+    "redacted": [
+      {
+        "rule": "home_path",
+        "count": 27
+      }
+    ],
+    "truncated": []
+  },
+  "files": [
+    {
+      "name": "environment.json",
+      "bytes": 1722
+    },
+    {
+      "name": "kmsg-tail.txt",
+      "bytes": 326
+    },
+    {
+      "name": "ring.jsonl",
+      "bytes": 93136
+    }
+  ]
+}
