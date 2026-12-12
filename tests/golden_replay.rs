@@ -479,14 +479,21 @@ fn a_live_fault_after_a_backfilled_one_of_the_same_gpu_has_its_own_ring_and_link
     let old = json(&incident_dir(out.path(), &ids[0]).join("incident.json"));
     assert_eq!(triggers(&old)[0]["backfilled"], true);
     assert_eq!(old["followup_count"], 0);
-    assert!(!incident_dir(out.path(), &ids[0]).join("followups.jsonl").exists());
+    assert!(
+        !incident_dir(out.path(), &ids[0])
+            .join("followups.jsonl")
+            .exists()
+    );
     let live = json(&incident_dir(out.path(), &ids[1]).join("incident.json"));
     assert_eq!(triggers(&live)[0]["backfilled"], false);
     assert_eq!(triggers(&live)[0]["gpu_bdf"], "0000:3b:00.0");
     assert!(live["windows"]["pre_count"].as_u64().unwrap() > 0);
     assert_eq!(live["related_to"], "7a2d5c93-102");
     let ring = fs::read_to_string(incident_dir(out.path(), &ids[1]).join("ring.jsonl")).unwrap();
-    assert!(ring.lines().any(|l| l.contains("\"phase\":\"pre\"")), "{ring}");
+    assert!(
+        ring.lines().any(|l| l.contains("\"phase\":\"pre\"")),
+        "{ring}"
+    );
 }
 
 #[test]

@@ -155,6 +155,7 @@ impl Node {
     }
 
     fn spawn(&self, extra_env: &[(&str, &Path)]) -> Daemon {
+        let _ = fs::remove_file(self.access_log());
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpu-blackbox"));
         cmd.arg("run")
             .arg("--root")
@@ -199,8 +200,9 @@ impl Node {
             Duration::from_secs(15),
             || {
                 let lines = self.access_lines();
-                lines.iter().any(|l| l.ends_with(" /proc/100/fdinfo/3"))
-                    && extra_path.is_none_or(|p| lines.iter().any(|l| l.ends_with(p)))
+                let scanned = lines.iter().any(|l| l.ends_with(" /proc/100/fdinfo/3"))
+                    || lines.iter().filter(|l| l.ends_with(" /proc")).count() >= 2;
+                scanned && extra_path.is_none_or(|p| lines.iter().any(|l| l.ends_with(p)))
             },
         );
         thread::sleep(Duration::from_millis(3 * PERIOD_MS));
@@ -1218,4 +1220,21 @@ fn the_daemon_opens_no_sockets_by_default() {
         .filter(|target| target.starts_with("socket:"))
         .collect();
     assert!(sockets.is_empty(), "{sockets:?}");
+}
+
+#[test]
+fn readiness_is_detected_after_a_restart_with_a_quarantined_gpu_even_when_the_test_is_late() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    let seq = node.send(4, XID79);
+    let id = node.wait_for_incident();
+    node.wait_for_status(&id, "closed");
+    assert_eq!(first.terminate().code(), Some(0));
+
+    node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
+    let second = node.spawn(&[]);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    node.wait_ready(None);
+    assert_eq!(node.incident_ids(), vec![id], "{}", second.log());
 }
