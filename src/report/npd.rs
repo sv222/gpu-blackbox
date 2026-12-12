@@ -105,6 +105,13 @@ fn same_boot(a: &str, b: &str) -> bool {
     a == b || a == UNKNOWN_BOOT || b == UNKNOWN_BOOT
 }
 
+fn in_boot(incident: &Incident, boot: &str, boot_started_ms: Option<i64>) -> bool {
+    if incident.node.boot_id == UNKNOWN_BOOT && boot != UNKNOWN_BOOT {
+        return boot_started_ms.is_none_or(|started| incident.opened_at.wall_ms >= started);
+    }
+    same_boot(&incident.node.boot_id, boot)
+}
+
 fn state_lists(state: &StateFile, boot: &str, target: &str, until: &str) -> bool {
     same_boot(&state.boot_id, boot)
         && state
@@ -162,8 +169,13 @@ fn is_own_target(incident: &Incident, target: &str) -> bool {
         .any(|t| t.gpu_bdf.as_ref().is_none_or(|b| *b == gpu))
 }
 
-fn held_targets(incident: &Incident, current_boot: &str, state: &StateFile) -> Vec<String> {
-    if !same_boot(&incident.node.boot_id, current_boot) {
+fn held_targets(
+    incident: &Incident,
+    current_boot: &str,
+    boot_started_ms: Option<i64>,
+    state: &StateFile,
+) -> Vec<String> {
+    if !in_boot(incident, current_boot, boot_started_ms) {
         return Vec::new();
     }
     incident
@@ -394,7 +406,7 @@ pub fn check_class_at(
         }
         if current_boot
             .as_deref()
-            .is_some_and(|boot| !same_boot(&s.incident.node.boot_id, boot))
+            .is_some_and(|boot| !in_boot(&s.incident, boot, boot_started_ms))
         {
             continue;
         }
@@ -407,7 +419,7 @@ pub fn check_class_at(
         let fresh = s.incident.opened_at.wall_ms >= oldest;
         let held = current_boot
             .as_deref()
-            .map(|boot| held_targets(&s.incident, boot, &state))
+            .map(|boot| held_targets(&s.incident, boot, boot_started_ms, &state))
             .unwrap_or_default();
         if !fresh && held.is_empty() {
             continue;
@@ -1027,6 +1039,48 @@ mod tests {
             line, "GPU fault: nvidia_xid 79 on 0000:03:00.0 bundle inc-a",
             "{line}"
         );
+    }
+
+    #[test]
+    fn an_unknown_boot_incident_from_before_this_boot_holds_nothing() {
+        let state = TempDir::new().unwrap();
+        write_held_bundle_of(
+            state.path(),
+            "inc-u",
+            "unknown",
+            &["0000:03:00.0"],
+            OPENED_MS - 3_600_000,
+        );
+        let verdict = check_class_at(
+            state.path(),
+            900,
+            OPENED_MS,
+            Some("boot-b"),
+            NpdClass::Hardware,
+            Some(OPENED_MS - 1_800_000),
+        );
+        assert_eq!(verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn an_unknown_boot_incident_from_this_boot_still_holds() {
+        let state = TempDir::new().unwrap();
+        write_held_bundle_of(
+            state.path(),
+            "inc-u",
+            "unknown",
+            &["0000:03:00.0"],
+            OPENED_MS - 1_200_000,
+        );
+        let verdict = check_class_at(
+            state.path(),
+            900,
+            OPENED_MS,
+            Some("boot-b"),
+            NpdClass::Hardware,
+            Some(OPENED_MS - 1_800_000),
+        );
+        assert!(matches!(verdict, Verdict::Problem(_)), "{verdict:?}");
     }
 
     #[test]
