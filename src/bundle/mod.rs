@@ -769,6 +769,30 @@ impl BundleWriter {
         }
     }
 
+    pub fn set_aside_corrupt_quarantine_state(&self, wall_ms: i64) -> io::Result<Option<PathBuf>> {
+        let path = self.state_dir.join(STATE_FILE);
+        match read_regular_capped(&path, BUNDLE_FILE_CAP) {
+            FileRead::Missing => return Ok(None),
+            FileRead::Text(text) if serde_json::from_str::<StateFile>(&text).is_ok() => {
+                return Ok(None);
+            }
+            FileRead::Text(_) | FileRead::Skipped => {}
+        }
+        let mut kept = self
+            .state_dir
+            .join(format!("{STATE_FILE}.corrupt-{wall_ms}"));
+        let mut n = 1u32;
+        while fs::symlink_metadata(&kept).is_ok() {
+            kept = self
+                .state_dir
+                .join(format!("{STATE_FILE}.corrupt-{wall_ms}-{n}"));
+            n += 1;
+        }
+        fs::rename(&path, &kept)?;
+        fsync_dir(&self.state_dir)?;
+        Ok(Some(kept))
+    }
+
     pub fn restore_quarantine(&self, boot_id: &str, quarantine: &Quarantine) -> usize {
         if boot_id.is_empty() || boot_id == UNKNOWN_BOOT {
             return 0;
@@ -1881,6 +1905,63 @@ mod tests {
         );
         assert!(!q.contains(&gpu("0000:5e:00.0")));
         assert!(!q.contains(&gpu("0000:86:00.0")));
+    }
+
+    #[test]
+    fn a_corrupt_quarantine_state_is_kept_aside_not_overwritten() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        fs::write(state.path().join("quarantine.json"), "{\"boot_id\": [").unwrap();
+        let kept = w
+            .set_aside_corrupt_quarantine_state(1234)
+            .unwrap()
+            .expect("moved");
+        assert_eq!(kept.file_name().unwrap(), "quarantine.json.corrupt-1234");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "{\"boot_id\": [");
+        assert!(!state.path().join("quarantine.json").exists());
+        assert!(
+            w.set_aside_corrupt_quarantine_state(1235)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_second_corrupt_state_in_the_same_millisecond_does_not_replace_the_first() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        fs::write(state.path().join("quarantine.json"), "first").unwrap();
+        let first = w.set_aside_corrupt_quarantine_state(7).unwrap().unwrap();
+        fs::write(state.path().join("quarantine.json"), "second").unwrap();
+        let second = w.set_aside_corrupt_quarantine_state(7).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(second).unwrap(), "second");
+    }
+
+    #[test]
+    fn a_valid_or_missing_quarantine_state_is_left_alone() {
+        use crate::quarantine::StateFile;
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        assert!(w.set_aside_corrupt_quarantine_state(1).unwrap().is_none());
+        w.write_quarantine_state(&StateFile {
+            boot_id: "a1b2c3d4-0000".into(),
+            entries: Vec::new(),
+        })
+        .unwrap();
+        assert!(w.set_aside_corrupt_quarantine_state(1).unwrap().is_none());
+        assert!(state.path().join("quarantine.json").exists());
+    }
+
+    #[test]
+    fn a_quarantine_state_that_is_not_a_regular_file_is_kept_aside() {
+        let state = tempfile::tempdir().unwrap();
+        let w = writer(state.path(), Config::default());
+        std::os::unix::fs::symlink("/dev/zero", state.path().join("quarantine.json")).unwrap();
+        let kept = w.set_aside_corrupt_quarantine_state(5).unwrap().unwrap();
+        assert!(fs::symlink_metadata(kept).unwrap().file_type().is_symlink());
+        assert!(!state.path().join("quarantine.json").exists());
     }
 
     #[test]
