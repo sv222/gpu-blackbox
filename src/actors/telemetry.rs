@@ -40,6 +40,7 @@ fn run_with<P>(
 ) {
     let mut probe: Option<P> = None;
     let mut retry_ms = RETRY_FIRST_MS;
+    let mut sample_retry_ms = ctx.cfg.telemetry_period_ms;
     while !ctx.should_exit() {
         ctx.beat();
         if probe.is_none() {
@@ -62,11 +63,17 @@ fn run_with<P>(
         };
         match sample(p) {
             Ok(samples) => {
+                sample_retry_ms = ctx.cfg.telemetry_period_ms;
                 if !samples.is_empty() && !ctx.send(Event::Telemetry(samples)) {
                     return;
                 }
             }
-            Err(_) => probe = None,
+            Err(_) => {
+                probe = None;
+                ctx.pause(sample_retry_ms);
+                sample_retry_ms = sample_retry_ms.saturating_mul(2).min(RETRY_MAX_MS);
+                continue;
+            }
         }
         ctx.pause(ctx.cfg.telemetry_period_ms);
     }
@@ -144,6 +151,29 @@ mod tests {
         );
         assert_eq!(opens.load(Ordering::Relaxed), 1);
         assert!(rx.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn repeated_sampling_errors_reopen_the_probe_with_growing_pauses() {
+        let (ctx, _rx, _dir) = ctx(Config {
+            telemetry_period_ms: 50,
+            ..Config::default()
+        });
+        let stop = ctx.stop.clone();
+        let samples = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        run_with(
+            &ctx,
+            || Ok(()),
+            |_| match samples.fetch_add(1, Ordering::Relaxed) {
+                0..=2 => Err("lost".to_string()),
+                _ => {
+                    stop.store(true, Ordering::Relaxed);
+                    Ok(Vec::new())
+                }
+            },
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(350));
     }
 
     #[test]
