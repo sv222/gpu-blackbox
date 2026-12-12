@@ -208,7 +208,7 @@ fn first_text(raw: &Value, key: &str) -> Option<String> {
         })
 }
 
-fn describe(stored: &Stored, held: &[String], class: NpdClass) -> String {
+fn describe(stored: &Stored, held: &[String], others: &[String], class: NpdClass) -> String {
     let incident = &stored.incident;
     let held_gpus: Vec<String> = held
         .iter()
@@ -244,6 +244,12 @@ fn describe(stored: &Stored, held: &[String], class: NpdClass) -> String {
     } else {
         held_gpus
     };
+    let mut gpus = gpus;
+    for gpu in others {
+        if !gpus.iter().any(|g| g == gpu) {
+            gpus.push(gpu.clone());
+        }
+    }
     let pod: Option<String> =
         first_text(&stored.raw, "pod_uid").map(|p| token(&p).chars().take(POD_CHARS).collect());
     let job = first_text(&stored.raw, "slurm_job_id").map(|j| token(&j));
@@ -381,7 +387,7 @@ pub fn check_class_at(
         .saturating_mul(1000);
     let oldest = now_ms.saturating_sub(window_ms);
 
-    let mut worst: Option<(&Stored, Vec<String>)> = None;
+    let mut flagged: Vec<(&Stored, Vec<String>)> = Vec::new();
     for s in &stored {
         if !class.matches(incident_class(&s.incident)) {
             continue;
@@ -406,15 +412,25 @@ pub fn check_class_at(
         if !fresh && held.is_empty() {
             continue;
         }
-        let newer = worst
-            .as_ref()
-            .is_none_or(|(w, _)| s.incident.opened_at.wall_ms > w.incident.opened_at.wall_ms);
-        if newer {
-            worst = Some((s, held));
-        }
+        flagged.push((s, held));
     }
-    if let Some((s, held)) = worst {
-        return Verdict::Problem(describe(s, &held, class));
+    flagged.sort_by(|(a, _), (b, _)| {
+        b.incident
+            .opened_at
+            .wall_ms
+            .cmp(&a.incident.opened_at.wall_ms)
+            .then_with(|| a.incident.incident_id.cmp(&b.incident.incident_id))
+    });
+    if let Some(((lead, held), rest)) = flagged.split_first() {
+        let others: Vec<String> = rest
+            .iter()
+            .flat_map(|(_, held)| held.iter())
+            .filter_map(|t| match t.parse::<Target>() {
+                Ok(Target::Gpu(bdf)) => Some(bdf.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        return Verdict::Problem(describe(lead, held, &others, class));
     }
     if class == NpdClass::Hardware {
         let boot = current_boot
@@ -892,6 +908,114 @@ mod tests {
         assert!(line.len() <= MAX_LINE_BYTES, "{line}");
         assert!(line.contains(&gpus[0]), "{line}");
         assert!(line.contains(" +"), "{line}");
+    }
+
+    fn write_boot_held_bundle(state: &Path, id: &str, gpus: &[&str], opened_ms: i64) {
+        let dir = state.join("incidents").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let triggers: Vec<(serde_json::Value, Option<&str>)> = gpus
+            .iter()
+            .map(|g| {
+                (
+                    json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+                    Some(*g),
+                )
+            })
+            .collect();
+        let mut value = incident_json(id, "boot-a", opened_ms, &triggers);
+        value["quarantine"] = json!(
+            gpus.iter()
+                .map(|g| json!({"target": format!("gpu:{g}"), "reason": "nvidia_xid", "until": "boot"}))
+                .collect::<Vec<_>>()
+        );
+        fs::write(dir.join("incident.json"), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_line_names_the_held_gpus_of_every_held_incident() {
+        let state = TempDir::new().unwrap();
+        write_boot_held_bundle(
+            state.path(),
+            "inc-a",
+            &["0000:03:00.0", "0000:05:00.0"],
+            OPENED_MS,
+        );
+        write_boot_held_bundle(state.path(), "inc-b", &["0000:07:00.0"], OPENED_MS + 60_000);
+        let line = check_now(state.path()).line();
+        assert!(
+            line.starts_with("GPU fault: nvidia_xid 79 on 0000:07:00.0,"),
+            "{line}"
+        );
+        assert!(line.contains("0000:03:00.0"), "{line}");
+        assert!(line.contains("0000:05:00.0"), "{line}");
+        assert!(line.ends_with("bundle inc-b"), "{line}");
+        assert!(line.len() <= MAX_LINE_BYTES, "{line}");
+    }
+
+    #[test]
+    fn a_gpu_held_by_two_incidents_is_named_once() {
+        let state = TempDir::new().unwrap();
+        write_boot_held_bundle(state.path(), "inc-a", &["0000:03:00.0"], OPENED_MS);
+        write_boot_held_bundle(
+            state.path(),
+            "inc-b",
+            &["0000:03:00.0", "0000:07:00.0"],
+            OPENED_MS + 60_000,
+        );
+        let line = check_now(state.path()).line();
+        assert_eq!(line.matches("0000:03:00.0").count(), 1, "{line}");
+        assert!(line.contains("0000:07:00.0"), "{line}");
+    }
+
+    #[test]
+    fn the_order_of_the_named_gpus_does_not_depend_on_the_directory_order() {
+        let lines: Vec<String> = [
+            [
+                ("inc-a", "0000:03:00.0"),
+                ("inc-b", "0000:05:00.0"),
+                ("inc-c", "0000:07:00.0"),
+            ],
+            [
+                ("inc-c", "0000:07:00.0"),
+                ("inc-b", "0000:05:00.0"),
+                ("inc-a", "0000:03:00.0"),
+            ],
+        ]
+        .iter()
+        .map(|order| {
+            let state = TempDir::new().unwrap();
+            for (id, gpu) in order {
+                write_boot_held_bundle(state.path(), id, &[gpu], OPENED_MS);
+            }
+            check_now(state.path()).line()
+        })
+        .collect();
+        assert_eq!(lines[0], lines[1]);
+        for gpu in ["0000:03:00.0", "0000:05:00.0", "0000:07:00.0"] {
+            assert!(lines[0].contains(gpu), "{}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_newer_unheld_incident_still_names_the_gpus_held_by_an_older_one() {
+        let state = TempDir::new().unwrap();
+        write_boot_held_bundle(
+            state.path(),
+            "inc-a",
+            &["0000:03:00.0"],
+            OPENED_MS - 3_600_000,
+        );
+        let dir = state.path().join("incidents").join("inc-b");
+        fs::create_dir_all(&dir).unwrap();
+        let triggers = [(
+            json!({"kind": "nvidia_xid", "code": 79, "pid": null, "name": null}),
+            Some("0000:07:00.0"),
+        )];
+        let value = incident_json("inc-b", "boot-a", OPENED_MS, &triggers);
+        fs::write(dir.join("incident.json"), value.to_string()).unwrap();
+        let line = check_now(state.path()).line();
+        assert!(line.contains("0000:07:00.0"), "{line}");
+        assert!(line.contains("0000:03:00.0"), "{line}");
     }
 
     #[test]

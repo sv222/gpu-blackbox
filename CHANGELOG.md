@@ -49,7 +49,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - NVML registers a GPU again after its quarantine lifts. Before, its Xid and DBE events were lost until the actor restarted.
 - A restart in the same boot restores every `boot` and `until_recovery` entry of `quarantine.json`, including a stalled-read quarantine without a bundle.
 - A failed write of `quarantine.json` is retried once per tick, not once per kernel record.
-- `npd-check` names every GPU that is still held, and the held GPU first, not the first trigger. When it cannot fit them in 80 bytes it adds `+N`.
+- `npd-check` names every GPU that is still held, and the held GPU first, not the first trigger. When it cannot fit them in 80 bytes it adds `+N`. With several held incidents the line names the held GPUs of all of them, the newest incident first, each GPU once, in the same order on every run.
 - `npd-check` treats a daemon boot id of `unknown` as the current boot, so an incident is not hidden when the daemon could not read the boot id.
 - `GPUFault` clears on the next `npd-check` after the daemon lifts the recovery quarantine of every trigger of an incident, not after 15 minutes. The lift needs the driver to log Xid 154 with the action `None` after the reset; this is unverified on real hardware.
 - After a reboot, `npd-check` prints `GPU ok, daemon starting` and exits 0 for up to 10 minutes while `.heartbeat` is older than the boot, instead of exit 2. The stderr line of exit 2 now gives the real reason.
