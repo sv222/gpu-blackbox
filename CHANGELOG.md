@@ -30,21 +30,9 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 - `gpu-blackbox snapshot` and `doctor` no longer list a running daemon as a GPU holder. The scan skips processes named `gpu-blackbox` that run the same executable as the scanning process.
 - The daemon no longer lists its own process as a GPU holder. NVML keeps the GPU device files open, so on a real GPU the bundle, the report and `ring.jsonl` named the daemon. The scan skips the daemon's own process.
-- The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: 28.9 MB and 0.93 percent of one core when idle. The earlier "under 15 MB and about 0.3 percent" was measured without NVML.
+- The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: about 29 to 30 MB and 0.9 percent of one core when idle (two 10-minute runs on one GPU). The earlier "under 15 MB and about 0.3 percent" was measured without NVML.
 - The hidden `--fixture-fs` test option kept every file access in memory, which grew a lab daemon by about 240 MB per hour. The list is bounded, and the daemon keeps none unless `GBB_ACCESS_LOG` is set. Normal runs were not affected.
 - A kernel log line is cut at 4,096 bytes in the in-memory tail and in `kmsg-tail.txt`, so very long lines no longer hold hundreds of MB.
-
-### Added
-
-- GPU telemetry in `ring.jsonl` (config `telemetry`, `telemetry_period_ms`): temperature, power, throttle reasons, ECC counters, row remap, PCIe link and NVLink state, with a per-field error list.
-- Config `[policy] trigger_xids_extra` adds codes to the default trigger set. `[policy] application_xids` lists the application class.
-- NVML critical Xid events without a code are a hardware trigger with the warning `nvml_xid_unknown`.
-- `npd-check --class hardware|application`.
-- `docs/xid-classes.md`.
-- `state/quarantine.json`: the active `boot` and `until_recovery` GPU quarantines of the current boot.
-
-### Fixed
-
 - A bundle lists only the quarantine its own triggers started. A hardware quarantine of one GPU no longer holds `npd-check --class application` for an application incident on another GPU.
 - `npd-check` ignores incidents and suppressed triggers of an earlier boot, so `GPUFault` does not survive a reboot.
 - `npd-check` reports a GPU quarantined for a stalled read (no incident bundle) as a fault, and exits 2 when `quarantine.json` is corrupt, the daemon heartbeat file `.heartbeat` is older than 5 minutes, or the state dir has less than 1 MiB free.
@@ -56,10 +44,19 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - `npd-check` treats a daemon boot id of `unknown` as the current boot, so an incident is not hidden when the daemon could not read the boot id. An incident with boot id `unknown` that opened before the node booted does not count.
 - `GPUFault` clears on the next `npd-check` after the daemon lifts the recovery quarantine of every trigger of an incident, not after 15 minutes. The lift needs the driver to log Xid 154 with the action `None` after the reset; this is unverified on real hardware.
 - After a reboot, `npd-check` prints `GPU ok, daemon starting` and exits 0 for up to 10 minutes while `.heartbeat` is older than the boot, instead of exit 2. The stderr line of exit 2 now gives the real reason.
-- NVML retries a registration or open failure right after a lift with a back-off (1 s doubling to 30 s, 8 tries), and keeps the other GPUs registered meanwhile. If the registration still fails after the last try, the warning `nvml_device_skipped` names the GPU. Before, the GPU was not registered again until the actor restarted.
+- NVML retries a registration or open failure right after a lift with a back-off (1 s doubling to 30 s, 8 tries), and keeps the other GPUs registered meanwhile. If the registration still fails after the last try, the warning `nvml_device_skipped` names the GPU. If NVML itself still does not open, the source `nvml` shows as unavailable. Before, the GPU was not registered again until the actor restarted.
 - The telemetry probe waits longer after each failed sample (the telemetry period doubling to 5 minutes) before it opens NVML again.
 - A corrupt `quarantine.json` at daemon start is no longer overwritten without a trace. The daemon moves it to `quarantine.json.corrupt-<unix ms>` in the state dir and logs one error line with the new name. An `until_recovery` hold that the file listed is not restored. A file that cannot be read (permissions, I/O error) is left in place and logged, not moved.
 - The telemetry actor beats between GPUs, so a slow but healthy sample cycle no longer quarantines a GPU for the boot. When no GPU lookup works after a driver reload, the probe is reopened.
+
+### Added
+
+- GPU telemetry in `ring.jsonl` (config `telemetry`, `telemetry_period_ms`): temperature, power, throttle reasons, ECC counters, row remap, PCIe link and NVLink state, with a per-field error list.
+- Config `[policy] trigger_xids_extra` adds codes to the default trigger set. `[policy] application_xids` lists the application class.
+- NVML critical Xid events without a code are a hardware trigger with the warning `nvml_xid_unknown`.
+- `npd-check --class hardware|application`.
+- `docs/xid-classes.md`.
+- `state/quarantine.json`: the active `boot` and `until_recovery` GPU quarantines of the current boot.
 
 ### Schema
 
@@ -140,7 +137,6 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - MPS clients are not resolved.
 - pmsg survives a warm reboot only, and most x86 servers have no ramoops.
 - A stuck driver thread can delay process exit.
-- `snapshot` has no stall guard and can hang on a wedged driver.
 - `doctor` always probes the host for the `state_dir` and `nvml` checks, even with `--root`.
 - Secret masking under the `full` cmdline policy has gaps. Short flags (`mysql -pSECRET`, `curl -u user:pass`), JSON values, bare positional tokens and unbalanced quotes are not masked. Names without token, secret, password, passwd, key or credential (`AUTH`, `COOKIE`, `PAT`) are not masked. Harmless arguments such as `--max-tokens` are masked on purpose.
 - An unquoted secret header inside a `sh -c` string masks the rest of that command.
@@ -157,4 +153,3 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - `ring.jsonl` and `environment.json` are never cut. A bundle can be larger than `max_bundle_bytes` if they alone are over the limit, and there is no warning.
 - An actor updates its heartbeat before and after each tick, not during it. A `/proc` scan that takes longer than the stall limit is reported as `snapshot_worker_stalled`, even if it is still moving. The limit is `stall_factor` times `period_ms`, at least `stall_min_ms`. It is 15 s by default.
 - Only the first SIGTERM or SIGINT is acted on. A second one during a slow shutdown has no effect.
-- `doctor` loads NVML on its main thread, so it can hang on a wedged driver.
