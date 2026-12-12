@@ -542,6 +542,58 @@ fn restart_without_cursor_does_not_duplicate() {
 }
 
 #[test]
+fn a_new_xid_after_a_restart_gets_its_own_incident_and_the_old_bundle_gets_no_followup() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    let seq = node.send(4, XID79);
+    let old = node.wait_for_incident();
+    node.wait_for_status(&old, "closed");
+    assert_eq!(first.terminate().code(), Some(0));
+
+    node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
+    let second = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(4, XID79);
+    wait_until("a second bundle", Duration::from_secs(20), || {
+        node.incident_ids().len() == 2
+    });
+    let ids = node.incident_ids();
+    let new = ids.iter().find(|id| **id != old).unwrap().clone();
+    node.wait_for_status(&new, "closed");
+    assert!(!node.incident_file(&old, "followups.jsonl").exists());
+    let incident = node.incident(&new).unwrap();
+    assert_eq!(incident["triggers"][0]["backfilled"], false);
+    assert_eq!(incident["triggers"][0]["kmsg_seq"], seq + 1);
+    assert!(second.log().contains("incident opened"), "{}", second.log());
+}
+
+#[test]
+fn a_fault_during_downtime_is_backfilled_once_and_not_again_at_the_next_restart() {
+    let mut node = Node::new("");
+    let mut first = node.spawn(&[]);
+    node.wait_ready(None);
+    node.send(6, "unrelated kernel message");
+    wait_until("the cursor file", Duration::from_secs(10), || {
+        node.state().join("kmsg-cursor.json").exists()
+    });
+    assert_eq!(first.terminate().code(), Some(0));
+
+    let seq = node.send(4, XID79);
+    let mut second = node.spawn(&[]);
+    let id = node.wait_for_incident();
+    let incident = node.wait_for_status(&id, "closed");
+    assert_eq!(incident["triggers"][0]["backfilled"], true);
+    assert_eq!(second.terminate().code(), Some(0));
+
+    node.send_raw(&format!("4,{seq},{},-;{XID79}", mono_us()));
+    let third = node.spawn(&[]);
+    node.wait_ready(None);
+    thread::sleep(Duration::from_millis(2 * PERIOD_MS));
+    assert_eq!(node.incident_ids(), vec![id], "{}", third.log());
+}
+
+#[test]
 fn restart_marks_open_incident_interrupted() {
     let mut node = Node::new("");
     let mut first = node.spawn(&[]);
