@@ -28,6 +28,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ### Fixed
 
+- A live fault after a backfilled bundle (same GPU and kind, within `chronic_seconds`) used to become a followup of that bundle and had no ring. It now opens its own bundle with its own ring and `related_to` names the backfilled bundle. Application and informational faults of this kind now count against `max_new_incidents_per_hour`. Hardware faults have no budget.
 - `gpu-blackbox snapshot` no longer lists a running daemon as a GPU holder. The scan skips a process named `gpu-blackbox` only when it is in the same PID namespace and runs the same executable file as the scanning process. A process in another PID namespace, for example a tenant container with a copied name, stays in the list.
 - The daemon no longer lists its own process as a GPU holder. NVML keeps the GPU device files open, so on a real GPU the bundle, the report and `ring.jsonl` named the daemon. The scan skips the daemon's own process.
 - The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: about 29 to 30 MB and 0.9 percent of one core when idle (two 10-minute runs on one GPU). The earlier "under 15 MB and about 0.3 percent" was measured without NVML.

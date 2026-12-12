@@ -2840,6 +2840,59 @@ mod tests {
         assert!(h.engine.open_incident().is_none());
     }
 
+    fn backfilled_xid79_then_drain(h: &mut H) -> String {
+        let mut rec = h.record(
+            &format!("NVRM: Xid (PCI:{NV_XID}): 79, GPU has fallen off the bus."),
+            &[],
+        );
+        rec.backfilled = true;
+        h.send(Event::Kmsg(rec));
+        h.send(Event::KmsgDrainComplete);
+        h.only().incident_id
+    }
+
+    #[test]
+    fn a_live_fault_long_after_a_backfilled_one_gets_a_ring_and_links_to_its_bundle() {
+        let mut h = H::new();
+        let old = backfilled_xid79_then_drain(&mut h);
+        h.clock.advance_ms(600_000);
+        h.ticks(2);
+        h.xid(NV_XID, 79);
+        let ids = h.ids();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let new = ids.into_iter().find(|id| *id != old).unwrap();
+        let live = h.incident(&new);
+        assert_eq!(live.related_to.as_deref(), Some(old.as_str()));
+        assert!(!live.triggers[0].backfilled);
+        assert_eq!(live.windows.pre_count, 2);
+        assert_eq!(
+            h.ring(&new).iter().filter(|l| l["phase"] == "pre").count(),
+            2
+        );
+        assert_eq!(h.incident(&old).followup_count, 0);
+        assert!(
+            !h.dir()
+                .join("incidents")
+                .join(&old)
+                .join("followups.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_live_fault_after_a_backfilled_one_whose_bundle_is_gone_has_no_link() {
+        let mut h = H::new();
+        let old = backfilled_xid79_then_drain(&mut h);
+        fs::remove_dir_all(h.dir().join("incidents").join(&old)).unwrap();
+        h.clock.advance_ms(600_000);
+        h.ticks(2);
+        h.xid(NV_XID, 79);
+        let live = h.only();
+        assert_ne!(live.incident_id, old);
+        assert_eq!(live.related_to, None);
+        assert!(!live.triggers[0].backfilled);
+    }
+
     #[test]
     fn chronic_trigger_becomes_followup() {
         let mut h = H::new();

@@ -10,6 +10,8 @@ Every trigger has a fault class. The class decides which hourly budget the trigg
 
 The budgets are separate. A storm of application Xids can use up the application budget. It cannot block a hardware incident.
 
+A live fault that follows a backfilled bundle of the same GPU and kind opens its own incident, so it uses the budget of its class. After a restart with application faults on several GPUs, the live repeats of those faults can reach `max_new_incidents_per_hour` and go to `suppressed.jsonl`. Backfilled incidents count in the budget too. A hardware fault is never suppressed this way.
+
 Suppressed triggers are not lost. They go to `suppressed.jsonl` in the state dir, one line per GPU, trigger kind and incident with `count`, `at` (first), `last_at`, `class`, `boot_id` and the first `trigger`. The file rotates at 1 MiB to `suppressed.jsonl.1`. The metric `gpu_blackbox_suppressed_triggers_total{class}` counts them. If a hardware trigger is ever dropped (for example by the backfill cap on first install), `npd-check` reports it from `suppressed.jsonl` and the daemon warns `hardware_trigger_suppressed`.
 
 ## Source

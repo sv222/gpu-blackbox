@@ -199,6 +199,7 @@ scenario_tests! {
     i915_hang_devcd => "i915-hang-devcd",
     mps => "mps",
     backfill_boot => "backfill-boot",
+    backfill_then_live_xid79 => "backfill-then-live-xid79",
     exited_culprit => "exited-culprit",
     chronic_xid79 => "chronic-xid79",
     restart_same_boot => "restart-same-boot",
@@ -467,6 +468,31 @@ fn backfilled_trigger_has_no_pre_fault_window_and_the_live_one_has() {
     assert!(
         late.is_empty(),
         "the GPU of a backfilled Xid 79 is never probed: {late:?}"
+    );
+}
+
+#[test]
+fn a_live_fault_after_a_backfilled_one_of_the_same_gpu_has_its_own_ring_and_links_to_it() {
+    let out = replay("backfill-then-live-xid79");
+    let ids = incident_ids(out.path());
+    assert_eq!(ids, vec!["7a2d5c93-102", "7a2d5c93-104"]);
+    let old = json(&incident_dir(out.path(), &ids[0]).join("incident.json"));
+    assert_eq!(triggers(&old)[0]["backfilled"], true);
+    assert_eq!(old["followup_count"], 0);
+    assert!(
+        !incident_dir(out.path(), &ids[0])
+            .join("followups.jsonl")
+            .exists()
+    );
+    let live = json(&incident_dir(out.path(), &ids[1]).join("incident.json"));
+    assert_eq!(triggers(&live)[0]["backfilled"], false);
+    assert_eq!(triggers(&live)[0]["gpu_bdf"], "0000:3b:00.0");
+    assert!(live["windows"]["pre_count"].as_u64().unwrap() > 0);
+    assert_eq!(live["related_to"], "7a2d5c93-102");
+    let ring = fs::read_to_string(incident_dir(out.path(), &ids[1]).join("ring.jsonl")).unwrap();
+    assert!(
+        ring.lines().any(|l| l.contains("\"phase\":\"pre\"")),
+        "{ring}"
     );
 }
 
