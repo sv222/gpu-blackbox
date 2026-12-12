@@ -252,6 +252,11 @@ impl RootFs for FixtureFs {
         }
     }
 
+    fn stat_file_id(&self, path: &str) -> io::Result<(u64, u64)> {
+        self.record(format!("id:{path}"));
+        Err(not_found(path))
+    }
+
     fn exists(&self, path: &str) -> bool {
         self.record(path.to_string());
         self.encoded(path).exists()

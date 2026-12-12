@@ -202,10 +202,74 @@ fn own_pid(fs: &dyn RootFs) -> Option<u32> {
 }
 
 const OBSERVER_COMM: &str = "gpu-blackbox";
+const DAEMON_SUBCOMMAND: &str = "run";
+const DELETED_SUFFIX: &str = " (deleted)";
 
-fn exe_of(fs: &dyn RootFs, who: &str) -> Option<String> {
-    let link = fs.read_link(&format!("/proc/{who}/exe")).ok()?;
-    Some(link.strip_suffix(" (deleted)").unwrap_or(&link).to_string())
+struct OwnIdentity {
+    pid_ns: Option<String>,
+    exe_id: Option<(u64, u64)>,
+    exe_path: Option<String>,
+}
+
+impl OwnIdentity {
+    fn read(fs: &dyn RootFs) -> Self {
+        OwnIdentity {
+            pid_ns: fs.read_link("/proc/self/ns/pid").ok(),
+            exe_id: fs.stat_file_id("/proc/self/exe").ok(),
+            exe_path: fs
+                .read_link("/proc/self/exe")
+                .ok()
+                .map(|link| strip_deleted(&link).to_string()),
+        }
+    }
+}
+
+fn strip_deleted(link: &str) -> &str {
+    link.strip_suffix(DELETED_SUFFIX).unwrap_or(link)
+}
+
+fn is_this_daemon(
+    fs: &dyn RootFs,
+    own: &OwnIdentity,
+    pid: u32,
+    cmdline: impl FnOnce() -> Option<Vec<String>>,
+) -> bool {
+    let Some(own_ns) = own.pid_ns.as_deref() else {
+        return false;
+    };
+    match fs.read_link(&format!("/proc/{pid}/ns/pid")) {
+        Ok(ns) if ns == own_ns => {}
+        _ => return false,
+    }
+    let exe = format!("/proc/{pid}/exe");
+    if let (Some(own_id), Ok(id)) = (own.exe_id, fs.stat_file_id(&exe))
+        && own_id == id
+    {
+        return true;
+    }
+    let Ok(link) = fs.read_link(&exe) else {
+        return false;
+    };
+    let Some(path) = link.strip_suffix(DELETED_SUFFIX) else {
+        return false;
+    };
+    own.exe_path.as_deref() == Some(path)
+        && cmdline().is_some_and(|argv| argv.get(1).map(String::as_str) == Some(DAEMON_SUBCOMMAND))
+}
+
+fn cached_cmdline(
+    ctx: &mut ScanCtx<'_>,
+    pid: u32,
+    start_time: u64,
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let key = (pid, start_time);
+    if let Some(cached) = ctx.cmdline_cache.get(&key) {
+        return cached.clone();
+    }
+    let read = read_cmdline(ctx.fs, pid, ctx.read_cap, errors);
+    ctx.cmdline_cache.insert(key, read.clone());
+    read
 }
 
 fn collect_handles(ctx: &ScanCtx<'_>, pid: u32, errors: &mut Vec<String>) -> Vec<GpuHandle> {
@@ -347,7 +411,7 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
     let mut live: BTreeSet<(u32, u64)> = BTreeSet::new();
     let mut drm_cache: BTreeMap<u32, GpuRef> = BTreeMap::new();
     let own = own_pid(fs);
-    let mut own_exe: Option<Option<String>> = None;
+    let mut own_identity: Option<OwnIdentity> = None;
     for pid in list_pids(fs, &mut snap.errors) {
         if Some(pid) == own {
             continue;
@@ -380,8 +444,9 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
             .map(|s| s.trim_end().to_string())
             .unwrap_or_default();
         if comm == OBSERVER_COMM {
-            let self_exe = own_exe.get_or_insert_with(|| exe_of(fs, "self"));
-            if self_exe.is_some() && *self_exe == exe_of(fs, &pid.to_string()) {
+            let own = own_identity.get_or_insert_with(|| OwnIdentity::read(fs));
+            let cmdline = || cached_cmdline(ctx, pid, start_time, &mut snap.errors);
+            if is_this_daemon(fs, own, pid, cmdline) {
                 continue;
             }
         }
@@ -392,14 +457,7 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
             .map(|t| parse_cgroup(&t))
             .unwrap_or_default();
         let key = (pid, start_time);
-        let cmdline = match ctx.cmdline_cache.get(&key) {
-            Some(cached) => cached.clone(),
-            None => {
-                let read = read_cmdline(fs, pid, cap, &mut snap.errors);
-                ctx.cmdline_cache.insert(key, read.clone());
-                read
-            }
-        };
+        let cmdline = cached_cmdline(ctx, pid, start_time, &mut snap.errors);
         let env = if ctx.env_allowlist.is_empty() {
             None
         } else {
@@ -824,7 +882,10 @@ mod tests {
         self_link: Option<String>,
         comm_of: Vec<(String, String)>,
         exe_links: Vec<(String, String)>,
+        cmdline_of: Vec<(String, Vec<u8>)>,
+        file_ids: Vec<(String, (u64, u64))>,
         link_reads: std::sync::Mutex<Vec<String>>,
+        id_reads: std::sync::Mutex<Vec<String>>,
     }
 
     impl Probe {
@@ -838,7 +899,10 @@ mod tests {
                 self_link: None,
                 comm_of: Vec::new(),
                 exe_links: Vec::new(),
+                cmdline_of: Vec::new(),
+                file_ids: Vec::new(),
                 link_reads: std::sync::Mutex::new(Vec::new()),
+                id_reads: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -886,6 +950,9 @@ mod tests {
         }
 
         fn read_bytes(&self, path: &str, cap: usize) -> io::Result<Vec<u8>> {
+            if let Some((_, bytes)) = self.cmdline_of.iter().find(|(p, _)| p == path) {
+                return Ok(bytes.clone());
+            }
             if path.ends_with("/environ") {
                 self.environ_reads
                     .lock()
@@ -919,6 +986,14 @@ mod tests {
 
         fn stat_rdev(&self, path: &str) -> io::Result<Option<(u32, u32)>> {
             self.inner.stat_rdev(path)
+        }
+
+        fn stat_file_id(&self, path: &str) -> io::Result<(u64, u64)> {
+            self.id_reads.lock().unwrap().push(path.to_string());
+            if let Some((_, id)) = self.file_ids.iter().find(|(p, _)| p == path) {
+                return Ok(*id);
+            }
+            self.inner.stat_file_id(path)
         }
 
         fn exists(&self, path: &str) -> bool {
@@ -964,16 +1039,38 @@ mod tests {
     }
 
     const DAEMON_EXE: &str = "/usr/local/bin/gpu-blackbox";
+    const HOST_NS: &str = "pid:[4026531836]";
+    const TENANT_NS: &str = "pid:[4026532411]";
+    const DAEMON_ID: (u64, u64) = (66305, 918_274);
+    const OTHER_ID: (u64, u64) = (66305, 918_999);
+    const DAEMON_ARGV: &[u8] = b"/usr/local/bin/gpu-blackbox\0run\0--root\0/\0";
 
-    fn probe_with_daemon_at_200(own_exe: Option<&str>, other_exe: &str) -> Probe {
+    impl Probe {
+        fn set_link(&mut self, path: &str, link: Option<&str>) {
+            self.exe_links.retain(|(p, _)| p != path);
+            if let Some(link) = link {
+                self.exe_links.push((path.to_string(), link.to_string()));
+            }
+        }
+
+        fn set_id(&mut self, path: &str, id: Option<(u64, u64)>) {
+            self.file_ids.retain(|(p, _)| p != path);
+            if let Some(id) = id {
+                self.file_ids.push((path.to_string(), id));
+            }
+        }
+    }
+
+    fn daemon_at_200() -> Probe {
         let mut probe = Probe::new(None);
         probe.comm_of = vec![("/proc/200/comm".to_string(), "gpu-blackbox\n".to_string())];
-        probe.exe_links = vec![("/proc/200/exe".to_string(), other_exe.to_string())];
-        if let Some(own) = own_exe {
-            probe
-                .exe_links
-                .push(("/proc/self/exe".to_string(), own.to_string()));
-        }
+        probe.cmdline_of = vec![("/proc/200/cmdline".to_string(), DAEMON_ARGV.to_vec())];
+        probe.set_link("/proc/self/ns/pid", Some(HOST_NS));
+        probe.set_link("/proc/200/ns/pid", Some(HOST_NS));
+        probe.set_link("/proc/self/exe", Some(DAEMON_EXE));
+        probe.set_link("/proc/200/exe", Some(DAEMON_EXE));
+        probe.set_id("/proc/self/exe", Some(DAEMON_ID));
+        probe.set_id("/proc/200/exe", Some(DAEMON_ID));
         probe
     }
 
@@ -981,37 +1078,141 @@ mod tests {
         probe.scan().processes.iter().map(|p| p.pid).collect()
     }
 
+    const ALL: [u32; 3] = [100, 200, 400];
+    const WITHOUT_DAEMON: [u32; 2] = [100, 400];
+
     #[test]
     fn a_running_daemon_is_not_listed_as_a_holder_for_another_process() {
-        let probe = probe_with_daemon_at_200(Some(DAEMON_EXE), DAEMON_EXE);
-        assert_eq!(scanned_pids(&probe), vec![100, 400]);
+        assert_eq!(scanned_pids(&daemon_at_200()), WITHOUT_DAEMON);
     }
 
     #[test]
-    fn a_daemon_whose_binary_was_replaced_is_still_skipped() {
-        let probe =
-            probe_with_daemon_at_200(Some(DAEMON_EXE), "/usr/local/bin/gpu-blackbox (deleted)");
-        assert_eq!(scanned_pids(&probe), vec![100, 400]);
+    fn a_hostpid_tenant_named_like_the_daemon_stays_in_the_holder_list() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/ns/pid", Some(TENANT_NS));
+        probe.set_id("/proc/200/exe", Some(OTHER_ID));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn the_same_file_in_another_pid_namespace_is_kept() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/ns/pid", Some(TENANT_NS));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn another_file_with_the_same_path_in_the_same_pid_namespace_is_kept() {
+        let mut probe = daemon_at_200();
+        probe.set_id("/proc/200/exe", Some(OTHER_ID));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn the_same_file_under_another_path_string_is_skipped() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/exe", Some("/opt/gpu-blackbox/bin/gpu-blackbox"));
+        assert_eq!(scanned_pids(&probe), WITHOUT_DAEMON);
+    }
+
+    #[test]
+    fn an_unreadable_pid_namespace_link_keeps_the_holder() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/ns/pid", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/self/ns/pid", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn an_unreadable_executable_identity_keeps_the_holder() {
+        let mut probe = daemon_at_200();
+        probe.set_id("/proc/200/exe", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+        let mut probe = daemon_at_200();
+        probe.set_id("/proc/self/exe", None);
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    fn replaced_daemon_at_200() -> Probe {
+        let mut probe = daemon_at_200();
+        probe.set_link(
+            "/proc/200/exe",
+            Some("/usr/local/bin/gpu-blackbox (deleted)"),
+        );
+        probe.set_id("/proc/200/exe", Some(OTHER_ID));
+        probe
+    }
+
+    #[test]
+    fn a_daemon_whose_binary_was_replaced_on_disk_is_still_skipped() {
+        assert_eq!(scanned_pids(&replaced_daemon_at_200()), WITHOUT_DAEMON);
+    }
+
+    #[test]
+    fn a_replaced_binary_is_not_matched_in_another_pid_namespace() {
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/200/ns/pid", Some(TENANT_NS));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn a_deleted_binary_at_another_path_is_kept() {
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/200/exe", Some("/tmp/x/gpu-blackbox (deleted)"));
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn a_deleted_binary_that_does_not_run_the_daemon_subcommand_is_kept() {
+        let mut probe = replaced_daemon_at_200();
+        probe.cmdline_of = vec![(
+            "/proc/200/cmdline".to_string(),
+            b"/usr/local/bin/gpu-blackbox\0snapshot\0".to_vec(),
+        )];
+        assert_eq!(scanned_pids(&probe), ALL);
+        let mut probe = replaced_daemon_at_200();
+        probe.cmdline_of = vec![("/proc/200/cmdline".to_string(), Vec::new())];
+        assert_eq!(scanned_pids(&probe), ALL);
+    }
+
+    #[test]
+    fn a_binary_moved_aside_is_listed_until_the_daemon_restarts() {
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/exe", Some("/usr/local/bin/gpu-blackbox.old"));
+        probe.set_id("/proc/200/exe", Some(OTHER_ID));
+        assert_eq!(scanned_pids(&probe), ALL);
     }
 
     #[test]
     fn a_process_named_like_the_daemon_with_another_binary_is_kept() {
-        let probe = probe_with_daemon_at_200(Some(DAEMON_EXE), "/tmp/x/gpu-blackbox");
-        assert_eq!(scanned_pids(&probe), vec![100, 200, 400]);
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/200/exe", Some("/tmp/x/gpu-blackbox"));
+        probe.set_id("/proc/200/exe", Some(OTHER_ID));
+        assert_eq!(scanned_pids(&probe), ALL);
     }
 
     #[test]
     fn an_unreadable_own_binary_keeps_every_holder() {
-        let probe = probe_with_daemon_at_200(None, DAEMON_EXE);
-        assert_eq!(scanned_pids(&probe), vec![100, 200, 400]);
+        let mut probe = daemon_at_200();
+        probe.set_link("/proc/self/exe", None);
+        probe.set_id("/proc/self/exe", None);
+        assert_eq!(scanned_pids(&probe), ALL);
     }
 
     #[test]
-    fn binaries_are_read_only_for_processes_named_like_the_daemon() {
+    fn a_process_with_another_name_is_not_checked_against_the_daemon() {
         let probe = Probe::new(None);
         probe.scan();
-        let reads = probe.link_reads.lock().unwrap();
-        assert!(reads.iter().all(|p| !p.ends_with("/exe")), "{reads:?}");
+        let links = probe.link_reads.lock().unwrap();
+        assert!(
+            links
+                .iter()
+                .all(|p| !p.ends_with("/exe") && !p.contains("/ns/")),
+            "{links:?}"
+        );
+        assert!(probe.id_reads.lock().unwrap().is_empty());
     }
 
     #[test]

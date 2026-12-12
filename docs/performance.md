@@ -35,7 +35,7 @@ Examples with the default config (entries = 24):
 | 5,000 | about 190 MB | about 4 percent |
 | 10,000 | about 370 MB | about 7.7 percent |
 
-These numbers come from fake `/proc` trees and do not include the NVML library. A typical 8-GPU node has fewer than 100 processes that hold a GPU, so the process scan alone stays under 15 MB.
+These numbers come from fake `/proc` trees and do not include the NVML library. With fewer than 100 processes that hold a GPU, the process scan alone stays under 15 MB.
 
 ## Real GPU with NVML loaded
 
@@ -47,6 +47,8 @@ Date 2026-12-12, release binary of 0.1.0 on a native Ubuntu 24.04 host (4 cores,
 | CPU | 0.93 percent of one core |
 | File descriptors | 18 at the start and at the end |
 | Threads | 13 at the start and at the end |
+
+A second 10-minute run on the same host, with a later build and one stored bundle in the state dir, measured 30.1 to 30.2 MB of RSS and 0.92 percent of one core.
 
 This is one machine, one GPU and one process. The result is above the formula for the same case, because the formula does not include NVML. We did not measure a node with more GPUs, so there is no per-GPU figure. The memory request and limit of the Helm chart are not changed by this measurement.
 

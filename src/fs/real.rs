@@ -58,6 +58,11 @@ impl RootFs for RealFs {
         Ok(Some((libc::major(rdev), libc::minor(rdev))))
     }
 
+    fn stat_file_id(&self, path: &str) -> io::Result<(u64, u64)> {
+        let meta = fs::metadata(self.resolve(path))?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
     fn exists(&self, path: &str) -> bool {
         fs::symlink_metadata(self.resolve(path)).is_ok()
     }
