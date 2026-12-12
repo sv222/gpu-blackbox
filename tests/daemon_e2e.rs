@@ -613,7 +613,10 @@ fn a_live_fault_after_a_backfilled_one_gets_its_own_ring_and_links_to_it() {
     assert_eq!(live["triggers"][0]["backfilled"], false);
     assert!(live["windows"]["pre_count"].as_u64().unwrap() > 0, "{live}");
     let ring = fs::read_to_string(node.incident_file(&new, "ring.jsonl")).unwrap();
-    assert!(ring.lines().any(|l| l.contains("\"phase\":\"pre\"")), "{ring}");
+    assert!(
+        ring.lines().any(|l| l.contains("\"phase\":\"pre\"")),
+        "{ring}"
+    );
     assert_eq!(live["related_to"], old.as_str());
     assert!(!node.incident_file(&old, "followups.jsonl").exists());
 }

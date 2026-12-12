@@ -89,6 +89,7 @@ struct ClosedIncident {
     keys: HashSet<TriggerKey>,
     last_event_us: u64,
     closed_us: u64,
+    backfilled: bool,
 }
 
 pub struct Coalescer {
@@ -187,7 +188,8 @@ impl Coalescer {
             .closed
             .last()
             .filter(|c| t.event_time_us.saturating_sub(c.closed_us) <= max_us)
-            .map(|c| c.id.clone());
+            .map(|c| c.id.clone())
+            .or_else(|| self.backfilled_match(t, exists));
         let id = format!("{}-{}", self.boot8, t.seq_hint);
         let pinned = !self.opened_any;
         self.opened_any = true;
@@ -274,6 +276,7 @@ impl Coalescer {
             keys: open.keys,
             last_event_us: open.last_us,
             closed_us,
+            backfilled: open.backfilled,
         });
         self.prune(closed_us);
     }
@@ -297,6 +300,23 @@ impl Coalescer {
         self.closed.len()
     }
 
+    fn backfilled_match(&self, t: &Incoming, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+        if t.backfilled {
+            return None;
+        }
+        let window = self.cfg.chronic_seconds * US;
+        self.closed
+            .iter()
+            .filter(|c| {
+                c.backfilled
+                    && c.keys.contains(&t.key)
+                    && t.event_time_us.saturating_sub(c.last_event_us) <= window
+                    && exists(&c.id)
+            })
+            .max_by_key(|c| c.last_event_us)
+            .map(|c| c.id.clone())
+    }
+
     fn chronic_match(&mut self, t: &Incoming, exists: &dyn Fn(&str) -> bool) -> Option<String> {
         let window = self.cfg.chronic_seconds * US;
         loop {
@@ -306,6 +326,7 @@ impl Coalescer {
                 .enumerate()
                 .filter(|(_, c)| {
                     c.keys.contains(&t.key)
+                        && (!c.backfilled || t.backfilled)
                         && t.event_time_us.saturating_sub(c.last_event_us) <= window
                 })
                 .max_by_key(|(_, c)| c.last_event_us)
@@ -649,6 +670,76 @@ mod tests {
         let k1 = key(G1, "b");
         let a = c.on_trigger(&inc(s(500), &k1, false, "x500000"));
         assert_eq!(opens(&a), 1);
+    }
+
+    #[test]
+    fn live_trigger_after_a_backfilled_incident_opens_its_own_and_links_to_it() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc(s(1200), &k, false, "x1200"));
+        assert_eq!(
+            a,
+            vec![Action::Open {
+                id: "abcd1234-x1200".to_string(),
+                related_to: Some("abcd1234-5".to_string()),
+                pinned: false,
+                suppressed_before: 0,
+            }]
+        );
+        c.on_time(s(1230), false);
+        assert_eq!(
+            c.on_trigger(&inc(s(1300), &k, false, "x1300")),
+            vec![Action::Followup {
+                id: "abcd1234-x1200".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn live_trigger_does_not_link_to_a_backfilled_incident_without_a_bundle() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        let a = c.on_trigger_checked(&inc(s(1200), &k, false, "x1200"), &|_| false);
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn live_trigger_of_another_gpu_does_not_link_to_a_backfilled_incident() {
+        let mut c = co();
+        c.on_trigger(&inc(0, &key(G0, "a"), true, "5"));
+        c.on_drain_complete();
+        let a = c.on_trigger(&inc(s(1200), &key(G1, "a"), false, "x1200"));
+        assert!(matches!(
+            &a[0],
+            Action::Open {
+                related_to: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn backfilled_trigger_still_follows_a_backfilled_incident() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(0, &k, true, "5"));
+        c.on_drain_complete();
+        assert_eq!(
+            c.on_trigger(&inc(s(1200), &k, true, "6")),
+            vec![Action::Followup {
+                id: "abcd1234-5".to_string()
+            }]
+        );
     }
 
     #[test]
