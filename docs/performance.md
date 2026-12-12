@@ -47,7 +47,9 @@ One incident bundle is limited by `max_bundle_bytes` (default 64 MiB). The state
 
 ## Sizing under a fault storm
 
-The formula above is for an idle node. A node that logs many Xid lines uses more memory. In a lab soak with 303 GPU-holding processes and about 2,000 Xid lines per minute, RSS was 105 MB after 330 s, not the 18 MB the formula gives. It kept growing at about 240 MB per hour and reached the 512Mi chart limit after 1 h 55 min, so the kernel killed the pod and Kubernetes restarted it. CPU, file descriptors, threads and the state dir stayed flat. This storm is much larger than a normal fault. Bundles and `history` survive a restart. If your nodes can log a storm of this size for hours, raise `resources.limits.memory` and watch the pod restarts.
+The formula above is for an idle node. During a fault storm the daemon opens incidents, so it holds the ring and the bundle buffers too. In a lab soak of 2 h with 303 GPU-holding processes, 2,000 Xid lines per minute and 200 other kernel lines per second, RSS rose to about 85 MB in the first 5 minutes and then stayed flat: the slope over the last hour was 0.2 MB per hour and the peak was 85 MB, well under the 512Mi chart limit. A telemetry daemon (8 GPUs, 500 ms) stayed at 7 MB. CPU, file descriptors, threads and the state dir were flat. State dir size is capped by `max_total_bytes` and `max_incidents`.
+
+An earlier lab soak showed growth of 240 MB per hour. The cause was the hidden `--fixture-fs` test option, which kept a list of every file access in memory. It is bounded now, and the daemon does not keep it at all unless `GBB_ACCESS_LOG` is set. A normal daemon on a real node never used it. The same soak with the old binary on the real file system stayed at 15 to 18 MB. A kernel log line longer than 4,096 bytes is cut in memory and in `kmsg-tail.txt`, so garbage lines cannot fill the tail.
 
 ## Measure it yourself
 

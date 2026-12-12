@@ -26,6 +26,11 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 - `report --out` and `replay --out` errors now say what to do. The daemon logs a warning at start when `metrics_textfile` does not end in `.prom`. A kmsg cursor that is a FIFO, a link or any non-regular file no longer blocks the kmsg actor: the daemon logs an error and reads the kernel log from the start.
 - `docs/performance.md` has a section on memory under a fault storm.
 
+### Fixed
+
+- The hidden `--fixture-fs` test option kept every file access in memory, which grew a lab daemon by about 240 MB per hour. The list is bounded, and the daemon keeps none unless `GBB_ACCESS_LOG` is set. Normal runs were not affected.
+- A kernel log line is cut at 4,096 bytes in the in-memory tail and in `kmsg-tail.txt`, so very long lines no longer hold hundreds of MB.
+
 ### Added
 
 - GPU telemetry in `ring.jsonl` (config `telemetry`, `telemetry_period_ms`): temperature, power, throttle reasons, ECC counters, row remap, PCIe link and NVLink state, with a per-field error list.
