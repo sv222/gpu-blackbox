@@ -432,6 +432,9 @@ mod tests {
         fn stat_rdev(&self, _: &str) -> std::io::Result<Option<(u32, u32)>> {
             panic!("injected stat_rdev panic")
         }
+        fn stat_file_id(&self, _: &str) -> std::io::Result<(u64, u64)> {
+            panic!("injected stat_file_id panic")
+        }
         fn exists(&self, _: &str) -> bool {
             panic!("injected exists panic")
         }
