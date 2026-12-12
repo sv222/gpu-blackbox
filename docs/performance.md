@@ -35,7 +35,20 @@ Examples with the default config (entries = 24):
 | 5,000 | about 190 MB | about 4 percent |
 | 10,000 | about 370 MB | about 7.7 percent |
 
-A typical 8-GPU node has fewer than 100 processes that hold a GPU, so the daemon stays under 15 MB.
+These numbers come from fake `/proc` trees and do not include the NVML library. A typical 8-GPU node has fewer than 100 processes that hold a GPU, so the process scan alone stays under 15 MB.
+
+## Real GPU with NVML loaded
+
+Date 2026-12-12, release binary of 0.1.0 on a native Ubuntu 24.04 host (4 cores, kernel 6.8) with one old GeForce GTX 860M (Maxwell, 2 GiB) and NVIDIA driver 580.196.07. The daemon ran as root with the default config, plus a metrics file and an `on_incident` hook, so `period_ms` and `telemetry_period_ms` were both 5000. One process held the GPU. The node was idle for 604 seconds.
+
+| Measure | Result |
+|---|---|
+| RSS | 28.9 MB (28,876 kB at the start, 28,984 kB at the end) |
+| CPU | 0.93 percent of one core |
+| File descriptors | 18 at the start and at the end |
+| Threads | 13 at the start and at the end |
+
+This is one machine, one GPU and one process. The result is above the formula for the same case, because the formula does not include NVML. We did not measure a node with more GPUs, so there is no per-GPU figure. The memory request and limit of the Helm chart are not changed by this measurement.
 
 ## Memory limit in the Helm chart
 

@@ -1,5 +1,6 @@
 0 /proc/driver/nvidia/gpus
 0 /proc/devices
+0 /proc/self
 0 /proc
 0 /proc/7500/stat
 0 /proc/7500/fd
@@ -24,6 +25,7 @@
 0 /sys/class/devcoredump
 1 /proc/driver/nvidia/gpus
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/7500/stat
 1 /proc/7500/fd
@@ -46,6 +48,7 @@
 1 /sys/class/devcoredump
 2 /proc/driver/nvidia/gpus
 2 /proc/devices
+2 /proc/self
 2 /proc
 2 /proc/7500/stat
 2 /proc/7500/fd
@@ -68,6 +71,7 @@
 2 /sys/class/devcoredump
 4 /proc/driver/nvidia/gpus
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/7500/stat
 4 /proc/7500/fd
@@ -91,6 +95,7 @@
 4 /sys/class/devcoredump/devcd1/data
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -111,6 +116,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -131,6 +137,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -151,6 +158,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -171,6 +179,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -191,6 +200,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -211,6 +221,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -231,6 +242,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -251,6 +263,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -271,6 +284,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -291,6 +305,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -311,6 +326,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -331,6 +347,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -351,6 +368,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -371,6 +389,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -391,6 +410,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -411,6 +431,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -431,6 +452,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -451,6 +473,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd
@@ -471,6 +494,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7500/stat
 5 /proc/7500/fd

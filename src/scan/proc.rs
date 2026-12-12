@@ -197,6 +197,10 @@ fn list_pids(fs: &dyn RootFs, errors: &mut Vec<String>) -> Vec<u32> {
     pids
 }
 
+fn own_pid(fs: &dyn RootFs) -> Option<u32> {
+    fs.read_link("/proc/self").ok()?.trim().parse().ok()
+}
+
 fn collect_handles(ctx: &ScanCtx<'_>, pid: u32, errors: &mut Vec<String>) -> Vec<GpuHandle> {
     let dir = format!("/proc/{pid}/fd");
     let names = match ctx.fs.read_dir(&dir) {
@@ -335,7 +339,11 @@ pub fn scan_processes(ctx: &mut ScanCtx<'_>) -> ProcSnapshot {
     let mut snap = ProcSnapshot::default();
     let mut live: BTreeSet<(u32, u64)> = BTreeSet::new();
     let mut drm_cache: BTreeMap<u32, GpuRef> = BTreeMap::new();
+    let own = own_pid(fs);
     for pid in list_pids(fs, &mut snap.errors) {
+        if Some(pid) == own {
+            continue;
+        }
         ctx.inflight.clear();
         let stat_path = format!("/proc/{pid}/stat");
         let Some(stat) = read_text(fs, &stat_path, cap, &mut snap.errors) else {
@@ -799,6 +807,7 @@ mod tests {
         stat_reads: std::sync::Mutex<Vec<(String, Option<Target>)>>,
         environ_reads: std::sync::Mutex<Vec<(String, Option<Target>)>>,
         fail_link: Option<(String, io::ErrorKind)>,
+        self_link: Option<String>,
     }
 
     impl Probe {
@@ -809,6 +818,7 @@ mod tests {
                 stat_reads: std::sync::Mutex::new(Vec::new()),
                 environ_reads: std::sync::Mutex::new(Vec::new()),
                 fail_link: fail_link.map(|(p, k)| (p.to_string(), k)),
+                self_link: None,
             }
         }
 
@@ -867,6 +877,11 @@ mod tests {
         }
 
         fn read_link(&self, path: &str) -> io::Result<String> {
+            if path == "/proc/self"
+                && let Some(link) = &self.self_link
+            {
+                return Ok(link.clone());
+            }
             if let Some((failing, kind)) = &self.fail_link
                 && failing == path
             {
@@ -902,6 +917,23 @@ mod tests {
         fn open_write_existing(&self, path: &str) -> io::Result<std::fs::File> {
             self.inner.open_write_existing(path)
         }
+    }
+
+    #[test]
+    fn the_scanning_process_is_not_listed_as_a_holder() {
+        let mut probe = Probe::new(None);
+        probe.self_link = Some("100".to_string());
+        let snap = probe.scan();
+        let pids: Vec<u32> = snap.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![200, 400]);
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+    }
+
+    #[test]
+    fn a_missing_self_link_keeps_every_holder() {
+        let probe = Probe::new(None);
+        let pids: Vec<u32> = probe.scan().processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![100, 200, 400]);
     }
 
     #[test]

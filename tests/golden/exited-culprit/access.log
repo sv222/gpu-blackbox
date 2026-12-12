@@ -3,6 +3,7 @@
 0 /proc/driver/nvidia/gpus/0000:86:00.0/information
 0 /proc/driver/nvidia/version
 0 /proc/devices
+0 /proc/self
 0 /proc
 0 /proc/5100/stat
 0 /proc/5100/fd
@@ -35,6 +36,7 @@
 1 /proc/driver/nvidia/gpus/0000:86:00.0/information
 1 /proc/driver/nvidia/version
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/5100/stat
 1 /proc/5100/fd
@@ -65,6 +67,7 @@
 2 /proc/driver/nvidia/gpus/0000:86:00.0/information
 2 /proc/driver/nvidia/version
 2 /proc/devices
+2 /proc/self
 2 /proc
 2 /proc/5200/stat
 2 /proc/5200/fd
@@ -86,6 +89,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/5200/stat
 3 /proc/5200/fd
@@ -107,6 +111,7 @@
 4 /proc/driver/nvidia/gpus/0000:86:00.0/information
 4 /proc/driver/nvidia/version
 4 /proc/devices
+4 /proc/self
 4 /proc
 4 /proc/5200/stat
 4 /proc/5200/fd
@@ -127,6 +132,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -147,6 +153,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -167,6 +174,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -187,6 +195,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -207,6 +216,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -227,6 +237,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -247,6 +258,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -267,6 +279,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -287,6 +300,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -307,6 +321,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -327,6 +342,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -347,6 +363,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -367,6 +384,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -387,6 +405,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -407,6 +426,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -427,6 +447,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -447,6 +468,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -467,6 +489,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd
@@ -487,6 +510,7 @@
 6 /proc/driver/nvidia/gpus/0000:86:00.0/information
 6 /proc/driver/nvidia/version
 6 /proc/devices
+6 /proc/self
 6 /proc
 6 /proc/5200/stat
 6 /proc/5200/fd

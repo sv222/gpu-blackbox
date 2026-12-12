@@ -3,6 +3,7 @@
 0 /proc/driver/nvidia/gpus/0000:86:00.0/information
 0 /proc/driver/nvidia/version
 0 /proc/devices
+0 /proc/self
 0 /proc
 0 /proc/4100/stat
 0 /proc/4100/fd
@@ -37,6 +38,7 @@
 1 /proc/driver/nvidia/gpus/0000:86:00.0/information
 1 /proc/driver/nvidia/version
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/4100/stat
 1 /proc/4100/fd
@@ -69,6 +71,7 @@
 1 /proc/driver/nvidia/gpus/0000:86:00.0/information
 1 /proc/driver/nvidia/version
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/4100/stat
 1 /proc/4100/fd
@@ -100,6 +103,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -131,6 +135,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -162,6 +167,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -193,6 +199,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -224,6 +231,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -255,6 +263,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -286,6 +295,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -317,6 +327,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -348,6 +359,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -379,6 +391,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -410,6 +423,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -441,6 +455,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -472,6 +487,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -503,6 +519,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -534,6 +551,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -565,6 +583,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -596,6 +615,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -627,6 +647,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -658,6 +679,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -689,6 +711,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd
@@ -720,6 +743,7 @@
 3 /proc/driver/nvidia/gpus/0000:86:00.0/information
 3 /proc/driver/nvidia/version
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/4100/stat
 3 /proc/4100/fd

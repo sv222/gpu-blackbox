@@ -1,5 +1,6 @@
 0 /proc/driver/nvidia/gpus
 0 /proc/devices
+0 /proc/self
 0 /proc
 0 /proc/7100/stat
 0 /proc/7100/fd
@@ -33,6 +34,7 @@
 0 /sys/class/devcoredump
 1 /proc/driver/nvidia/gpus
 1 /proc/devices
+1 /proc/self
 1 /proc
 1 /proc/7100/stat
 1 /proc/7100/fd
@@ -64,6 +66,7 @@
 1 /sys/class/devcoredump
 2 /proc/driver/nvidia/gpus
 2 /proc/devices
+2 /proc/self
 2 /proc
 2 /proc/7100/stat
 2 /proc/7100/fd
@@ -95,6 +98,7 @@
 2 /sys/class/devcoredump
 3 /proc/driver/nvidia/gpus
 3 /proc/devices
+3 /proc/self
 3 /proc
 3 /proc/7100/stat
 3 /proc/7100/fd
@@ -126,6 +130,7 @@
 3 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -154,6 +159,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -182,6 +188,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -210,6 +217,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -238,6 +246,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -266,6 +275,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -294,6 +304,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -322,6 +333,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -350,6 +362,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -378,6 +391,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -406,6 +420,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -434,6 +449,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -462,6 +478,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -490,6 +507,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -518,6 +536,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -546,6 +565,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -574,6 +594,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -602,6 +623,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -630,6 +652,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd
@@ -658,6 +681,7 @@
 5 /sys/class/devcoredump
 5 /proc/driver/nvidia/gpus
 5 /proc/devices
+5 /proc/self
 5 /proc
 5 /proc/7100/stat
 5 /proc/7100/fd

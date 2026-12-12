@@ -28,6 +28,8 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ### Fixed
 
+- The daemon no longer lists its own process as a GPU holder. NVML keeps the GPU device files open, so on a real GPU the bundle, the report and `ring.jsonl` named the daemon. The scan skips the daemon's own process.
+- The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: 28.9 MB and 0.93 percent of one core when idle. The earlier "under 15 MB and about 0.3 percent" was measured without NVML.
 - The hidden `--fixture-fs` test option kept every file access in memory, which grew a lab daemon by about 240 MB per hour. The list is bounded, and the daemon keeps none unless `GBB_ACCESS_LOG` is set. Normal runs were not affected.
 - A kernel log line is cut at 4,096 bytes in the in-memory tail and in `kmsg-tail.txt`, so very long lines no longer hold hundreds of MB.
 
