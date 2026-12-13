@@ -631,6 +631,7 @@ A ring timeout with `pid 0` means "no attribution". It is not process 0. Correct
 
 Read this before you trust a bundle.
 
+- Tested on one real GPU only: a GeForce GTX 860M with driver 580.196.07. Data-center GPUs (A100, H100 and others) are not tested yet, and no real Xid 79 was seen. Fault handling is tested with recorded kernel lines and fake `/proc` trees. The H100 names in the samples come from these test fixtures.
 - Correlation is not causation. The bundle lists processes that held a GPU handle. It does not say which one caused the fault, and it gives no root-cause verdict.
 - `confidence` tells how a candidate was chosen. `line_pid`: the kernel line names the pid, and the process is in the ring. `correlation`: the process held a handle to that GPU in the last entries before the fault. `deduced`: the faulted GPU is unknown, and the process held a handle to some GPU.
 - Clients behind an NVIDIA MPS server are not resolved. The candidate seen through the server has `via_mps: true`. The real client process is not named. A process that holds only `/dev/nvidiactl` and `/dev/nvidia-uvm` has `gpu_bdf: null`.
