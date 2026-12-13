@@ -173,7 +173,7 @@ The binary is dynamically linked against glibc only. It is built for a glibc 2.2
 
 Run the daemon as root. Reading `/dev/kmsg` and other processes' file descriptors needs `CAP_SYSLOG` and `CAP_SYS_PTRACE`. A systemd unit, a container image and a Helm chart are in `deploy/`. `replay` needs no root.
 
-CPU and memory: on a real node with the NVML library loaded, the daemon used about 29 to 30 MB of RSS and 0.9 percent of one core when idle. This was measured in two 10-minute runs on an old GeForce GTX 860M with driver 580.196.07, one GPU-holding process and the default `period_ms` of 5000. Without NVML, tests on fake `/proc` trees measured about 6 MB and 0.2 to 0.3 percent of one core. Memory grows with the number of processes that hold a GPU. The formula, measured numbers and the Helm memory limit are in [docs/performance.md](docs/performance.md). If something does not work, see [docs/troubleshooting.md](docs/troubleshooting.md).
+CPU and memory: on a real node with the NVML library loaded, the daemon used about 30 to 31 MB of RSS and 0.9 percent of one core when idle. This was measured in two 10-minute runs on an old GeForce GTX 860M with driver 580.196.07, one GPU-holding process and the default `period_ms` of 5000. Without NVML, tests on fake `/proc` trees measured about 6 MB and 0.2 to 0.3 percent of one core. Memory grows with the number of processes that hold a GPU. The formula, measured numbers and the Helm memory limit are in [docs/performance.md](docs/performance.md). If something does not work, see [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## First run: doctor
 
