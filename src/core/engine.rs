@@ -222,6 +222,7 @@ pub struct Engine {
     kept_warnings: VecDeque<Noted>,
     warning_seq: u64,
     warnings_mark: u64,
+    deferred_mark: Option<u64>,
     dropped_since_mark: u64,
     dropped_total: u64,
     last_dropped_at: Option<Stamp>,
@@ -299,6 +300,7 @@ impl Engine {
             kept_warnings: VecDeque::new(),
             warning_seq: 0,
             warnings_mark: 0,
+            deferred_mark: None,
             dropped_since_mark: 0,
             dropped_total: 0,
             last_dropped_at: None,
@@ -1499,8 +1501,16 @@ impl Engine {
                     None
                 }
             };
-            if !was_behind {
-                self.warnings_mark = self.warning_seq;
+            let mark = match was_behind {
+                true => self.deferred_mark.take(),
+                false if self.behind.is_some() => {
+                    self.deferred_mark = Some(self.warning_seq);
+                    None
+                }
+                false => Some(self.warning_seq),
+            };
+            if let Some(mark) = mark {
+                self.warnings_mark = mark;
                 self.dropped_since_mark = 0;
             }
             if let Some(state) = unwritten {
@@ -4351,6 +4361,28 @@ mod tests {
         let behind = other_than(&h, &live);
         assert_eq!(behind.len(), 1, "{:?}", h.ids());
         assert_eq!(behind[0].triggers.len(), 1);
+    }
+
+    #[test]
+    fn the_bundle_behind_keeps_its_warnings_when_the_live_one_closes_first() {
+        let gap = |w: &Warning| w.code == "kmsg_gap";
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        let live = h.only().incident_id;
+        h.send(Event::KmsgIssue {
+            code: "kmsg_gap".into(),
+            detail: "gap".into(),
+        });
+        send_startup_xid(&mut h, NV2_XID, 79, 60);
+        h.ticks(3);
+        assert_eq!(h.incident(&live).status, IncidentStatus::Closed);
+        h.send(Event::KmsgDrainComplete);
+        let behind = other_than(&h, &live);
+        assert!(behind[0].collection.warnings.iter().any(gap));
+
+        h.nvml_xid(NV, 31);
+        let next = h.engine.open_incident().unwrap().incident_id.clone();
+        assert!(!h.incident(&next).collection.warnings.iter().any(gap));
     }
 
     #[test]
