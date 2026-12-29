@@ -34,7 +34,7 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - Helm chart (`deploy/helm/gpu-blackbox`), plain DaemonSet manifest (`deploy/kubernetes/daemonset.yaml`), hardened systemd unit (`deploy/systemd/gpu-blackbox.service`) and a node-problem-detector plugin config (`deploy/npd/gpu-blackbox-monitor.json`) that sets the `GPUFault` node condition.
 - `docs/kubernetes.md` and `docs/integrations.md`.
 - CI lints and renders the chart and builds the image.
-- `examples/` in the release tarball: 14 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
+- `examples/` in the release tarball: 15 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
 - The release fails when the tag does not match the crate version.
 
 - Daemon (`gpu-blackbox run`) with an in-memory ring of node snapshots: processes holding GPUs, NVIDIA and AMD state, RAS counters.
@@ -99,7 +99,7 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - A live fault after a backfilled bundle (same GPU and kind, within `chronic_seconds`) used to become a followup of that bundle and had no ring. It now opens its own bundle with its own ring and `related_to` names the backfilled bundle. Application and informational faults of this kind now count against `max_new_incidents_per_hour`. Hardware faults have no budget.
 - `gpu-blackbox snapshot` no longer lists a running daemon as a GPU holder. The scan skips a process named `gpu-blackbox` only when it is in the same PID namespace and runs the same executable file as the scanning process. A process in another PID namespace, for example a tenant container with a copied name, stays in the list.
 - The daemon no longer lists its own process as a GPU holder. NVML keeps the GPU device files open, so on a real GPU the bundle, the report and `ring.jsonl` named the daemon. The scan skips the daemon's own process.
-- The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: about 30 to 31 MB and 0.9 percent of one core when idle (three 10-minute runs on one GPU). The earlier "under 15 MB and about 0.3 percent" was measured without NVML.
+- The README and `docs/performance.md` give the memory and CPU measured on a real GPU with NVML loaded: about 30 to 31 MB and 0.9 percent of one core when idle (two 10-minute runs on one GPU). The earlier "under 15 MB and about 0.3 percent" was measured without NVML.
 - The hidden `--fixture-fs` test option kept every file access in memory, which grew a lab daemon by about 240 MB per hour. The list is bounded, and the daemon keeps none unless `GBB_ACCESS_LOG` is set. Normal runs were not affected.
 - A kernel log line is cut at 4,096 bytes in the in-memory tail and in `kmsg-tail.txt`, so very long lines no longer hold hundreds of MB.
 - A bundle lists only the quarantine its own triggers started. A hardware quarantine of one GPU no longer holds `npd-check --class application` for an application incident on another GPU.

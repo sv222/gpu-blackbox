@@ -1,6 +1,6 @@
 # Try gpu-blackbox without a GPU
 
-This folder has 14 recorded scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
+This folder has 15 recorded scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
 
 ## What a scenario is
 
@@ -57,6 +57,7 @@ The runner writes a marker file `.replay-output` into `--out`. Before it writes,
 - `i915-hang-devcd`: an Intel i915 GPU hang. The devcoredump is saved as an attachment in the bundle.
 - `mps`: an Xid 48 on a GPU shared through CUDA MPS. The clients are marked as MPS users, the server is not.
 - `backfill-boot`: old kernel log lines from before the daemon started become one incident without a pre-fault window. A later live Xid 45 makes a second incident.
+- `backfill-then-live-xid79`: an old GPU fault is in the kernel log before the daemon starts, then a live Xid 79 arrives. Each one gets its own incident.
 - `exited-culprit`: the process that caused an Xid 79 exited before the line arrived. It still shows up as a suspect.
 - `chronic-xid79`: Xid 79 repeats for two hours. It stays one bundle with 359 follow-up records.
 - `restart-same-boot`: the daemon restarts on the same boot. The old bundle is marked interrupted and not changed. The new one adds no duplicate.

@@ -101,7 +101,7 @@ Run a detector such as node-problem-detector, NVSentinel or gpud for detection a
 
 You need a Linux machine. You do not need a GPU or root. The `replay` command runs the daemon logic on a recorded scenario: kernel log lines and a fake `/proc` tree. It writes the bundle that the daemon would write.
 
-The release tarball has 14 scenarios under `examples/scenarios/`. Run this from the unpacked directory:
+The release tarball has 15 scenarios under `examples/scenarios/`. Run this from the unpacked directory:
 
 ```
 gpu-blackbox replay examples/scenarios/xid79-single --out /tmp/gbb-demo
