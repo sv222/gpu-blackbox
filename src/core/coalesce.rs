@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::classify::FaultClass;
 use crate::classify::bdf::Bdf;
@@ -82,22 +82,27 @@ struct OpenIncident {
     keys: HashSet<TriggerKey>,
     opened_us: u64,
     last_us: u64,
-    lines_from_us: u64,
+    lines_from: HashMap<Bdf, u64>,
     backfilled: bool,
 }
 
 impl OpenIncident {
     fn join(&mut self, t: &Incoming, lines_from_us: u64) {
         self.last_us = self.last_us.max(t.event_time_us);
-        self.lines_from_us = self.lines_from_us.min(lines_from_us);
+        if let Some(gpu) = &t.key.gpu {
+            let from = self.lines_from.entry(gpu.clone()).or_insert(lines_from_us);
+            *from = (*from).min(lines_from_us);
+        }
         self.keys.insert(t.key.clone());
     }
 
     fn has_line(&self, t: &Incoming, quiet_us: u64) -> bool {
         !self.backfilled
-            && t.key.gpu.is_some()
-            && self.keys.iter().any(|k| k.gpu == t.key.gpu)
-            && t.event_time_us >= self.lines_from_us
+            && t.key
+                .gpu
+                .as_ref()
+                .and_then(|gpu| self.lines_from.get(gpu))
+                .is_some_and(|&from| t.event_time_us >= from)
             && t.event_time_us <= self.last_us.saturating_add(quiet_us)
     }
 }
@@ -152,11 +157,6 @@ impl Coalescer {
         self.expire(t.event_time_us, t.backfilled, &mut actions);
         self.prune(t.event_time_us);
 
-        if let Some(id) = self.chronic_match(t, exists) {
-            actions.push(Action::Followup { id });
-            return actions;
-        }
-
         let quiet_us = self.cfg.quiet_seconds * US;
         let lines_from_us = t
             .event_time_us
@@ -165,18 +165,29 @@ impl Coalescer {
             } else {
                 quiet_us
             });
-        if t.backfilled {
-            let joined = match &mut self.open {
-                Some(live) if live.has_line(t, quiet_us) => Some(live),
-                _ => self.behind.as_mut(),
-            };
-            if let Some(incident) = joined {
-                incident.join(t, lines_from_us);
-                actions.push(Action::Append {
-                    id: incident.id.clone(),
-                });
-                return actions;
-            }
+        if t.backfilled
+            && let Some(live) = self.open.as_mut().filter(|o| o.has_line(t, quiet_us))
+        {
+            live.join(t, lines_from_us);
+            actions.push(Action::Append {
+                id: live.id.clone(),
+            });
+            return actions;
+        }
+
+        if let Some(id) = self.chronic_match(t, exists) {
+            actions.push(Action::Followup { id });
+            return actions;
+        }
+
+        if t.backfilled
+            && let Some(behind) = &mut self.behind
+        {
+            behind.join(t, lines_from_us);
+            actions.push(Action::Append {
+                id: behind.id.clone(),
+            });
+            return actions;
         }
 
         let mut behind_live = false;
@@ -214,10 +225,14 @@ impl Coalescer {
         }
 
         let max_us = self.cfg.max_incident_seconds * US;
+        let recent = |c: &&ClosedIncident| t.event_time_us.saturating_sub(c.closed_us) <= max_us;
         let related_to = self
             .closed
-            .last()
-            .filter(|c| t.event_time_us.saturating_sub(c.closed_us) <= max_us)
+            .iter()
+            .rev()
+            .find(|c| !t.backfilled && !c.backfilled)
+            .filter(recent)
+            .or_else(|| self.closed.last().filter(recent))
             .map(|c| c.id.clone())
             .or_else(|| self.backfilled_match(t, exists));
         let id = format!("{}-{}", self.boot8, t.seq_hint);
@@ -233,16 +248,15 @@ impl Coalescer {
             self.backfill_opens += 1;
             self.last_backfill_id = Some(id.clone());
         }
-        let mut keys = HashSet::new();
-        keys.insert(t.key.clone());
-        let incident = OpenIncident {
+        let mut incident = OpenIncident {
             id: id.clone(),
-            keys,
+            keys: HashSet::new(),
             opened_us: t.event_time_us,
             last_us: t.event_time_us,
-            lines_from_us,
+            lines_from: HashMap::new(),
             backfilled: t.backfilled,
         };
+        incident.join(t, lines_from_us);
         if behind_live {
             self.behind = Some(incident);
         } else {
@@ -974,6 +988,63 @@ mod tests {
             ),
             "{a:?}"
         );
+    }
+
+    #[test]
+    fn the_line_of_the_open_live_incident_beats_a_closed_bundle_of_the_same_key() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(s(1100), &key(G0, "devcoredump"), false, "x1100000"));
+        c.on_trigger(&inc(s(100), &k, true, "5"));
+        let a = c.on_trigger(&inc(s(1000), &k, true, "6"));
+        assert_eq!(
+            a,
+            vec![
+                Action::Close {
+                    id: "abcd1234-5".to_string()
+                },
+                Action::Append {
+                    id: "abcd1234-x1100000".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_devcoredump_of_one_gpu_does_not_widen_the_line_window_of_another() {
+        let mut c = co();
+        c.on_trigger(&inc(s(1000), &key(G0, "a"), false, "x1000000"));
+        c.on_trigger(&inc(s(1001), &key(G1, "devcoredump"), false, "x1001000"));
+        let a = c.on_trigger(&inc(s(800), &key(G0, "a"), true, "5"));
+        assert_eq!(opens(&a), 1, "{a:?}");
+        assert_eq!(
+            c.on_trigger(&inc(s(800), &key(G1, "b"), true, "6")),
+            vec![Action::Append {
+                id: "abcd1234-x1000000".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_live_fault_links_to_the_last_live_incident_not_to_the_bundle_behind_it() {
+        for behind_at in [100, 995] {
+            let mut c = co();
+            c.on_trigger(&inc(s(1000), &key(G0, "a"), false, "x1000000"));
+            c.on_trigger(&inc(s(behind_at), &key(G1, "b"), true, "5"));
+            c.on_time(s(1010), false);
+            c.on_drain_complete();
+            let a = c.on_trigger(&inc(s(1020), &key(G1, "c"), false, "x1020000"));
+            assert!(
+                matches!(
+                    &a[0],
+                    Action::Open {
+                        related_to: Some(id),
+                        ..
+                    } if id == "abcd1234-x1000000"
+                ),
+                "{behind_at}: {a:?}"
+            );
+        }
     }
 
     #[test]

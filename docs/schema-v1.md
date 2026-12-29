@@ -12,7 +12,7 @@ Changes inside v1 are additive only: new optional fields, new enum values reader
 - `incident_id`: `<first 8 hex of boot_id>-<kmsg seq of first trigger>`, or `<boot8>-x<monotonic ms>` for non-kmsg triggers.
 - `status`: `open`, `closed` or `interrupted` (daemon stopped before the incident closed).
 - `pinned`: true for the first incident of a boot. Rotation never deletes the pinned incidents of the newest 4 boots. Older pinned incidents rotate like any other. If pinned incidents alone fill `max_incidents` or `max_total_bytes`, the daemon warns `pinned_over_budget` and keeps the newest closed incident.
-- `related_to`: id of the previous incident if it closed within `max_incident_seconds`, else the backfilled incident of the same GPU and kind that a live fault no longer joins, if that fault came within `chronic_seconds` of the kernel timestamp of the backfilled one and its bundle still exists, else null.
+- `related_to`: for a live fault, id of the last live incident if it closed within `max_incident_seconds`; else id of the previous incident if it closed within that time, else the backfilled incident of the same GPU and kind that a live fault no longer joins, if that fault came within `chronic_seconds` of the kernel timestamp of the backfilled one and its bundle still exists, else null.
 - `followup_count`: triggers appended to `followups.jsonl` as followups of this incident. This includes triggers past the 1000-trigger cap of an open incident.
 - `last_followup_at`: stamp of the last followup, or null.
 - `suppressed_before`: incidents suppressed by the hourly rate limit before this one opened.
