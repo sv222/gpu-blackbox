@@ -6,6 +6,7 @@ use crate::config::Config;
 
 const HOUR_US: u64 = 3_600_000_000;
 const US: u64 = 1_000_000;
+const DEVCOREDUMP_KEPT_US: u64 = 300 * US;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoalesceCfg {
@@ -81,7 +82,24 @@ struct OpenIncident {
     keys: HashSet<TriggerKey>,
     opened_us: u64,
     last_us: u64,
+    lines_from_us: u64,
     backfilled: bool,
+}
+
+impl OpenIncident {
+    fn join(&mut self, t: &Incoming, lines_from_us: u64) {
+        self.last_us = self.last_us.max(t.event_time_us);
+        self.lines_from_us = self.lines_from_us.min(lines_from_us);
+        self.keys.insert(t.key.clone());
+    }
+
+    fn has_line(&self, t: &Incoming, quiet_us: u64) -> bool {
+        !self.backfilled
+            && t.key.gpu.is_some()
+            && self.keys.iter().any(|k| k.gpu == t.key.gpu)
+            && t.event_time_us >= self.lines_from_us
+            && t.event_time_us <= self.last_us.saturating_add(quiet_us)
+    }
 }
 
 struct ClosedIncident {
@@ -96,6 +114,7 @@ pub struct Coalescer {
     cfg: CoalesceCfg,
     boot8: String,
     open: Option<OpenIncident>,
+    behind: Option<OpenIncident>,
     closed: Vec<ClosedIncident>,
     recent_opens: BTreeMap<FaultClass, VecDeque<u64>>,
     suppressed: u64,
@@ -110,6 +129,7 @@ impl Coalescer {
             cfg: cfg.clone(),
             boot8,
             open: None,
+            behind: None,
             closed: Vec::new(),
             recent_opens: BTreeMap::new(),
             suppressed: 0,
@@ -137,25 +157,49 @@ impl Coalescer {
             return actions;
         }
 
+        let quiet_us = self.cfg.quiet_seconds * US;
+        let lines_from_us = t
+            .event_time_us
+            .saturating_sub(if t.key.kind_name == "devcoredump" {
+                DEVCOREDUMP_KEPT_US
+            } else {
+                quiet_us
+            });
+        if t.backfilled {
+            let joined = match &mut self.open {
+                Some(live) if live.has_line(t, quiet_us) => Some(live),
+                _ => self.behind.as_mut(),
+            };
+            if let Some(incident) = joined {
+                incident.join(t, lines_from_us);
+                actions.push(Action::Append {
+                    id: incident.id.clone(),
+                });
+                return actions;
+            }
+        }
+
+        let mut behind_live = false;
         if let Some(open) = &mut self.open {
             if open.backfilled == t.backfilled {
-                open.last_us = open.last_us.max(t.event_time_us);
-                open.keys.insert(t.key.clone());
+                open.join(t, lines_from_us);
                 actions.push(Action::Append {
                     id: open.id.clone(),
                 });
                 return actions;
             }
-            if t.backfilled {
-                self.overflow_backfilled(t, &mut actions);
-                return actions;
+            behind_live = t.backfilled;
+            if !behind_live {
+                let last = open.last_us;
+                self.close_open(last, &mut actions);
             }
-            let last = open.last_us;
-            self.close_open(last, &mut actions);
+        }
+        if !t.backfilled {
+            self.close_behind(&mut actions);
         }
 
         if t.backfilled && self.backfill_opens >= self.cfg.max_backfill_incidents {
-            self.overflow_backfilled(t, &mut actions);
+            self.overflow_backfilled(&mut actions);
             return actions;
         }
 
@@ -191,13 +235,19 @@ impl Coalescer {
         }
         let mut keys = HashSet::new();
         keys.insert(t.key.clone());
-        self.open = Some(OpenIncident {
+        let incident = OpenIncident {
             id: id.clone(),
             keys,
             opened_us: t.event_time_us,
             last_us: t.event_time_us,
+            lines_from_us,
             backfilled: t.backfilled,
-        });
+        };
+        if behind_live {
+            self.behind = Some(incident);
+        } else {
+            self.open = Some(incident);
+        }
         actions.push(Action::Open {
             id,
             related_to,
@@ -207,15 +257,9 @@ impl Coalescer {
         actions
     }
 
-    fn overflow_backfilled(&mut self, t: &Incoming, actions: &mut Vec<Action>) {
+    fn overflow_backfilled(&mut self, actions: &mut Vec<Action>) {
         match self.last_backfill_id.clone() {
-            Some(id) => {
-                if let Some(c) = self.closed.iter_mut().find(|c| c.id == id) {
-                    c.keys.insert(t.key.clone());
-                    c.last_event_us = c.last_event_us.max(t.event_time_us);
-                }
-                actions.push(Action::Append { id });
-            }
+            Some(id) => actions.push(Action::Append { id }),
             None => {
                 self.suppressed += 1;
                 actions.push(Action::Suppress);
@@ -232,6 +276,7 @@ impl Coalescer {
 
     pub fn on_drain_complete(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.close_behind(&mut actions);
         if let Some(open) = &self.open
             && open.backfilled
         {
@@ -249,36 +294,60 @@ impl Coalescer {
         self.open.as_ref().map(|o| o.id.as_str())
     }
 
+    pub fn behind_id(&self) -> Option<&str> {
+        self.behind.as_ref().map(|o| o.id.as_str())
+    }
+
     fn expire(&mut self, now_us: u64, backfill: bool, actions: &mut Vec<Action>) {
-        let Some(open) = &self.open else {
-            return;
-        };
-        if open.backfilled != backfill {
-            return;
-        }
-        let quiet_at = open.last_us.saturating_add(self.cfg.quiet_seconds * US);
-        let max_at = open
-            .opened_us
-            .saturating_add(self.cfg.max_incident_seconds * US);
-        let due = quiet_at.min(max_at);
-        if now_us >= due {
+        if let Some(due) = self.due(self.open.as_ref(), now_us, backfill) {
             self.close_open(due, actions);
+        }
+        if let Some(due) = self.due(self.behind.as_ref(), now_us, backfill) {
+            let behind = self.behind.take();
+            self.retire(behind, due, actions);
         }
     }
 
+    fn due(&self, slot: Option<&OpenIncident>, now_us: u64, backfill: bool) -> Option<u64> {
+        let incident = slot.filter(|i| i.backfilled == backfill)?;
+        let quiet_at = incident.last_us.saturating_add(self.cfg.quiet_seconds * US);
+        let max_at = incident
+            .opened_us
+            .saturating_add(self.cfg.max_incident_seconds * US);
+        let due = quiet_at.min(max_at);
+        (now_us >= due).then_some(due)
+    }
+
     fn close_open(&mut self, closed_us: u64, actions: &mut Vec<Action>) {
-        let Some(open) = self.open.take() else {
+        let open = self.open.take();
+        self.retire(open, closed_us, actions);
+    }
+
+    fn close_behind(&mut self, actions: &mut Vec<Action>) {
+        let behind = self.behind.take();
+        if let Some(last) = behind.as_ref().map(|b| b.last_us) {
+            self.retire(behind, last, actions);
+        }
+    }
+
+    fn retire(
+        &mut self,
+        incident: Option<OpenIncident>,
+        closed_us: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(incident) = incident else {
             return;
         };
         actions.push(Action::Close {
-            id: open.id.clone(),
+            id: incident.id.clone(),
         });
         self.closed.push(ClosedIncident {
-            id: open.id,
-            keys: open.keys,
-            last_event_us: open.last_us,
+            id: incident.id,
+            keys: incident.keys,
+            last_event_us: incident.last_us,
             closed_us,
-            backfilled: open.backfilled,
+            backfilled: incident.backfilled,
         });
         self.prune(closed_us);
     }
@@ -785,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn live_trigger_links_to_a_backfilled_incident_that_took_its_key_over_the_backfill_cap() {
+    fn live_trigger_does_not_link_to_a_bundle_that_only_logged_its_key_over_the_backfill_cap() {
         let cfg = CoalesceCfg {
             max_backfill_incidents: 1,
             ..CoalesceCfg::default()
@@ -801,13 +870,16 @@ mod tests {
             }]
         );
         let a = c.on_trigger(&inc(s(1200), &k1, false, "x1200"));
-        assert!(matches!(
-            &a[0],
-            Action::Open {
-                related_to: Some(id),
-                ..
-            } if id == "abcd1234-5"
-        ));
+        assert!(
+            matches!(
+                &a[0],
+                Action::Open {
+                    related_to: None,
+                    ..
+                }
+            ),
+            "{a:?}"
+        );
     }
 
     #[test]
@@ -868,13 +940,50 @@ mod tests {
         c.on_trigger(&inc(s(100), &key(G0, "a"), false, "x100000"));
         let a = c.on_trigger(&inc(s(90), &key(G1, "b"), true, "5"));
         assert_eq!(closes(&a), 0, "{a:?}");
-        assert_eq!(a, vec![Action::Suppress]);
+        assert_eq!(opens(&a), 1, "{a:?}");
+        assert_eq!(c.open_id(), Some("abcd1234-x100000"));
+        assert_eq!(
+            c.on_drain_complete(),
+            vec![Action::Close {
+                id: "abcd1234-5".to_string()
+            }]
+        );
         assert_eq!(c.open_id(), Some("abcd1234-x100000"));
     }
 
     #[test]
-    fn a_backfilled_trigger_during_a_live_incident_joins_the_closed_backfilled_one() {
+    fn a_new_live_incident_closes_the_one_behind_and_links_to_it() {
         let mut c = co();
+        c.on_trigger(&inc(s(100), &key(G0, "a"), false, "x100000"));
+        c.on_trigger(&inc(s(90), &key(G1, "b"), true, "5"));
+        c.on_time(s(200), false);
+        let a = c.on_trigger(&inc(s(300), &key(G1, "b"), false, "x300000"));
+        assert_eq!(
+            a[0],
+            Action::Close {
+                id: "abcd1234-5".to_string()
+            }
+        );
+        assert!(
+            matches!(
+                &a[1],
+                Action::Open {
+                    related_to: Some(id),
+                    ..
+                } if id == "abcd1234-5"
+            ),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn a_backfilled_trigger_past_the_cap_during_a_live_incident_is_only_logged_with_the_closed_one()
+    {
+        let cfg = CoalesceCfg {
+            max_backfill_incidents: 1,
+            ..CoalesceCfg::default()
+        };
+        let mut c = Coalescer::new(&cfg, "abcd1234".to_string());
         c.on_trigger(&inc(0, &key(G0, "a"), true, "5"));
         c.on_trigger(&inc(s(100), &key(G0, "live"), false, "x100000"));
         let a = c.on_trigger(&inc(s(50), &key(G1, "b"), true, "6"));
@@ -887,7 +996,7 @@ mod tests {
         assert_eq!(c.open_id(), Some("abcd1234-x100000"));
         assert_eq!(
             c.on_trigger(&inc(s(60), &key(G1, "b"), true, "7")),
-            vec![Action::Followup {
+            vec![Action::Append {
                 id: "abcd1234-5".to_string()
             }]
         );

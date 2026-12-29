@@ -207,7 +207,7 @@ const DELETED_SUFFIX: &str = " (deleted)";
 
 struct OwnIdentity {
     pid_ns: Option<String>,
-    mnt_ns: Option<String>,
+    root_id: Option<(u64, u64)>,
     exe_id: Option<(u64, u64)>,
     exe_path: Option<String>,
 }
@@ -216,7 +216,7 @@ impl OwnIdentity {
     fn read(fs: &dyn RootFs) -> Self {
         OwnIdentity {
             pid_ns: fs.read_link("/proc/self/ns/pid").ok(),
-            mnt_ns: fs.read_link("/proc/self/ns/mnt").ok(),
+            root_id: fs.stat_file_id("/proc/self/root").ok(),
             exe_id: fs.stat_file_id("/proc/self/exe").ok(),
             exe_path: fs
                 .read_link("/proc/self/exe")
@@ -249,11 +249,11 @@ fn is_this_daemon(
     {
         return true;
     }
-    let Some(own_mnt) = own.mnt_ns.as_deref() else {
+    let Some(own_root) = own.root_id else {
         return false;
     };
-    match fs.read_link(&format!("/proc/{pid}/ns/mnt")) {
-        Ok(ns) if ns == own_mnt => {}
+    match fs.stat_file_id(&format!("/proc/{pid}/root")) {
+        Ok(root) if root == own_root => {}
         _ => return false,
     }
     let Ok(link) = fs.read_link(&exe) else {
@@ -1054,6 +1054,8 @@ mod tests {
     const TENANT_MNT: &str = "mnt:[4026532500]";
     const DAEMON_ID: (u64, u64) = (66305, 918_274);
     const OTHER_ID: (u64, u64) = (66305, 918_999);
+    const HOST_ROOT: (u64, u64) = (66305, 2);
+    const CONTAINER_ROOT: (u64, u64) = (97, 1_311_204);
     const DAEMON_ARGV: &[u8] = b"/usr/local/bin/gpu-blackbox\0run\0--root\0/\0";
 
     impl Probe {
@@ -1082,6 +1084,8 @@ mod tests {
         probe.set_link("/proc/200/ns/mnt", Some(HOST_MNT));
         probe.set_link("/proc/self/exe", Some(DAEMON_EXE));
         probe.set_link("/proc/200/exe", Some(DAEMON_EXE));
+        probe.set_id("/proc/self/root", Some(HOST_ROOT));
+        probe.set_id("/proc/200/root", Some(HOST_ROOT));
         probe.set_id("/proc/self/exe", Some(DAEMON_ID));
         probe.set_id("/proc/200/exe", Some(DAEMON_ID));
         probe
@@ -1171,26 +1175,38 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_binary_in_another_mount_namespace_is_kept() {
+    fn a_replaced_binary_of_a_sandboxed_daemon_with_the_same_root_is_skipped() {
         let mut probe = replaced_daemon_at_200();
         probe.set_link("/proc/200/ns/mnt", Some(TENANT_MNT));
+        assert_eq!(scanned_pids(&probe), WITHOUT_DAEMON);
+    }
+
+    #[test]
+    fn a_replaced_binary_under_another_root_directory_is_kept() {
+        let mut probe = replaced_daemon_at_200();
+        probe.set_link("/proc/200/ns/mnt", Some(TENANT_MNT));
+        probe.set_id("/proc/200/root", Some(CONTAINER_ROOT));
+        assert_eq!(scanned_pids(&probe), ALL);
+        let mut probe = replaced_daemon_at_200();
+        probe.set_id("/proc/200/root", Some(CONTAINER_ROOT));
         assert_eq!(scanned_pids(&probe), ALL);
     }
 
     #[test]
-    fn an_unreadable_mount_namespace_link_keeps_a_replaced_binary() {
+    fn an_unreadable_root_directory_keeps_a_replaced_binary() {
         let mut probe = replaced_daemon_at_200();
-        probe.set_link("/proc/200/ns/mnt", None);
+        probe.set_id("/proc/200/root", None);
         assert_eq!(scanned_pids(&probe), ALL);
         let mut probe = replaced_daemon_at_200();
-        probe.set_link("/proc/self/ns/mnt", None);
+        probe.set_id("/proc/self/root", None);
         assert_eq!(scanned_pids(&probe), ALL);
     }
 
     #[test]
-    fn the_same_file_in_another_mount_namespace_is_still_skipped() {
+    fn the_same_file_under_another_root_directory_is_still_skipped() {
         let mut probe = daemon_at_200();
         probe.set_link("/proc/200/ns/mnt", Some(TENANT_MNT));
+        probe.set_id("/proc/200/root", Some(CONTAINER_ROOT));
         assert_eq!(scanned_pids(&probe), WITHOUT_DAEMON);
     }
 

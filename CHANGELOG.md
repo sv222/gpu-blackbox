@@ -117,9 +117,10 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - The telemetry probe waits longer after each failed sample (the telemetry period doubling to 5 minutes) before it opens NVML again.
 - A corrupt `quarantine.json` at daemon start is no longer overwritten without a trace. The daemon moves it to `quarantine.json.corrupt-<unix ms>` in the state dir and logs one error line with the new name. An `until_recovery` hold that the file listed is not restored. A file that cannot be read (permissions, I/O error) is left in place and logged, not moved.
 - The telemetry actor beats between GPUs, so a slow but healthy sample cycle no longer quarantines a GPU for the boot. When no GPU lookup works after a driver reload, the probe is reopened.
-- A live fault that opens while the kernel log is still draining keeps its post-fault ring. A backfilled kernel log record no longer closes an open live incident: it joins the closed backfilled bundle, or is logged as suppressed when none exists.
+- A live fault that opens while the kernel log is still draining keeps its post-fault ring. A backfilled kernel log record no longer closes an open live incident: an older fault gets a backfilled bundle of its own, and a kernel line of the live fault joins the live incident.
+- A backfilled fault past `max_backfill_incidents` is logged in `suppressed.jsonl` with the id of the last backfilled bundle. It is not added to that bundle, and `related_to` of a later fault no longer points to that bundle because of it.
 - The hourly incident budget drops expired entries whatever the order they were added in. A live open followed by an older backfilled open no longer keeps the budget full for an extra hour.
-- The scan skips a daemon whose binary was deleted or replaced only when it is also in the same mount namespace as the scanning process, so a `hostPID` tenant with the same path in its own root filesystem stays in the holder list.
+- The scan skips a daemon whose binary was deleted or replaced only when it also has the same root directory as the scanning process, so a `hostPID` tenant with the same path in its own root filesystem stays in the holder list. A host `snapshot` skips the replaced daemon of the shipped systemd unit, which has its own mount namespace and the same root directory.
 
 ### Schema
 
