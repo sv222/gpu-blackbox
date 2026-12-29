@@ -1,12 +1,12 @@
 # Try gpu-blackbox without a GPU
 
-This folder has 15 recorded scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
+This folder has 15 sample scenarios. You can replay them on any Linux machine. You do not need root, a GPU or a driver.
 
 ## What a scenario is
 
 Each scenario is a small directory with a `scenario.toml`. It lists steps in time order. A step is one of these:
 
-- a recorded block of kernel log lines (the `kmsg` files, for example an NVIDIA Xid line)
+- a block of kernel log lines (the `kmsg` files, for example an NVIDIA Xid line)
 - a fake `/proc` and `/sys` tree (the `roots` directories) that the daemon reads as if it were the real machine
 - an NVML event, or an end marker
 

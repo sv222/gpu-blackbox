@@ -39,7 +39,7 @@ These numbers come from fake `/proc` trees and do not include the NVML library. 
 
 ## Real GPU with NVML loaded
 
-Date 2026-12-13, commit `ffb10de` (0.1.0), release binary on a native Ubuntu 24.04 host (4 cores, kernel 6.8) with one old GeForce GTX 860M (Maxwell, 2 GiB) and NVIDIA driver 580.196.07. The daemon ran as root with the default config, plus a metrics file and an `on_incident` hook, so `period_ms` and `telemetry_period_ms` were both 5000. One process held the GPU. The node was idle for 594 seconds.
+Date 2026-12-13, a 0.1.0 pre-release build, release binary on a native Ubuntu 24.04 host (4 cores, kernel 6.8) with one old GeForce GTX 860M (Maxwell, 2 GiB) and NVIDIA driver 580.196.07. The daemon ran as root with the default config, plus a metrics file and an `on_incident` hook, so `period_ms` and `telemetry_period_ms` were both 5000. One process held the GPU. The node was idle for 594 seconds.
 
 | Measure | Result |
 |---|---|
@@ -48,7 +48,7 @@ Date 2026-12-13, commit `ffb10de` (0.1.0), release binary on a native Ubuntu 24.
 | File descriptors | 18 at the start and at the end |
 | Threads | 13 at the start and at the end |
 
-An earlier 10-minute run on the same host, at commit `86003a8`, measured 30.1 to 30.2 MB of RSS and 0.92 percent of one core.
+An earlier 10-minute run on the same host, with an earlier build, measured 30.1 to 30.2 MB of RSS and 0.92 percent of one core.
 
 This is one machine, one GPU and one process. The result is above the formula for the same case, because the formula does not include NVML. We did not measure a node with more GPUs, so there is no per-GPU figure. The memory request and limit of the Helm chart are not changed by this measurement.
 

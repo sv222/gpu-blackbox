@@ -4,7 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-11
+## [0.1.0] - not released yet
 
 First public release. Version 0.1.0 starts the 0.x line. The interface listed under "Public interface in 0.x" can change in a minor version until 1.0, and every change is listed here.
 
@@ -34,7 +34,7 @@ First public release. Version 0.1.0 starts the 0.x line. The interface listed un
 - Helm chart (`deploy/helm/gpu-blackbox`), plain DaemonSet manifest (`deploy/kubernetes/daemonset.yaml`), hardened systemd unit (`deploy/systemd/gpu-blackbox.service`) and a node-problem-detector plugin config (`deploy/npd/gpu-blackbox-monitor.json`) that sets the `GPUFault` node condition.
 - `docs/kubernetes.md` and `docs/integrations.md`.
 - CI lints and renders the chart and builds the image.
-- `examples/` in the release tarball: 15 recorded fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
+- `examples/` in the release tarball: 15 sample fault scenarios to try with `gpu-blackbox replay`, with no GPU and no root.
 - The release fails when the tag does not match the crate version.
 
 - Daemon (`gpu-blackbox run`) with an in-memory ring of node snapshots: processes holding GPUs, NVIDIA and AMD state, RAS counters.
