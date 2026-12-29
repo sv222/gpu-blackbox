@@ -233,8 +233,9 @@ pub struct Engine {
     recent: Vec<RecentTrigger>,
     pending_timeout: Option<PendingTimeout>,
     open: Option<OpenState>,
+    behind: Option<OpenState>,
     unwritten_closed: VecDeque<OpenState>,
-    skipped_open: Option<String>,
+    skipped_open: BTreeSet<String>,
     last_stamp: Stamp,
     outbox: Vec<IncidentEvent>,
     bundle_write_failures: u64,
@@ -242,7 +243,7 @@ pub struct Engine {
     quarantine_failed: Option<u64>,
     quarantine_warned_us: Option<u64>,
     heartbeat_at_ms: Option<i64>,
-    own_quarantine: (String, BTreeSet<Target>),
+    own_quarantine: BTreeMap<String, BTreeSet<Target>>,
     #[cfg(test)]
     bundle_writes: u64,
     #[cfg(test)]
@@ -309,8 +310,9 @@ impl Engine {
             recent: Vec::new(),
             pending_timeout: None,
             open: None,
+            behind: None,
             unwritten_closed: VecDeque::new(),
-            skipped_open: None,
+            skipped_open: BTreeSet::new(),
             last_stamp: Stamp {
                 mono_us: 0,
                 wall_ms: 0,
@@ -321,7 +323,7 @@ impl Engine {
             quarantine_failed: None,
             quarantine_warned_us: None,
             heartbeat_at_ms: None,
-            own_quarantine: (String::new(), BTreeSet::new()),
+            own_quarantine: BTreeMap::new(),
             #[cfg(test)]
             bundle_writes: 0,
             #[cfg(test)]
@@ -424,9 +426,15 @@ impl Engine {
             self.last_stamp = at;
             self.flush_pending(at);
             self.retry_unwritten(at);
-            let id = self.open.as_ref().map(|s| s.incident.incident_id.clone());
-            if let Some(id) = id {
-                self.close_incident(&id, at);
+            let ids: Vec<String> = [&self.behind, &self.open]
+                .into_iter()
+                .flatten()
+                .map(|s| s.incident.incident_id.clone())
+                .collect();
+            for id in &ids {
+                self.close_incident(id, at);
+            }
+            if !ids.is_empty() {
                 self.rotate(at);
             }
             for lost in std::mem::take(&mut self.unwritten_closed) {
@@ -701,11 +709,7 @@ impl Engine {
             return;
         };
         let (line, counts) = self.redactor.redact_line(rec.raw.trim_end());
-        let Some(state) = self
-            .open
-            .as_mut()
-            .filter(|s| s.incident.incident_id == pending.id)
-        else {
+        let Some(state) = slot_of(&mut self.open, &mut self.behind, &pending.id) else {
             return;
         };
         state.dirty = true;
@@ -939,7 +943,7 @@ impl Engine {
             },
             !stall.replaced,
         );
-        if let Some(state) = &mut self.open {
+        for state in [&mut self.open, &mut self.behind].into_iter().flatten() {
             state.dirty = true;
         }
     }
@@ -978,7 +982,10 @@ impl Engine {
         self.apply(at, actions, None);
         self.flush_pending(at);
         if self.open.as_ref().is_some_and(|s| s.dirty) {
-            self.write_open();
+            self.write_slot(false);
+        }
+        if self.behind.as_ref().is_some_and(|s| s.dirty) {
+            self.write_slot(true);
         }
     }
 
@@ -1036,11 +1043,12 @@ impl Engine {
         let window = self.cfg.quiet_seconds.saturating_mul(US);
         self.recent
             .retain(|r| at.mono_us.saturating_sub(r.at_us) <= window);
-        let Some(found) = self
-            .recent
-            .iter_mut()
-            .find(|r| r.gpu == *gpu && r.code == code && !r.sources.iter().any(|s| s == source))
-        else {
+        let Some(found) = self.recent.iter_mut().find(|r| {
+            r.gpu == *gpu
+                && r.code == code
+                && !r.sources.iter().any(|s| s == source)
+                && (!rec.backfilled || rec.event_time_us.abs_diff(r.at_us) <= window)
+        }) else {
             return false;
         };
         found.sources.push(source.to_string());
@@ -1049,8 +1057,7 @@ impl Engine {
         let placement = found.placement.clone();
         match placement {
             Placement::Incident(id, index) => {
-                let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id)
-                else {
+                let Some(state) = slot_of(&mut self.open, &mut self.behind, &id) else {
                     self.followup(at, &id, rec, None);
                     return true;
                 };
@@ -1078,6 +1085,9 @@ impl Engine {
     }
 
     fn remember(&mut self, at: Stamp, rec: &TriggerRec, placement: &Placement) {
+        if rec.backfilled {
+            return;
+        }
         let Some((gpu, code, _)) = mergeable(rec) else {
             return;
         };
@@ -1120,16 +1130,15 @@ impl Engine {
         if sub.handling.scope == QuarantineScope::None {
             return;
         }
-        let joined = match action {
-            Action::Open { id, .. } | Action::Append { id }
-                if self.coalescer.open_id() == Some(id.as_str()) =>
-            {
-                Some(id.clone())
-            }
+        let target_id = match action {
+            Action::Open { id, .. } | Action::Append { id } => Some(id.as_str()),
             _ => None,
         };
+        let live = target_id.filter(|id| self.coalescer.open_id() == Some(id));
+        let behind = target_id.filter(|id| self.coalescer.behind_id() == Some(id));
+        let joined = live.or(behind).map(str::to_string);
         let incident = if sub.handling.scope == QuarantineScope::Incident {
-            if joined.is_none() {
+            if live.is_none() {
                 return;
             }
             joined.clone()
@@ -1148,10 +1157,10 @@ impl Engine {
         };
         for bdf in targets {
             if let Some(id) = &joined {
-                if self.own_quarantine.0 != *id {
-                    self.own_quarantine = (id.clone(), BTreeSet::new());
-                }
-                self.own_quarantine.1.insert(Target::Gpu(bdf.clone()));
+                self.own_quarantine
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(Target::Gpu(bdf.clone()));
             }
             self.quarantine.add(
                 Target::Gpu(bdf),
@@ -1227,7 +1236,7 @@ impl Engine {
                 format!("incident {id} already exists on disk"),
                 at,
             );
-            self.skipped_open = Some(id);
+            self.skipped_open.insert(id);
             self.note_dropped_attachment(at, sub.attachment.as_ref());
             return Placement::Dropped;
         }
@@ -1287,10 +1296,15 @@ impl Engine {
         if let Some(dump) = sub.attachment {
             state.absorb(dump, attachment_cap);
         }
-        self.open = Some(state);
-        self.write_open();
-        let opened = self
-            .open
+        let behind = self.coalescer.behind_id() == Some(id.as_str());
+        if behind {
+            self.behind = Some(state);
+        } else {
+            self.open = Some(state);
+        }
+        self.write_slot(behind);
+        let slot = if behind { &self.behind } else { &self.open };
+        let opened = slot
             .as_ref()
             .map(|s| self.event_of(EventKind::Opened, &s.incident));
         self.outbox.extend(opened);
@@ -1298,12 +1312,12 @@ impl Engine {
     }
 
     fn append(&mut self, at: Stamp, id: String, sub: Submission) -> Placement {
-        if self.skipped_open.as_deref() == Some(id.as_str()) {
+        if self.skipped_open.contains(&id) {
             self.note_dropped_attachment(at, sub.attachment.as_ref());
             return Placement::Dropped;
         }
         let attachment_cap = self.cfg.max_bundle_bytes;
-        let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) else {
+        let Some(state) = slot_of(&mut self.open, &mut self.behind, &id) else {
             return self.suppress(at, Some(id), &sub.rec, sub.attachment.as_ref());
         };
         if state.incident.triggers.len() >= MAX_TRIGGERS_PER_INCIDENT {
@@ -1359,7 +1373,7 @@ impl Engine {
                 self.warn("followup_write_failed", format!("{id}: {e}"), at);
                 continue;
             }
-            if let Some(state) = self.open.as_mut().filter(|s| s.incident.incident_id == id) {
+            if let Some(state) = slot_of(&mut self.open, &mut self.behind, &id) {
                 state.incident.followup_count += batch.count;
                 state.incident.last_followup_at = Some(batch.last_at);
                 state.dirty = true;
@@ -1462,10 +1476,10 @@ impl Engine {
     }
 
     fn close_incident(&mut self, id: &str, at: Stamp) {
-        if self.skipped_open.as_deref() == Some(id) {
-            self.skipped_open = None;
-        }
-        let taken = self.open.take_if(|s| s.incident.incident_id == id);
+        self.skipped_open.remove(id);
+        let behind = self.behind.take_if(|s| s.incident.incident_id == id);
+        let was_behind = behind.is_some();
+        let taken = behind.or_else(|| self.open.take_if(|s| s.incident.incident_id == id));
         if let Some(mut state) = taken {
             state.incident.status = IncidentStatus::Closed;
             state.incident.closed_at = Some(at);
@@ -1485,16 +1499,16 @@ impl Engine {
                     None
                 }
             };
-            self.warnings_mark = self.warning_seq;
-            self.dropped_since_mark = 0;
+            if !was_behind {
+                self.warnings_mark = self.warning_seq;
+                self.dropped_since_mark = 0;
+            }
             if let Some(state) = unwritten {
                 self.hold_unwritten(state, at);
             }
         }
         self.quarantine.lift_incident(id);
-        if self.own_quarantine.0 == id {
-            self.own_quarantine = (String::new(), BTreeSet::new());
-        }
+        self.own_quarantine.remove(id);
     }
 
     fn event_of(&self, event: EventKind, incident: &Incident) -> IncidentEvent {
@@ -1554,35 +1568,40 @@ impl Engine {
         }
     }
 
-    fn write_open(&mut self) {
-        let Some(mut state) = self.open.take() else {
+    fn write_slot(&mut self, behind: bool) {
+        let taken = if behind {
+            self.behind.take()
+        } else {
+            self.open.take()
+        };
+        let Some(mut state) = taken else {
             return;
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.refresh(&mut state);
             self.persist(&mut state)
         }));
-        match outcome {
-            Ok(written) => {
-                state.dirty = !written;
-                self.open = Some(state);
-            }
-            Err(payload) => {
-                self.open = Some(state);
-                resume_unwind(payload);
-            }
+        if let Ok(written) = &outcome {
+            state.dirty = !written;
+        }
+        if behind {
+            self.behind = Some(state);
+        } else {
+            self.open = Some(state);
+        }
+        if let Err(payload) = outcome {
+            resume_unwind(payload);
         }
     }
 
     fn refresh(&self, state: &mut OpenState) {
         let incident = &mut state.incident;
-        let own = &self.own_quarantine;
-        let own_incident = own.0 == incident.incident_id;
+        let own = self.own_quarantine.get(&incident.incident_id);
         incident.quarantine = self
             .quarantine
             .snapshot()
             .into_iter()
-            .filter(|(target, _)| own_incident && own.1.contains(target))
+            .filter(|(target, _)| own.is_some_and(|targets| targets.contains(target)))
             .map(|(target, entry)| QuarantineRec {
                 target: target.to_string(),
                 reason: entry.reason,
@@ -1697,7 +1716,7 @@ impl Engine {
         }
         let (mut line, redactions) = self.redactor.redact_line(raw);
         line.truncate(cut_at_char_boundary(&line, KMSG_TAIL_LINE_MAX).len());
-        if let Some(state) = self.open.as_mut() {
+        for state in [&mut self.open, &mut self.behind].into_iter().flatten() {
             if state.tail_post.len() < self.cfg.kmsg_tail_records {
                 state.tail_post.push(line.clone());
                 add_counts(&mut state.ring_redactions, &redactions);
@@ -1847,13 +1866,22 @@ impl Engine {
     }
 }
 
+fn slot_of<'a>(
+    open: &'a mut Option<OpenState>,
+    behind: &'a mut Option<OpenState>,
+    id: &str,
+) -> Option<&'a mut OpenState> {
+    [open, behind]
+        .into_iter()
+        .flatten()
+        .find(|s| s.incident.incident_id == id)
+}
+
 fn mergeable(rec: &TriggerRec) -> Option<(&Bdf, u32, &str)> {
-    if rec.backfilled
-        || !matches!(
-            rec.kind,
-            TriggerKind::NvidiaXid { .. } | TriggerKind::NvmlXid { .. }
-        )
-    {
+    if !matches!(
+        rec.kind,
+        TriggerKind::NvidiaXid { .. } | TriggerKind::NvmlXid { .. }
+    ) {
         return None;
     }
     let source = rec.source.first()?;
@@ -4090,6 +4118,203 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].status, IncidentStatus::Closed);
         assert!(live[0].windows.post_count >= 1, "{:?}", live[0].windows);
+    }
+
+    const XID48: u32 = 48;
+
+    fn startup_xid(h: &mut H, gpu: &str, code: u32, age_seconds: u64) -> KmsgRecord {
+        let mut rec = h.record(
+            &format!("NVRM: Xid (PCI:{gpu}): {code}, GPU has fallen off the bus."),
+            &[],
+        );
+        rec.backfilled = true;
+        rec.ts_usec -= age_seconds * US;
+        rec
+    }
+
+    fn send_startup_xid(h: &mut H, gpu: &str, code: u32, age_seconds: u64) {
+        let rec = startup_xid(h, gpu, code, age_seconds);
+        h.send(Event::Kmsg(rec));
+    }
+
+    fn other_than(h: &H, live: &str) -> Vec<Incident> {
+        h.ids()
+            .iter()
+            .filter(|id| *id != live)
+            .map(|id| h.incident(id))
+            .collect()
+    }
+
+    fn gpus_of(inc: &Incident) -> Vec<String> {
+        inc.triggers
+            .iter()
+            .filter_map(|t| t.gpu_bdf.as_ref().map(|b| b.as_str().to_string()))
+            .collect()
+    }
+
+    fn suppressed_lines(h: &H) -> Vec<serde_json::Value> {
+        fs::read_to_string(h.dir().join("suppressed.jsonl"))
+            .map(|text| json_lines(&text))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_startup_fault_behind_a_live_one_gets_a_bundle() {
+        let mut h = H::new();
+        h.ticks(2);
+        h.nvml_xid(NV, 79);
+        let live = h.only().incident_id;
+        h.engine.take_events();
+        send_startup_xid(&mut h, NV2_XID, 79, 60);
+        h.send(Event::KmsgDrainComplete);
+
+        let behind = other_than(&h, &live);
+        assert_eq!(behind.len(), 1, "{:?}", h.ids());
+        let behind = &behind[0];
+        assert_eq!(behind.status, IncidentStatus::Closed);
+        assert!(behind.triggers[0].backfilled);
+        assert_eq!(gpus_of(behind), vec![NV2.to_string()]);
+        assert_eq!(behind.quarantine.len(), 1);
+        assert_eq!(behind.quarantine[0].target, format!("gpu:{NV2}"));
+
+        let events = h.engine.take_events();
+        assert_eq!(
+            kinds_of(&events),
+            vec![EventKind::Opened, EventKind::Closed]
+        );
+        assert!(events.iter().all(|e| e.incident_id == behind.incident_id));
+
+        assert_eq!(h.engine.open_incident().unwrap().incident_id, live);
+        h.ticks(3);
+        let live = h.incident(&live);
+        assert_eq!(live.status, IncidentStatus::Closed);
+        assert_eq!(gpus_of(&live), vec![NV.to_string()]);
+        assert_eq!(live.quarantine.len(), 1);
+        assert_eq!(live.quarantine[0].target, format!("gpu:{NV}"));
+        assert!(live.windows.post_count >= 1, "{:?}", live.windows);
+        assert!(suppressed_lines(&h).is_empty());
+    }
+
+    #[test]
+    fn the_records_of_one_startup_fault_behind_a_live_one_share_a_bundle() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        let live = h.only().incident_id;
+        send_startup_xid(&mut h, NV2_XID, 79, 60);
+        send_startup_xid(&mut h, NV2_XID, XID48, 59);
+        h.send(Event::KmsgDrainComplete);
+        let behind = other_than(&h, &live);
+        assert_eq!(behind.len(), 1, "{:?}", h.ids());
+        assert_eq!(behind[0].triggers.len(), 2);
+        assert_eq!(h.incident(&live).triggers.len(), 1);
+    }
+
+    #[test]
+    fn an_incident_scope_of_a_startup_fault_behind_a_live_one_holds_nothing() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        send_startup_xid(&mut h, NV2_XID, XID48, 30);
+        assert_eq!(h.ids().len(), 2);
+        assert!(!h.quarantine.contains(&Target::Gpu(bdf(NV2))));
+    }
+
+    #[test]
+    fn the_kernel_lines_of_the_live_fault_join_its_incident() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        send_startup_xid(&mut h, NV_XID, 79, 0);
+        send_startup_xid(&mut h, NV_XID, 79, 0);
+        send_startup_xid(&mut h, NV_XID, XID48, 0);
+        h.send(Event::KmsgDrainComplete);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers[0].source, vec!["kmsg", "nvml"]);
+        assert!(!inc.triggers[0].backfilled);
+        assert_eq!(inc.triggers.len(), 3);
+        assert_eq!(inc.status, IncidentStatus::Open);
+        assert!(suppressed_lines(&h).is_empty());
+        assert!(h.engine.counters().suppressed.is_empty());
+        assert_eq!(kinds_of(&h.engine.take_events()), vec![EventKind::Opened]);
+    }
+
+    #[test]
+    fn an_older_fault_on_the_gpu_of_the_live_one_gets_its_own_bundle() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        let live = h.only().incident_id;
+        send_startup_xid(&mut h, NV_XID, 79, 60);
+        h.send(Event::KmsgDrainComplete);
+        let behind = other_than(&h, &live);
+        assert_eq!(behind.len(), 1, "{:?}", h.ids());
+        assert!(behind[0].triggers[0].backfilled);
+        assert_eq!(h.incident(&live).triggers.len(), 1);
+    }
+
+    #[test]
+    fn the_kernel_line_of_a_leftover_devcoredump_joins_its_incident() {
+        let mut h = H::new();
+        let mut leftover = dump("devcd1", 16);
+        leftover.gpu_class = true;
+        h.send(Event::Devcd(leftover));
+        let mut rec = h.record(TIMEOUT, &AMD_DEV);
+        rec.backfilled = true;
+        rec.ts_usec -= 60 * US;
+        h.send(Event::Kmsg(rec));
+        h.send(Event::KmsgDrainComplete);
+        h.tick();
+        let inc = h.only();
+        assert_eq!(inc.triggers.len(), 2);
+        assert!(suppressed_lines(&h).is_empty());
+    }
+
+    #[test]
+    fn startup_faults_behind_a_live_one_count_in_the_backfill_cap() {
+        let mut h = H::with(Config {
+            max_backfill_incidents: 1,
+            ..Config::default()
+        });
+        h.nvml_xid(NV, 79);
+        let live = h.only().incident_id;
+        send_startup_xid(&mut h, NV2_XID, 79, 90);
+        send_startup_xid(&mut h, NV2_XID, XID48, 40);
+        h.send(Event::KmsgDrainComplete);
+        h.tick();
+        let behind = other_than(&h, &live);
+        assert_eq!(behind.len(), 1, "{:?}", h.ids());
+        assert_eq!(behind[0].triggers.len(), 1);
+        let lines = suppressed_lines(&h);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["incident"], behind[0].incident_id.as_str());
+        assert_eq!(h.engine.open_incident().unwrap().incident_id, live);
+    }
+
+    #[test]
+    fn a_startup_fault_behind_a_live_one_uses_the_hourly_budget() {
+        let mut h = H::with(Config {
+            max_new_incidents_per_hour: 1,
+            ..Config::default()
+        });
+        h.nvml_xid(NV, 31);
+        send_startup_xid(&mut h, NV2_XID, 31, 60);
+        h.send(Event::KmsgDrainComplete);
+        h.tick();
+        assert_eq!(h.ids().len(), 1);
+        assert_eq!(suppressed_lines(&h).len(), 1);
+    }
+
+    #[test]
+    fn shutdown_closes_the_incident_behind_the_live_one() {
+        let mut h = H::new();
+        h.nvml_xid(NV, 79);
+        send_startup_xid(&mut h, NV2_XID, 79, 60);
+        let at = h.now();
+        h.engine.shutdown(at);
+        let ids = h.ids();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(
+            ids.iter()
+                .all(|id| h.incident(id).status == IncidentStatus::Closed)
+        );
     }
 
     #[test]
