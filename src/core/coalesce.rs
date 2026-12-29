@@ -147,7 +147,7 @@ impl Coalescer {
                 return actions;
             }
             if t.backfilled {
-                self.overflow_backfilled(t, &mut actions);
+                self.overflow_backfilled(&mut actions);
                 return actions;
             }
             let last = open.last_us;
@@ -155,7 +155,7 @@ impl Coalescer {
         }
 
         if t.backfilled && self.backfill_opens >= self.cfg.max_backfill_incidents {
-            self.overflow_backfilled(t, &mut actions);
+            self.overflow_backfilled(&mut actions);
             return actions;
         }
 
@@ -207,15 +207,9 @@ impl Coalescer {
         actions
     }
 
-    fn overflow_backfilled(&mut self, t: &Incoming, actions: &mut Vec<Action>) {
+    fn overflow_backfilled(&mut self, actions: &mut Vec<Action>) {
         match self.last_backfill_id.clone() {
-            Some(id) => {
-                if let Some(c) = self.closed.iter_mut().find(|c| c.id == id) {
-                    c.keys.insert(t.key.clone());
-                    c.last_event_us = c.last_event_us.max(t.event_time_us);
-                }
-                actions.push(Action::Append { id });
-            }
+            Some(id) => actions.push(Action::Append { id }),
             None => {
                 self.suppressed += 1;
                 actions.push(Action::Suppress);
@@ -785,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn live_trigger_links_to_a_backfilled_incident_that_took_its_key_over_the_backfill_cap() {
+    fn live_trigger_does_not_link_to_a_bundle_that_only_logged_its_key_over_the_backfill_cap() {
         let cfg = CoalesceCfg {
             max_backfill_incidents: 1,
             ..CoalesceCfg::default()
@@ -801,13 +795,16 @@ mod tests {
             }]
         );
         let a = c.on_trigger(&inc(s(1200), &k1, false, "x1200"));
-        assert!(matches!(
-            &a[0],
-            Action::Open {
-                related_to: Some(id),
-                ..
-            } if id == "abcd1234-5"
-        ));
+        assert!(
+            matches!(
+                &a[0],
+                Action::Open {
+                    related_to: None,
+                    ..
+                }
+            ),
+            "{a:?}"
+        );
     }
 
     #[test]
@@ -887,7 +884,7 @@ mod tests {
         assert_eq!(c.open_id(), Some("abcd1234-x100000"));
         assert_eq!(
             c.on_trigger(&inc(s(60), &key(G1, "b"), true, "7")),
-            vec![Action::Followup {
+            vec![Action::Append {
                 id: "abcd1234-5".to_string()
             }]
         );
