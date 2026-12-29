@@ -225,10 +225,14 @@ impl Coalescer {
         }
 
         let max_us = self.cfg.max_incident_seconds * US;
+        let recent = |c: &&ClosedIncident| t.event_time_us.saturating_sub(c.closed_us) <= max_us;
         let related_to = self
             .closed
-            .last()
-            .filter(|c| t.event_time_us.saturating_sub(c.closed_us) <= max_us)
+            .iter()
+            .rev()
+            .find(|c| !t.backfilled && !c.backfilled)
+            .filter(recent)
+            .or_else(|| self.closed.last().filter(recent))
             .map(|c| c.id.clone())
             .or_else(|| self.backfilled_match(t, exists));
         let id = format!("{}-{}", self.boot8, t.seq_hint);
@@ -1019,6 +1023,28 @@ mod tests {
                 id: "abcd1234-x1000000".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn a_live_fault_links_to_the_last_live_incident_not_to_the_bundle_behind_it() {
+        for behind_at in [100, 995] {
+            let mut c = co();
+            c.on_trigger(&inc(s(1000), &key(G0, "a"), false, "x1000000"));
+            c.on_trigger(&inc(s(behind_at), &key(G1, "b"), true, "5"));
+            c.on_time(s(1010), false);
+            c.on_drain_complete();
+            let a = c.on_trigger(&inc(s(1020), &key(G1, "c"), false, "x1020000"));
+            assert!(
+                matches!(
+                    &a[0],
+                    Action::Open {
+                        related_to: Some(id),
+                        ..
+                    } if id == "abcd1234-x1000000"
+                ),
+                "{behind_at}: {a:?}"
+            );
+        }
     }
 
     #[test]
