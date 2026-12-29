@@ -4318,6 +4318,42 @@ mod tests {
     }
 
     #[test]
+    fn the_kernel_lines_of_the_live_fault_beat_an_older_bundle_of_the_same_kind() {
+        let mut h = H::new();
+        h.clock.advance_ms(1_000_000);
+        let mut leftover = dump("devcd1", 16);
+        leftover.gpu_class = true;
+        h.send(Event::Devcd(leftover));
+        let live = h.only().incident_id;
+        let lines = [
+            (1000, TIMEOUT, &AMD_DEV[..]),
+            (100, TIMEOUT, &AMD_DEV[..]),
+            (100, PROC_PID, &[][..]),
+        ];
+        for (age_seconds, message, props) in lines {
+            let mut rec = h.record(message, props);
+            rec.backfilled = true;
+            rec.ts_usec -= age_seconds * US;
+            h.send(Event::Kmsg(rec));
+        }
+        h.send(Event::KmsgDrainComplete);
+        h.tick();
+
+        let inc = h.incident(&live);
+        assert_eq!(inc.triggers.len(), 3, "{:?}", inc.triggers);
+        assert!(inc.triggers.iter().any(|t| matches!(
+            t.kind,
+            TriggerKind::AmdProcessInfo {
+                pid: Some(1234),
+                ..
+            }
+        )));
+        let behind = other_than(&h, &live);
+        assert_eq!(behind.len(), 1, "{:?}", h.ids());
+        assert_eq!(behind[0].triggers.len(), 1);
+    }
+
+    #[test]
     fn post_entries_are_bounded() {
         let cfg = Config {
             ring_seconds: 10,

@@ -152,11 +152,6 @@ impl Coalescer {
         self.expire(t.event_time_us, t.backfilled, &mut actions);
         self.prune(t.event_time_us);
 
-        if let Some(id) = self.chronic_match(t, exists) {
-            actions.push(Action::Followup { id });
-            return actions;
-        }
-
         let quiet_us = self.cfg.quiet_seconds * US;
         let lines_from_us = t
             .event_time_us
@@ -165,18 +160,29 @@ impl Coalescer {
             } else {
                 quiet_us
             });
-        if t.backfilled {
-            let joined = match &mut self.open {
-                Some(live) if live.has_line(t, quiet_us) => Some(live),
-                _ => self.behind.as_mut(),
-            };
-            if let Some(incident) = joined {
-                incident.join(t, lines_from_us);
-                actions.push(Action::Append {
-                    id: incident.id.clone(),
-                });
-                return actions;
-            }
+        if t.backfilled
+            && let Some(live) = self.open.as_mut().filter(|o| o.has_line(t, quiet_us))
+        {
+            live.join(t, lines_from_us);
+            actions.push(Action::Append {
+                id: live.id.clone(),
+            });
+            return actions;
+        }
+
+        if let Some(id) = self.chronic_match(t, exists) {
+            actions.push(Action::Followup { id });
+            return actions;
+        }
+
+        if t.backfilled
+            && let Some(behind) = &mut self.behind
+        {
+            behind.join(t, lines_from_us);
+            actions.push(Action::Append {
+                id: behind.id.clone(),
+            });
+            return actions;
         }
 
         let mut behind_live = false;
@@ -973,6 +979,26 @@ mod tests {
                 } if id == "abcd1234-5"
             ),
             "{a:?}"
+        );
+    }
+
+    #[test]
+    fn the_line_of_the_open_live_incident_beats_a_closed_bundle_of_the_same_key() {
+        let mut c = co();
+        let k = key(G0, "a");
+        c.on_trigger(&inc(s(1100), &key(G0, "devcoredump"), false, "x1100000"));
+        c.on_trigger(&inc(s(100), &k, true, "5"));
+        let a = c.on_trigger(&inc(s(1000), &k, true, "6"));
+        assert_eq!(
+            a,
+            vec![
+                Action::Close {
+                    id: "abcd1234-5".to_string()
+                },
+                Action::Append {
+                    id: "abcd1234-x1100000".to_string()
+                }
+            ]
         );
     }
 
