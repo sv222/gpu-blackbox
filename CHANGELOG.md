@@ -4,7 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 
 ## [Unreleased]
 
-## [0.1.0] - not released yet
+## [0.1.0] - 2026-12-30
 
 First public release. Version 0.1.0 starts the 0.x line. The interface listed under "Public interface in 0.x" can change in a minor version until 1.0, and every change is listed here.
 

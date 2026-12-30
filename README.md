@@ -2,8 +2,6 @@
 
 GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults.
 
-> There is no release yet. The downloads and the container image work from version 0.1.0. Until then, [build from source](#build-from-source).
-
 ![Terminal recording: gpu-blackbox replays an Xid 79 fault and names the process and container that held the GPU](docs/demo.gif)
 
 Install on Linux x86_64 (other CPUs and Kubernetes: see [Install](#install)):
