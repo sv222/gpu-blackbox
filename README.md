@@ -1,3 +1,5 @@
+![gpu-blackbox: GPU flight recorder for Linux nodes](docs/banner.png)
+
 # gpu-blackbox: GPU flight recorder
 
 GPU flight recorder for Linux nodes: saves who held the GPU, and the node state before, when it faults.
