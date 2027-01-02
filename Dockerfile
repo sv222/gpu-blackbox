@@ -29,7 +29,7 @@ RUN set -eu; \
       --config "target.$triple.linker='$(cat /linker)'"; \
     install -D "target/$triple/release/gpu-blackbox" /out/gpu-blackbox
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED=unknown
